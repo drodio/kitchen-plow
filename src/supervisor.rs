@@ -476,6 +476,7 @@ impl Supervisor {
             effort,
             permissions,
             overlay,
+            account,
         } = profile;
         if role != "sous" {
             claude::write_role(&self.home, role)?;
@@ -507,6 +508,7 @@ impl Supervisor {
             imported: false,
             reported_turns: None,
             overlay,
+            account,
         };
         let hired = adapter(&mut self.claude, &mut self.codex, &mut self.agy, backend).hire(
             &self.home,
@@ -643,6 +645,7 @@ impl Supervisor {
                 effort: old.effort.clone(),
                 permissions: old.permissions,
                 overlay: old.overlay.clone(),
+                account: old.account.clone(),
             },
         );
         match fresh {
@@ -806,6 +809,7 @@ impl Supervisor {
                         effort: effort.clone(),
                         permissions,
                         overlay: Value::Null,
+                        account: None,
                     },
                 )?;
                 self.opened(result)
@@ -817,6 +821,7 @@ impl Supervisor {
                 cwd,
                 model,
                 effort,
+                account,
             } => {
                 if name == "sous" {
                     bail!("sous is reserved");
@@ -826,6 +831,12 @@ impl Supervisor {
                 }
                 if !self.state.agents.contains_key("sous") {
                     bail!("open the kitchen first");
+                }
+                if let Some(account) = account {
+                    if *backend != Backend::Claude {
+                        bail!("--account is for Claude cooks; hire without it");
+                    }
+                    crate::kitchen_json::read(&self.home)?.launcher(account)?;
                 }
                 self.add(
                     name,
@@ -838,6 +849,7 @@ impl Supervisor {
                         effort: effort.clone(),
                         permissions: settings::for_kitchen(&self.home)?.permissions,
                         overlay: Value::Null,
+                        account: account.clone(),
                     },
                 )
             }
@@ -969,6 +981,9 @@ impl Supervisor {
                         }
                         if let Some(limits) = a.context.as_ref().and_then(|c| c.rate_limits.as_ref()) {
                             row["rate_limits"] = limits.clone();
+                        }
+                        if let Some(account) = &a.account {
+                            row["account"] = json!(account);
                         }
                         if a.permissions != Permissions::Auto {
                             row["permissions"] = json!(a.permissions);
@@ -2112,6 +2127,7 @@ struct Profile {
     permissions: Permissions,
     /// A replacement thread keeps the saved cook's `.kitchen.json` overlay; a hire reads the file.
     overlay: Value,
+    account: Option<String>,
 }
 /// The host `state` keeps its agents in: the one its first agent was saved with, tmux for a
 /// kitchen saved before that was kept, else the settings' choice.

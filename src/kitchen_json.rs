@@ -17,6 +17,18 @@ pub const GLOBAL: &str = "kitchen.json";
 pub struct File {
     sous: Role,
     pub cooks: Role,
+    /// Named accounts a Claude cook can be hired under with `kitchen hire --account NAME`.
+    accounts: std::collections::BTreeMap<String, Account>,
+}
+
+/// A Claude account: `launcher` is a command kitchen starts the cook through, with Claude's own
+/// command line as its arguments. It selects the account, for example by setting
+/// `CLAUDE_CONFIG_DIR` or reading a token from a password manager, and then runs that command
+/// line, so no credential passes through kitchen.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Account {
+    launcher: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -186,6 +198,7 @@ fn dotted_server(key: &str) -> Option<&str> {
 impl File {
     /// Lays the blocks agents use, the sous's Claude block and the cooks' three, over this one's.
     fn layer(&mut self, top: File) {
+        self.accounts.extend(top.accounts);
         self.sous.claude.layer(top.sous.claude);
         self.cooks.claude.layer(top.cooks.claude);
         // agy copies plugins into one workspace by folder name, so a folder plugin replaces a
@@ -241,6 +254,25 @@ impl File {
             &self.sous.claude
         } else {
             &self.cooks.claude
+        }
+    }
+
+    /// The launcher of account `name`, the command a cook hired under it starts through.
+    pub fn launcher(&self, name: &str) -> Result<&[String]> {
+        match self.accounts.get(name).map(|a| a.launcher.as_slice()) {
+            Some([]) => bail!("account {name} in kitchen.json has no launcher command"),
+            Some(launcher) => Ok(launcher),
+            None => {
+                let known: Vec<_> = self.accounts.keys().map(String::as_str).collect();
+                bail!(
+                    "no account {name} in kitchen.json; accounts there: {}",
+                    if known.is_empty() {
+                        "none".into()
+                    } else {
+                        known.join(", ")
+                    }
+                )
+            }
         }
     }
 
