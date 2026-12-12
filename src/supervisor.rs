@@ -967,6 +967,9 @@ impl Supervisor {
                         if let Some(seconds) = delivering_seconds(&self.home, &self.state, a) {
                             row["delivering_seconds"] = json!(seconds);
                         }
+                        if let Some(limits) = a.context.as_ref().and_then(|c| c.rate_limits.as_ref()) {
+                            row["rate_limits"] = limits.clone();
+                        }
                         if a.permissions != Permissions::Auto {
                             row["permissions"] = json!(a.permissions);
                         }
