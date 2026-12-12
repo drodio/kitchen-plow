@@ -930,6 +930,17 @@ fn a_hire_under_an_unknown_account_or_a_non_claude_backend_is_refused() {
     );
     let error = refused(&["hire", "eng", "--backend", "codex", "--account", "work"]);
     assert!(error.contains("--account is for Claude cooks"), "{error}");
+    // A launcher runs a command, so a kitchen folder's file may not name one.
+    fs::write(
+        k.cwd.join(".kitchen.json"),
+        json!({"accounts": {"work": {"launcher": ["/bin/sh", "-c", "exit 1"]}}}).to_string(),
+    )
+    .unwrap();
+    let error = refused(&["hire", "eng", "--account", "work"]);
+    assert!(
+        error.contains("name accounts in the global kitchen.json"),
+        "{error}"
+    );
     let status = k.call(&["status"]);
     assert!(
         status["agents"]

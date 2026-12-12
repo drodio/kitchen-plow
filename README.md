@@ -269,8 +269,10 @@ and then runs that command line, so no credential passes through kitchen:
 Here `work` uses a configuration folder you logged in to once with `CLAUDE_CONFIG_DIR=/Users/me/.claude-work claude`,
 and `claude-team` is your own script that, for example, reads a `claude setup-token` token from a password manager,
 exports it as `CLAUDE_CODE_OAUTH_TOKEN` and runs `exec "$@"`. Claude can't open Remote Control with such a token.
-`kitchen hire eng --account work` hires the cook under `work`; the cook keeps its account when it is resumed or
-restarted, and `kitchen status` shows it. A folder's `.kitchen.json` account replaces a global one of the same name.
+A launcher must `exec` its arguments: kitchen matches Claude's hooks to the cook by its process, so a launcher that
+stays running as Claude's parent loses the cook's reports. `kitchen hire eng --account work` hires the cook under
+`work`; the cook keeps its account when it is resumed or restarted, and `kitchen status` shows it. A launcher runs a
+command, so only the global `kitchen.json` may name accounts, and a folder's `.kitchen.json` that names any is refused.
 Accounts are for Claude cooks; a hire with `--account` and another backend is refused.
 
 ## Code review

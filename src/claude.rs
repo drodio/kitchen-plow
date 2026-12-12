@@ -484,7 +484,7 @@ pub fn launch(home: &Path, agent: &crate::state::Agent, resume: Option<&str>) ->
             launch.args.extend([flag.into(), value.clone()]);
         }
     }
-    // The account's launcher runs Claude's command line, so it can choose the login first.
+    // The account's launcher chooses the login, then execs Claude's command line.
     if let Some(account) = &agent.account {
         let launcher = file.launcher(account)?;
         let claude = std::mem::replace(&mut launch.program, launcher[0].clone());
