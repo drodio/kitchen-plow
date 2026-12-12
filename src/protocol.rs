@@ -29,7 +29,8 @@ pub const VERSION: u64 = 7;
 /// Version 7 adds command schedules; a version 6 binary would load one as a ticket schedule.
 /// Version 8 adds each cook's MCP grants; a version 7 binary would drop them on save, as this
 /// build does.
-pub const STATE_VERSION: u64 = 8;
+/// Version 9 adds each cook's own `instructions`; a version 8 binary would drop them on save.
+pub const STATE_VERSION: u64 = 9;
 /// One control-socket request. Variant and field names are the wire format; old clients send them
 /// without `version`, so fields they never sent need a default.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -61,6 +62,18 @@ pub enum Request {
         model: Option<String>,
         #[serde(default)]
         effort: Option<String>,
+        /// The cook's own instructions in place of its role's text. A supervisor that predates
+        /// them would ignore the field, so the CLI sends it only to one whose `wake` lists
+        /// `instructions`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+    },
+    /// Show a cook's own instructions, or with `set`, replace them. A supervisor that predates it
+    /// refuses it as an unknown op.
+    Instructions {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        set: Option<String>,
     },
     ClockOut {
         name: String,
@@ -327,6 +340,7 @@ mod tests {
                 cwd: "/w".into(),
                 model: None,
                 effort: None,
+                instructions: None,
             }
         );
         for request in [
@@ -346,6 +360,23 @@ mod tests {
                 tickets: vec!["t1".into()],
             },
             Request::Attach { name: None },
+            Request::Hire {
+                backend: Backend::Codex,
+                name: "eng".into(),
+                role: "_default".into(),
+                cwd: "/w".into(),
+                model: None,
+                effort: None,
+                instructions: Some("Run make check.\n".into()),
+            },
+            Request::Instructions {
+                name: "eng".into(),
+                set: None,
+            },
+            Request::Instructions {
+                name: "eng".into(),
+                set: Some("Run make check.\n".into()),
+            },
             Request::Press {
                 name: "eng".into(),
                 key: "Enter".into(),

@@ -455,7 +455,8 @@ fn hook_ignores_state_from_a_newer_kitchen() {
         (6, true),
         (7, true),
         (8, true),
-        (9, false),
+        (9, true),
+        (10, false),
         (0, false),
     ] {
         let home = k.home.path().join(format!("kitchens/v{version}"));
@@ -1213,7 +1214,7 @@ fn control_request_can_arrive_after_accept() {
     assert!(response.ends_with('\n'), "{response}");
     assert_eq!(
         serde_json::from_str::<Value>(&response).unwrap(),
-        json!({"ok":true,"backends":["claude","codex","agy"],"version":7})
+        json!({"ok":true,"backends":["claude","codex","agy"],"instructions":true,"version":7})
     );
 }
 
@@ -1225,7 +1226,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     assert_eq!(k.call(&["status"])["version"], 7);
     let state_path = k.instance().join("state.json");
     let state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(state["version"], 8);
+    assert_eq!(state["version"], 9);
     let send = |line: &str| {
         let mut stream =
             UnixStream::connect(runtime::socket_path(&k.instance(), "control.sock").unwrap())
@@ -1307,13 +1308,13 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     let saved = fs::read(&state_path).unwrap();
     close_keeping_record(&k);
     let mut state: Value = serde_json::from_slice(&saved).unwrap();
-    state["version"] = json!(9);
+    state["version"] = json!(10);
     fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
     let out = k.command().args(["open", "--detach"]).output().unwrap();
     assert!(!out.status.success());
     let log = fs::read_to_string(k.instance().join("supervisor.log")).unwrap();
     assert!(
-        log.contains("UNSUPPORTED: state file") && log.contains("uses kitchen format version 9"),
+        log.contains("UNSUPPORTED: state file") && log.contains("uses kitchen format version 10"),
         "{log}"
     );
 }
@@ -1702,6 +1703,116 @@ fn custom_roles_are_the_core_plus_their_file_and_a_bad_file_refuses_only_its_rol
     k.call(&["hire", "global", "--role", "shared"]);
     let not_folder = json!({"file": kitchen, "error": "not a folder"});
     assert_eq!(k.call(&["roles"])["errors"], json!([not_folder, errors[0]]));
+}
+
+#[test]
+fn a_cook_hired_with_its_own_instructions_launches_with_them_and_they_can_be_replaced() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    k.open();
+    let core = fs::read_to_string(k.instance().join("plugin/roles/cook.md")).unwrap();
+    let file = k.home.path().join("instructions.md");
+    fs::write(&file, "Run make check before reporting.\n").unwrap();
+    let path = file.to_str().unwrap();
+    k.call(&["hire", "mine", "--instructions", path]);
+    k.call(&["hire", "plain", "--role", "eng"]);
+    k.wait(|s| agent(s, "mine")["ready"] == true && agent(s, "plain")["ready"] == true);
+    let cooks = fs::canonicalize(k.instance()).unwrap().join("plugin/cooks");
+    let own = cooks.join("mine.md");
+    assert_eq!(
+        fs::read_to_string(&own).unwrap(),
+        format!("{core}\nRun make check before reporting.\n")
+    );
+    let s = k.call(&["status", "--full"]);
+    let args = launch_args(&k, agent(&s, "mine"));
+    let at = args
+        .iter()
+        .position(|a| a == "--append-system-prompt-file")
+        .unwrap();
+    assert_eq!(args[at + 1], own.display().to_string());
+    assert_eq!(
+        k.call(&["instructions", "mine"]),
+        json!({"version": 7, "name": "mine", "role": "_default", "instructions": "Run make check before reporting.\n"})
+    );
+    // A cook hired with a role has none of its own until --set gives it some.
+    assert_eq!(
+        k.call(&["instructions", "plain"])["instructions"],
+        Value::Null
+    );
+    fs::write(&file, "Prefer small diffs.\n").unwrap();
+    assert_eq!(
+        k.call(&["instructions", "plain", "--set", path])["instructions"],
+        "Prefer small diffs.\n"
+    );
+    assert_eq!(
+        fs::read_to_string(k.instance().join("plugin/cooks/plain.md")).unwrap(),
+        format!("{core}\nPrefer small diffs.\n")
+    );
+    // The replacement is saved, so a resumed cook launches with it.
+    let mut set = k.command();
+    set.args(["instructions", "mine", "--set", "-"])
+        .stdin(std::process::Stdio::piped());
+    let mut child = set.stdout(std::process::Stdio::null()).spawn().unwrap();
+    use std::io::Write as _;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"From stdin.\n")
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    let saved: Value =
+        serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
+    assert_eq!(saved["agents"]["mine"]["instructions"], "From stdin.\n");
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    fs::remove_dir_all(k.instance().join("plugin/cooks")).unwrap();
+    k.call(&["open", "--resume", "--detach"]);
+    k.wait(|s| agent(s, "mine")["ready"] == true && agent(s, "plain")["ready"] == true);
+    assert_eq!(
+        fs::read_to_string(&own).unwrap(),
+        format!("{core}\nFrom stdin.\n")
+    );
+    let s = k.call(&["status", "--full"]);
+    let args = launch_args(&k, agent(&s, "plain"));
+    assert!(args.contains(&cooks.join("plain.md").display().to_string()));
+
+    // A Codex cook gets its instructions in its role turn.
+    fs::write(&file, "Codex text.\n").unwrap();
+    k.call(&["hire", "cx", "--backend", "codex", "--instructions", path]);
+    k.wait(|s| agent(s, "cx")["ready"] == true);
+    let turns = mock.requests();
+    assert!(
+        turns
+            .iter()
+            .filter(|r| r["method"] == "turn/start")
+            .any(|r| r.to_string().contains("Codex text.")),
+        "{turns:?}"
+    );
+
+    let refused = |args: &[&str], expected: &str| {
+        let out = k.command().args(args).output().unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && error.contains(expected), "{error}");
+    };
+    refused(
+        &["instructions", "sous", "--set", path],
+        "the sous's instructions are the kitchen's own",
+    );
+    refused(&["instructions", "nobody"], "unknown agent: nobody");
+    refused(
+        &["hire", "x", "--role", "qa", "--instructions", path],
+        "cannot be used with",
+    );
+    fs::write(&file, "  \n").unwrap();
+    refused(
+        &["hire", "x", "--instructions", path],
+        "the instructions are empty",
+    );
+    refused(
+        &["hire", "x", "--instructions", "/nonexistent/file.md"],
+        "cannot read instructions file /nonexistent/file.md",
+    );
 }
 
 #[test]
@@ -5917,7 +6028,7 @@ fn release_state_from_version_1_resumes_its_agents_as_auto() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 8);
+    assert_eq!(saved["version"], 9);
 }
 
 fn wait_for_exit(pid: i64) {
@@ -6072,7 +6183,7 @@ fn release_state_from_version_2_resumes_its_agents() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 8);
+    assert_eq!(saved["version"], 9);
 }
 
 #[test]

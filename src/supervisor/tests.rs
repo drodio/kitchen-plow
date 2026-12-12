@@ -419,6 +419,7 @@ fn spooled_completion_survives_retirement_and_replacement() {
                     effort: None,
                     permissions: Permissions::Auto,
                     overlay: Value::Null,
+                    instructions: None,
                 },
             );
         } else {

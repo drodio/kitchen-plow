@@ -179,6 +179,14 @@ next launch, and Codex cooks only when they are hired again: a saved Codex threa
 hired with, even if its file is now unusable. The sous's prompt lists only the built-in roles; it reads custom ones
 from `kitchen roles --json`.
 
+## A cook's own instructions
+
+To give one cook its own text instead of a role's, hire it with `--instructions FILE` (`-` reads stdin). Its
+prompt is the same cook core plus that text, kept with the cook rather than shared by name, so other cooks and the
+sous's role list never see it. `kitchen instructions NAME` shows a cook's own text (`null` for a cook hired with a
+role), and `kitchen instructions NAME --set FILE` replaces it, or gives a role-hired cook its own. A change reaches
+Claude and agy cooks when they next start and Codex cooks only when they are hired again, like an edited role.
+
 ## What agents get
 
 Each agent gets what its CLI gives the folder it works in: your settings, the folder's project and local settings,

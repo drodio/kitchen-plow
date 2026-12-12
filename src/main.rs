@@ -88,6 +88,9 @@ enum Action {
         /// Use kitchen roles to list roles.
         #[arg(long, default_value = "_default")]
         role: String,
+        /// Give the cook its own instructions, the text of FILE (- reads stdin), instead of a role's.
+        #[arg(long, value_name = "FILE", conflicts_with = "role")]
+        instructions: Option<PathBuf>,
         /// Working folder; defaults to the selected project.
         #[arg(long)]
         cwd: Option<PathBuf>,
@@ -97,6 +100,15 @@ enum Action {
         /// Reasoning effort; Claude Code maps ultra to max.
         #[arg(long)]
         effort: Option<String>,
+    },
+    /// Show a cook's own instructions, or replace them with the text of FILE (- reads stdin).
+    ///
+    /// A cook hired with a role shows none; --set gives it its own in place of the role's text.
+    /// The change reaches Claude and agy cooks when they next start, and Codex cooks only when hired again.
+    Instructions {
+        name: String,
+        #[arg(long, value_name = "FILE")]
+        set: Option<PathBuf>,
     },
     /// Stop a cook and mark its outstanding work interrupted.
     ClockOut { name: String },
@@ -254,6 +266,20 @@ fn ensure_supervisor(home: &std::path::Path, exe: &std::path::Path) -> Result<()
         home.display()
     )
 }
+/// The text of `path`, or of stdin for `-`, for a cook's instructions.
+fn read_text(path: &std::path::Path) -> Result<String> {
+    let text = if path == std::path::Path::new("-") {
+        std::io::read_to_string(std::io::stdin()).context("cannot read instructions from stdin")?
+    } else {
+        fs::read_to_string(path)
+            .with_context(|| format!("cannot read instructions file {}", path.display()))?
+    };
+    if text.trim().is_empty() {
+        bail!("the instructions are empty; write the cook's instructions in the file");
+    }
+    Ok(text)
+}
+
 /// The roles `kitchen roles` lists: the built-in ones, and kitchen `home`'s custom ones.
 fn roles(catalog: bool, home: Option<&std::path::Path>) -> Result<Value> {
     if catalog {
@@ -390,12 +416,14 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             backend,
             name,
             role,
+            instructions,
             cwd,
             model,
             effort,
         } => {
             kitchen_json::read(&home)?;
-            if backend != session::Backend::Claude {
+            let instructions = instructions.as_deref().map(read_text).transpose()?;
+            if backend != session::Backend::Claude || instructions.is_some() {
                 let capabilities = platform::request(&home, &Request::Wake)?;
                 if !capabilities["backends"]
                     .as_array()
@@ -403,6 +431,11 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
                 {
                     bail!(
                         "The running supervisor doesn't support {backend:?} cooks. Restart it with this binary: kitchen close, then kitchen open. Closing forgets agents."
+                    );
+                }
+                if instructions.is_some() && capabilities["instructions"] != true {
+                    bail!(
+                        "The running supervisor doesn't support hire --instructions. Restart it with this binary: kitchen suspend, then kitchen open --resume."
                     );
                 }
             }
@@ -417,8 +450,13 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
                 cwd,
                 model,
                 effort,
+                instructions,
             }
         }
+        Action::Instructions { name, set } => Request::Instructions {
+            name,
+            set: set.as_deref().map(read_text).transpose()?,
+        },
         Action::ClockOut { name } => Request::ClockOut { name },
         Action::Ticket {
             name,

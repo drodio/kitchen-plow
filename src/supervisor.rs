@@ -476,9 +476,10 @@ impl Supervisor {
             effort,
             permissions,
             overlay,
+            instructions,
         } = profile;
         if role != "sous" {
-            claude::write_role(&self.home, role)?;
+            claude::write_cook_prompt(&self.home, name, role, instructions.as_deref())?;
         }
         let execution = uuid::Uuid::new_v4().to_string();
         let mut agent = Agent {
@@ -507,6 +508,7 @@ impl Supervisor {
             imported: false,
             reported_turns: None,
             overlay,
+            instructions,
         };
         let hired = adapter(&mut self.claude, &mut self.codex, &mut self.agy, backend).hire(
             &self.home,
@@ -565,7 +567,12 @@ impl Supervisor {
         // A cook saved with the sous role by an older release has no cook prompt to write, and a
         // Codex thread keeps the role text it was hired with.
         if saved.role != "sous" && saved.backend != Backend::Codex {
-            claude::write_role(&self.home, &saved.role)?;
+            claude::write_cook_prompt(
+                &self.home,
+                &saved.name,
+                &saved.role,
+                saved.instructions.as_deref(),
+            )?;
         }
         let backend = saved.backend;
         let reopened = adapter(&mut self.claude, &mut self.codex, &mut self.agy, backend).reopen(
@@ -643,6 +650,7 @@ impl Supervisor {
                 effort: old.effort.clone(),
                 permissions: old.permissions,
                 overlay: old.overlay.clone(),
+                instructions: old.instructions.clone(),
             },
         );
         match fresh {
@@ -722,7 +730,9 @@ impl Supervisor {
     }
     pub fn command(&mut self, request: &Request) -> Result<Value> {
         match request {
-            Request::Wake => Ok(json!({"ok":true,"backends":["claude","codex","agy"]})),
+            Request::Wake => {
+                Ok(json!({"ok":true,"backends":["claude","codex","agy"],"instructions":true}))
+            }
             Request::Open {
                 resume,
                 attach,
@@ -806,6 +816,7 @@ impl Supervisor {
                         effort: effort.clone(),
                         permissions,
                         overlay: Value::Null,
+                        instructions: None,
                     },
                 )?;
                 self.opened(result)
@@ -817,6 +828,7 @@ impl Supervisor {
                 cwd,
                 model,
                 effort,
+                instructions,
             } => {
                 if name == "sous" {
                     bail!("sous is reserved");
@@ -838,7 +850,27 @@ impl Supervisor {
                         effort: effort.clone(),
                         permissions: settings::for_kitchen(&self.home)?.permissions,
                         overlay: Value::Null,
+                        instructions: instructions.clone(),
                     },
+                )
+            }
+            Request::Instructions { name, set } => {
+                let Some(agent) = self.state.agents.get_mut(name.as_str()) else {
+                    bail!("unknown agent: {name}");
+                };
+                if agent.role == "sous" {
+                    bail!(
+                        "the sous's instructions are the kitchen's own; give instructions to a cook"
+                    );
+                }
+                if let Some(text) = set {
+                    claude::write_cook_prompt(&self.home, name, &agent.role, Some(text))?;
+                    agent.instructions = Some(text.clone());
+                    self.save()?;
+                }
+                let agent = &self.state.agents[name.as_str()];
+                Ok(
+                    json!({"name": agent.name, "role": agent.role, "instructions": agent.instructions}),
                 )
             }
             Request::Ticket {
@@ -2109,6 +2141,8 @@ struct Profile {
     permissions: Permissions,
     /// A replacement thread keeps the saved cook's `.kitchen.json` overlay; a hire reads the file.
     overlay: Value,
+    /// The cook's own instructions, in place of its role's text.
+    instructions: Option<String>,
 }
 /// The host `state` keeps its agents in: the one its first agent was saved with, tmux for a
 /// kitchen saved before that was kept, else the settings' choice.

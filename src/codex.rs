@@ -512,7 +512,7 @@ impl Runtime {
             "thread/name/set",
             json!({"threadId": agent.session, "name": name}),
         )?;
-        let role = role(home, &agent.role)?;
+        let role = role(home, agent)?;
         let dirs = session::shared_dirs(home)?;
         self.client()?.start_turn(agent, &role, &dirs)
     }
@@ -839,8 +839,8 @@ fn tier(agent: &Agent) -> Option<&str> {
     agent.model.as_deref().filter(|m| TIERS.contains(m))
 }
 
-fn role(home: &Path, role: &str) -> Result<String> {
-    let role = std::fs::read_to_string(session::role_prompt_path(home, role))?;
+fn role(home: &Path, agent: &Agent) -> Result<String> {
+    let role = std::fs::read_to_string(session::prompt_path(home, agent))?;
     Ok(format!(
         "{role}\nWhen a sandbox restriction blocks work required by your ticket (network or writing outside the folder), request the native permission escalation with a concrete justification; do not report failure without requesting it. Acknowledge these standing instructions briefly, then wait for your first ticket. Do no work yet."
     ))

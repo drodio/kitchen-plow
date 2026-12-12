@@ -281,7 +281,7 @@ impl Adapter for Agy {
             .mode(0o600)
             .open(d.join("token"))?
             .write_all(token.as_bytes())?;
-        let role = fs::read_to_string(crate::session::role_prompt_path(home, &agent.role))?;
+        let role = fs::read_to_string(crate::session::prompt_path(home, agent))?;
         fs::write(
             rules.join("kitchen-role.md"),
             format!(

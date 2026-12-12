@@ -181,6 +181,19 @@ pub fn role_prompt_path(home: &Path, role: &str) -> PathBuf {
     home.join("plugin/roles").join(format!("{role}.md"))
 }
 
+/// Where a cook with its own instructions has its prompt; agent names are file-name safe.
+pub fn own_prompt_path(home: &Path, name: &str) -> PathBuf {
+    home.join("plugin/cooks").join(format!("{name}.md"))
+}
+
+/// The prompt file `agent` launches with: its own, or its role's.
+pub fn prompt_path(home: &Path, agent: &crate::state::Agent) -> PathBuf {
+    match agent.instructions {
+        Some(_) => own_prompt_path(home, &agent.name),
+        None => role_prompt_path(home, &agent.role),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
