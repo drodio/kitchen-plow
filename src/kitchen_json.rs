@@ -17,14 +17,17 @@ pub const GLOBAL: &str = "kitchen.json";
 pub struct File {
     sous: Role,
     pub cooks: Role,
-    /// Named accounts a Claude cook can be hired under with `kitchen hire --account NAME`.
+    /// Named accounts a Claude cook can be hired under with `kitchen hire --account NAME`. Only
+    /// the global file, which is the user's own and private, may name them, since a launcher
+    /// runs a command.
     accounts: std::collections::BTreeMap<String, Account>,
 }
 
 /// A Claude account: `launcher` is a command kitchen starts the cook through, with Claude's own
 /// command line as its arguments. It selects the account, for example by setting
 /// `CLAUDE_CONFIG_DIR` or reading a token from a password manager, and then runs that command
-/// line, so no credential passes through kitchen.
+/// line, so no credential passes through kitchen. It must `exec` that command line, so the
+/// cook's process is Claude itself and Claude's hooks are matched to the cook.
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Account {
@@ -124,6 +127,12 @@ fn load(path: &Path, private: bool) -> Result<File> {
         ),
         _ => anyhow!("{}: {e}", path.display()),
     })?;
+    if !private && !file.accounts.is_empty() {
+        bail!(
+            "{}: name accounts in the global {GLOBAL}, not in a kitchen folder's file",
+            path.display()
+        );
+    }
     let folder = path.parent().context("kitchen.json has no folder")?;
     let dirs = [
         &mut file.sous.claude.plugin_dirs,
@@ -198,7 +207,6 @@ fn dotted_server(key: &str) -> Option<&str> {
 impl File {
     /// Lays the blocks agents use, the sous's Claude block and the cooks' three, over this one's.
     fn layer(&mut self, top: File) {
-        self.accounts.extend(top.accounts);
         self.sous.claude.layer(top.sous.claude);
         self.cooks.claude.layer(top.cooks.claude);
         // agy copies plugins into one workspace by folder name, so a folder plugin replaces a
