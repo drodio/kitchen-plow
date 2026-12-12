@@ -812,8 +812,9 @@ fn statusline_composes_user_command_and_is_silent_on_error() {
 fn status_names_the_owner_a_cook_was_hired_for() {
     let k = Kitchen::new();
     k.open();
-    k.call(&["hire", "eng", "--owner", "Ada Lovelace"]);
-    k.call(&["hire", "qa"]);
+    k.call(&["hire", "eng", "--owner", " Ada Lovelace "]);
+    // A blank owner is no owner.
+    k.call(&["hire", "qa", "--owner", "  "]);
     k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "qa")["ready"] == true);
     let status = k.call(&["status"]);
     let row = |name: &str| {

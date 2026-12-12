@@ -421,7 +421,9 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
                 cwd,
                 model,
                 effort,
-                owner,
+                owner: owner
+                    .map(|o| o.trim().to_string())
+                    .filter(|o| !o.is_empty()),
             }
         }
         Action::ClockOut { name } => Request::ClockOut { name },
