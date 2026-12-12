@@ -400,8 +400,8 @@ pub fn launch(home: &Path, agent: &crate::state::Agent, resume: Option<&str>) ->
         let root = crate::project::kitchen_root(home).context("invalid kitchen home")?;
         fs::write(home.join("plugin/roles/sous.md"), sous_instructions(root)?)?;
     }
-    let overlay = crate::kitchen_json::read(home)?;
-    let overlay = overlay.claude(name == "sous");
+    let file = crate::kitchen_json::read(home)?;
+    let overlay = file.claude(name == "sous");
     // A long command such as a review may take its Bash call up to an hour, as an explicit timeout;
     // the file can change that. Kitchen's own settings go over the file's.
     let mut settings = json!({"env":{"BASH_MAX_TIMEOUT_MS":"3600000"}});
@@ -483,6 +483,18 @@ pub fn launch(home: &Path, agent: &crate::state::Agent, resume: Option<&str>) ->
         if let Some(value) = value {
             launch.args.extend([flag.into(), value.clone()]);
         }
+    }
+    // The account's launcher runs Claude's command line, so it can choose the login first.
+    if let Some(account) = &agent.account {
+        let launcher = file.launcher(account)?;
+        let claude = std::mem::replace(&mut launch.program, launcher[0].clone());
+        let args = std::mem::take(&mut launch.args);
+        launch.args = launcher[1..]
+            .iter()
+            .cloned()
+            .chain([claude])
+            .chain(args)
+            .collect();
     }
     Ok(launch)
 }

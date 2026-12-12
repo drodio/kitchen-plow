@@ -97,6 +97,9 @@ enum Action {
         /// Reasoning effort; Claude Code maps ultra to max.
         #[arg(long)]
         effort: Option<String>,
+        /// Run a Claude cook under an account named in kitchen.json's accounts.
+        #[arg(long)]
+        account: Option<String>,
     },
     /// Stop a cook and mark its outstanding work interrupted.
     ClockOut { name: String },
@@ -393,6 +396,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             cwd,
             model,
             effort,
+            account,
         } => {
             kitchen_json::read(&home)?;
             if backend != session::Backend::Claude {
@@ -417,6 +421,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
                 cwd,
                 model,
                 effort,
+                account,
             }
         }
         Action::ClockOut { name } => Request::ClockOut { name },

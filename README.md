@@ -63,6 +63,7 @@ You rarely need these. Each prints indented JSON (`--pretty` is still accepted a
 | `kitchen status` | Shows every cook, what it's doing and its unread reports. |
 | `kitchen hire eng` | Adds a cook named eng. `kitchen roles` lists the roles it can take. |
 | `kitchen hire reviewer --backend codex` | Adds a Codex cook. |
+| `kitchen hire eng --account work` | Adds a Claude cook that runs under the account `work` from `kitchen.json`'s `accounts` (see [Accounts](#accounts)). |
 | `kitchen hire gem --backend agy` | Adds an `agy` (Google Antigravity) cook. Needs `agy` installed and signed in; pass `--model` to pick from `agy models`. |
 | `kitchen ticket eng "Write hello.txt"` | Gives eng a task; it waits until eng is free. |
 | `kitchen schedule add standup --at 09:00 --days mon-fri "Summarize yesterday's merged PRs."` | Sends a ticket on a recurring timer (`--every` or `--at`). Tickets the sous by default; pass `--to NAME` for a cook. With `--run CMD` it runs a command instead, ticketing only its failures; the command runs as an outside caller, so it can `kitchen ticket sous` itself. `ls`, `rm` and `resume` manage schedules. |
@@ -251,6 +252,26 @@ kitchen while an agent sits at that prompt can make Claude write `disabledMcpjso
 
 A kitchen that kept claude.ai connectors to the sous with the old `.mcp.kitchen.json` setting `"connectors": "sous"`
 should now set `"disableClaudeAiConnectors": true` in `cooks.claude.settings`.
+
+### Accounts
+
+To run some Claude cooks under another Claude account, name each account in `accounts` with a `launcher`: a command
+kitchen starts the cook through, with Claude's whole command line as its arguments. The launcher selects the account
+and then runs that command line, so no credential passes through kitchen:
+
+```json
+{"accounts": {
+  "work": {"launcher": ["/usr/bin/env", "CLAUDE_CONFIG_DIR=/Users/me/.claude-work"]},
+  "team": {"launcher": ["/Users/me/bin/claude-team"]}
+}}
+```
+
+Here `work` uses a configuration folder you logged in to once with `CLAUDE_CONFIG_DIR=/Users/me/.claude-work claude`,
+and `claude-team` is your own script that, for example, reads a `claude setup-token` token from a password manager,
+exports it as `CLAUDE_CODE_OAUTH_TOKEN` and runs `exec "$@"`. Claude can't open Remote Control with such a token.
+`kitchen hire eng --account work` hires the cook under `work`; the cook keeps its account when it is resumed or
+restarted, and `kitchen status` shows it. A folder's `.kitchen.json` account replaces a global one of the same name.
+Accounts are for Claude cooks; a hire with `--account` and another backend is refused.
 
 ## Code review
 
