@@ -909,7 +909,6 @@ pub fn write_role(home: &Path, name: &str) -> Result<()> {
     Ok(write_prompt(home, &role)?)
 }
 
-/// Writes `role`'s prompt, the core then the role's own text, where every backend reads it.
 /// Writes the prompt cook `name` launches with: the core plus its own `instructions`, or else its
 /// role's, which [`write_role`] checks.
 pub fn write_cook_prompt(
@@ -926,6 +925,7 @@ pub fn write_cook_prompt(
     Ok(fs::write(path, format!("{CORE}\n{text}"))?)
 }
 
+/// Writes `role`'s prompt, the core then the role's own text, where every backend reads it.
 fn write_prompt(home: &Path, role: &Role) -> std::io::Result<()> {
     let path = crate::session::role_prompt_path(home, &role.name);
     fs::write(path, format!("{CORE}\n{}", role.body))

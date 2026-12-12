@@ -5929,6 +5929,31 @@ fn open_finds_a_newer_supervisor_running_instead_of_starting_another() {
 }
 
 #[test]
+fn hire_with_instructions_is_refused_by_a_supervisor_that_predates_them() {
+    let k = Kitchen::new();
+    k.open();
+    let file = k.home.path().join("instructions.md");
+    fs::write(&file, "Run make check.\n").unwrap();
+    let older = replace_supervisor(
+        &k,
+        r#"{"version":7,"ok":true,"backends":["claude","codex","agy"]}"#,
+        None,
+    );
+    let out = k
+        .command()
+        .args(["hire", "mine", "--instructions", file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    drop(older);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        error.contains("doesn't support hire --instructions"),
+        "{error}"
+    );
+}
+
+#[test]
 fn update_does_not_kill_a_process_that_stops_looking_like_the_supervisor() {
     let (k, exe) = installed_kitchen(Kitchen::new());
     let out = k
