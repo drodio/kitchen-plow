@@ -417,6 +417,7 @@ fn spooled_completion_survives_retirement_and_replacement() {
                     backend: Backend::Claude,
                     model: None,
                     effort: None,
+                    owner: None,
                     permissions: Permissions::Auto,
                     overlay: Value::Null,
                 },

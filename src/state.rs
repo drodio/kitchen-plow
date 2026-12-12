@@ -12,6 +12,9 @@ pub struct Agent {
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
+    /// The person the agent works for, as given at hire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     /// Resolved from settings at hire; an agent saved before settings existed resumes as `auto`.
     #[serde(default)]
     pub permissions: crate::settings::Permissions,

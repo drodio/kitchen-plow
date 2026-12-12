@@ -809,6 +809,28 @@ fn statusline_composes_user_command_and_is_silent_on_error() {
 }
 
 #[test]
+fn status_names_the_owner_a_cook_was_hired_for() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "eng", "--owner", "Ada Lovelace"]);
+    k.call(&["hire", "qa"]);
+    k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "qa")["ready"] == true);
+    let status = k.call(&["status"]);
+    let row = |name: &str| {
+        status["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(row("eng")["owner"], "Ada Lovelace");
+    assert!(row("qa").get("owner").is_none(), "{status}");
+    assert!(row("sous").get("owner").is_none(), "{status}");
+}
+
+#[test]
 fn launch_preserves_remote_name_model_and_effort() {
     let k = Kitchen::new();
     k.open();

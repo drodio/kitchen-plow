@@ -474,6 +474,7 @@ impl Supervisor {
             backend,
             model,
             effort,
+            owner,
             permissions,
             overlay,
         } = profile;
@@ -489,6 +490,7 @@ impl Supervisor {
             backend,
             model: backend.model(model.as_deref())?,
             effort: backend.effort(effort.as_deref()),
+            owner,
             permissions,
             handle: Handle::Starting,
             ready: false,
@@ -641,6 +643,7 @@ impl Supervisor {
                 backend: old.backend,
                 model: old.model.clone(),
                 effort: old.effort.clone(),
+                owner: old.owner.clone(),
                 permissions: old.permissions,
                 overlay: old.overlay.clone(),
             },
@@ -804,6 +807,7 @@ impl Supervisor {
                         backend: Backend::Claude,
                         model: model.clone(),
                         effort: effort.clone(),
+                        owner: None,
                         permissions,
                         overlay: Value::Null,
                     },
@@ -817,6 +821,7 @@ impl Supervisor {
                 cwd,
                 model,
                 effort,
+                owner,
             } => {
                 if name == "sous" {
                     bail!("sous is reserved");
@@ -836,6 +841,7 @@ impl Supervisor {
                         backend: *backend,
                         model: model.clone(),
                         effort: effort.clone(),
+                        owner: owner.clone(),
                         permissions: settings::for_kitchen(&self.home)?.permissions,
                         overlay: Value::Null,
                     },
@@ -969,6 +975,9 @@ impl Supervisor {
                         }
                         if a.permissions != Permissions::Auto {
                             row["permissions"] = json!(a.permissions);
+                        }
+                        if let Some(owner) = &a.owner {
+                            row["owner"] = json!(owner);
                         }
                         row
                     }).collect();
@@ -2106,6 +2115,7 @@ struct Profile {
     backend: Backend,
     model: Option<String>,
     effort: Option<String>,
+    owner: Option<String>,
     permissions: Permissions,
     /// A replacement thread keeps the saved cook's `.kitchen.json` overlay; a hire reads the file.
     overlay: Value,
