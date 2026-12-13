@@ -456,7 +456,8 @@ fn hook_ignores_state_from_a_newer_kitchen() {
         (7, true),
         (8, true),
         (9, true),
-        (10, false),
+        (10, true),
+        (11, false),
         (0, false),
     ] {
         let home = k.home.path().join(format!("kitchens/v{version}"));
@@ -1476,13 +1477,13 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     let saved = fs::read(&state_path).unwrap();
     close_keeping_record(&k);
     let mut state: Value = serde_json::from_slice(&saved).unwrap();
-    state["version"] = json!(10);
+    state["version"] = json!(11);
     fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
     let out = k.command().args(["open", "--detach"]).output().unwrap();
     assert!(!out.status.success());
     let log = fs::read_to_string(k.instance().join("supervisor.log")).unwrap();
     assert!(
-        log.contains("UNSUPPORTED: state file") && log.contains("uses kitchen format version 10"),
+        log.contains("UNSUPPORTED: state file") && log.contains("uses kitchen format version 11"),
         "{log}"
     );
 }
@@ -3984,6 +3985,54 @@ fn statusline_context_is_used_for_status_and_report_snapshots() {
     );
 }
 
+#[test]
+fn statusline_rate_limits_show_in_status_once_claude_reports_them() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    let ready = k.wait(|s| agent(s, "worker")["ready"] == true);
+    let execution = agent(&ready, "worker")["execution"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let statusline = |payload: Value| {
+        let mut child = k
+            .command()
+            .arg("statusline")
+            .env("KITCHEN_INSTANCE", k.instance())
+            .env("KITCHEN_AGENT", "worker")
+            .env("KITCHEN_EXECUTION", &execution)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{payload}").unwrap();
+        assert!(child.wait_with_output().unwrap().status.success());
+    };
+    let row = |status: &Value| {
+        status["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "worker")
+            .unwrap()
+            .clone()
+    };
+    // Before its first reply a session reports no rate_limits, and status shows none.
+    statusline(json!({"context_window":{"used_percentage":1.0}}));
+    k.wait(|s| agent(s, "worker")["context"]["percent"] == 1.0);
+    assert!(row(&k.call(&["status"])).get("rate_limits").is_none());
+    let limits = json!({
+        "five_hour":{"used_percentage":23.5,"resets_at":1738425600},
+        "seven_day":{"used_percentage":41.2,"resets_at":1738857600}
+    });
+    statusline(json!({"context_window":{"used_percentage":2.0},"rate_limits":limits}));
+    k.wait(|s| agent(s, "worker")["context"]["percent"] == 2.0);
+    let status = k.call(&["status"]);
+    assert_eq!(row(&status)["rate_limits"], limits);
+    assert_eq!(row(&status)["ctx_percent"], 2.0);
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .env_clear()
@@ -6086,7 +6135,7 @@ fn release_state_from_version_1_resumes_its_agents_as_auto() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 9);
+    assert_eq!(saved["version"], 10);
 }
 
 fn wait_for_exit(pid: i64) {
@@ -6241,7 +6290,7 @@ fn release_state_from_version_2_resumes_its_agents() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 9);
+    assert_eq!(saved["version"], 10);
 }
 
 #[test]

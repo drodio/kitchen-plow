@@ -1036,6 +1036,7 @@ impl AccountRuntime {
                         percent: max
                             .filter(|m| *m > 0)
                             .map(|m| (input.saturating_mul(100) / m) as f64),
+                        rate_limits: None,
                     })
                 }
                 _ => continue,

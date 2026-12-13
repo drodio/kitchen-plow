@@ -990,6 +990,9 @@ impl Supervisor {
                         if let Some(account) = &a.account {
                             row["account"] = json!(account);
                         }
+                        if let Some(limits) = a.context.as_ref().and_then(|c| c.rate_limits.as_ref()) {
+                            row["rate_limits"] = limits.clone();
+                        }
                         if a.permissions != Permissions::Auto {
                             row["permissions"] = json!(a.permissions);
                         }

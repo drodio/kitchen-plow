@@ -74,9 +74,14 @@ pub fn run() -> Result<()> {
         && let Some(percent) = payload["context_window"]["used_percentage"].as_f64()
         && let Ok(execution) = env::var("KITCHEN_EXECUTION")
     {
+        let mut usage = json!({"percent":percent});
+        // Claude Code adds the plan's usage windows once the session has had a reply.
+        if payload["rate_limits"].is_object() {
+            usage["rate_limits"] = payload["rate_limits"].clone();
+        }
         let _ = crate::platform::atomic(
             &home.join("agents").join(execution).join("context.json"),
-            &serde_json::to_vec(&json!({"percent":percent}))?,
+            &serde_json::to_vec(&usage)?,
         );
     }
     let mut prefix = String::new();
