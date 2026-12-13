@@ -832,10 +832,10 @@ impl Supervisor {
                     }
                     if model
                         .as_deref()
-                        .is_some_and(|m| crate::codex::TIERS.contains(&m))
+                        .is_none_or(|m| crate::codex::TIERS.contains(&m))
                     {
                         bail!(
-                            "a tier shorthand picks an OpenAI model; pass the provider's model ID with --model"
+                            "--provider needs the provider's model ID in --model; Codex's default and the tier shorthands are OpenAI models"
                         );
                     }
                 }

@@ -238,8 +238,8 @@ A Codex cook can run on another provider that speaks the Responses API, such as 
 ```
 
 The cook keeps its provider when it resumes, and `kitchen status` shows it.
-Codex refuses an ID it doesn't know when the cook starts. The tier shorthands (sol, luna, astra) name OpenAI models, so
-`--provider` takes a full model ID. Hiring still needs `codex login`.
+Codex refuses an ID it doesn't know when the cook starts. Codex's default model and the tier shorthands (sol, luna,
+astra) are OpenAI models, so `--provider` needs the provider's model ID in `--model`. Hiring still needs `codex login`.
 
 `pluginDirs` load plugin folders (relative to the kitchen folder) without installing them, `mcpServers` adds servers
 in the `.mcp.json` format, and environment variables go in Claude's own `settings.env`. Claude and agy agents read the

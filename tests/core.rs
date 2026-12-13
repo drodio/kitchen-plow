@@ -2745,9 +2745,15 @@ fn codex_cook_on_another_provider_keeps_it_across_resumes() {
             String::from_utf8_lossy(&out.stderr)
         );
     };
+    for backend in ["claude", "agy"] {
+        refused(
+            &["hire", "c", "--backend", backend, "--provider", "or"],
+            "--provider is for Codex cooks",
+        );
+    }
     refused(
-        &["hire", "c", "--backend", "claude", "--provider", "or"],
-        "--provider is for Codex cooks",
+        &["hire", "c", "--backend", "codex", "--provider", "or"],
+        "--provider needs the provider's model ID",
     );
     refused(
         &[
@@ -2760,7 +2766,7 @@ fn codex_cook_on_another_provider_keeps_it_across_resumes() {
             "--model",
             "sol",
         ],
-        "pass the provider's model ID",
+        "--provider needs the provider's model ID",
     );
     k.call(&[
         "hire",
@@ -2779,8 +2785,10 @@ fn codex_cook_on_another_provider_keeps_it_across_resumes() {
         let sent = requests.iter().filter(|r| r["method"] == method);
         sent.map(|r| r["params"].clone()).collect::<Vec<_>>()
     };
-    // Hires start their threads in order; the model itself goes with each turn.
+    // A hire answers once its thread has started, so threads start in hire order; the model
+    // itself goes with each turn.
     let starts = sent("thread/start");
+    assert_eq!(starts.len(), 2);
     let (grok, plain) = (&starts[0], &starts[1]);
     assert!(
         sent("turn/start")
