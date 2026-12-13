@@ -22,14 +22,16 @@ use std::path::PathBuf;
 /// Version 6 adds command schedules; a version 5 supervisor would add one as a ticket schedule.
 /// Version 7 adds a hire's MCP grants; a version 6 supervisor would hire the cook without them.
 /// This build refuses a hire that carries them.
-pub const VERSION: u64 = 7;
+/// Version 10 adds a hire's `owner`; a version 9 supervisor would hire the cook without it.
+pub const VERSION: u64 = 10;
 /// The state format this build writes and the newest it reads. It counts on from `VERSION` 5,
 /// which state shared until then, so a new field in state alone needs no new request format.
 /// Version 6 adds `schedules`; a version 5 binary would drop them on save.
 /// Version 7 adds command schedules; a version 6 binary would load one as a ticket schedule.
 /// Version 8 adds each cook's MCP grants; a version 7 binary would drop them on save, as this
 /// build does.
-pub const STATE_VERSION: u64 = 8;
+/// Version 11 adds each cook's `owner`; a version 10 binary would drop it on save.
+pub const STATE_VERSION: u64 = 11;
 /// One control-socket request. Variant and field names are the wire format; old clients send them
 /// without `version`, so fields they never sent need a default.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
