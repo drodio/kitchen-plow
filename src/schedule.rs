@@ -220,7 +220,9 @@ impl Run {
     pub fn start(command: &Command, now: u64) -> std::io::Result<Run> {
         use std::os::unix::process::CommandExt;
         let output = tempfile::tempfile()?;
-        let mut sh = std::process::Command::new("sh");
+        let sh =
+            crate::platform::program("sh").map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+        let mut sh = std::process::Command::new(sh);
         sh.args(["-c", &command.run])
             .current_dir(&command.cwd)
             .stdin(std::process::Stdio::null())

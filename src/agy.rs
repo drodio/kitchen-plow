@@ -72,7 +72,7 @@ impl Server {
     }
     /// curl for one Connect unary call, and the config it reads on stdin, so neither the token
     /// nor the body is in argv. The server is on localhost, so proxies are bypassed.
-    fn request(&self, service: &str, method: &str, body: &Value) -> (Command, String) {
+    fn request(&self, service: &str, method: &str, body: &Value) -> Result<(Command, String)> {
         let escape = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
         let config = format!(
             "url = \"http://127.0.0.1:{}/{service}/{method}\"\nheader = \"x-antigravity-csrf-token: {}\"\ndata = \"{}\"\n",
@@ -80,7 +80,7 @@ impl Server {
             escape(&self.token),
             escape(&body.to_string())
         );
-        let mut curl = Command::new("curl");
+        let mut curl = Command::new(crate::platform::program("curl")?);
         curl.args([
             "--silent",
             "--show-error",
@@ -99,10 +99,10 @@ impl Server {
             "-H",
             "Connect-Protocol-Version: 1",
         ]);
-        (curl, config)
+        Ok((curl, config))
     }
     fn call(&self, service: &str, method: &str, body: Value) -> Result<Value> {
-        self.send(self.request(service, method, &body), method)
+        self.send(self.request(service, method, &body)?, method)
     }
     fn send(&self, (mut curl, config): (Command, String), method: &str) -> Result<Value> {
         let mut child = curl
@@ -626,8 +626,10 @@ mod tests {
         let (port, _requests) = server(conversation);
         let (_root, home, agent) = kitchen(port);
         let server = Server::find(&dir(&home, &agent)).unwrap().unwrap();
-        let (mut curl, config) =
-            server.request(LS, "GetCascadeTrajectoryExecutorMetadatas", &json!({}));
+        let (mut curl, config) = server
+            .request(LS, "GetCascadeTrajectoryExecutorMetadatas", &json!({}))
+            .unwrap();
+        assert!(Path::new(curl.get_program()).is_absolute(), "curl by path");
         for proxy in ["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"] {
             curl.env(proxy, "http://127.0.0.1:9");
         }
