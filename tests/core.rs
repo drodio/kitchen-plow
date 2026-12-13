@@ -922,11 +922,16 @@ fn a_cook_under_an_account_does_not_inherit_the_default_accounts_login() {
     let mut open = k.command();
     for var in [
         "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CONFIG_DIR",
         "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
     ] {
         open.env(var, "default-account");
     }
+    // Claude settings that don't choose a login still reach every cook.
+    open.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "1234");
     assert!(
         open.args(["open", "--detach"])
             .output()
@@ -949,10 +954,14 @@ fn a_cook_under_an_account_does_not_inherit_the_default_accounts_login() {
     };
     let (eng, plain) = (launch_env("eng"), launch_env("plain"));
     assert_eq!(eng["PROFILE_SENTINEL"], "work");
+    assert_eq!(eng["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "1234");
     for var in [
         "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CONFIG_DIR",
         "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
     ] {
         assert!(eng[var].is_null(), "{var} reached the work cook: {eng}");
         // A cook without an account keeps the default login.
