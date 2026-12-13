@@ -277,6 +277,12 @@ MCP servers or `CLAUDE.md`. Kitchen marks Claude's first-run questions answered 
 cook's folder, so its project settings, hooks and `.mcp.json` load without asking, as they would once you trust a
 folder yourself. A launcher that sets `CLAUDE_CONFIG_DIR` itself, like `work` above, uses that folder and its
 settings instead. Account names must be letters, digits, `_`, `-` or `.`.
+An account supports two kinds of login: a subscription login kept in its configuration folder, or credentials its
+launcher passes explicitly (a token, or a cloud provider's keys). Logins stored outside that folder are not supported:
+a keyless Claude Console sign-in, and the Google and Azure default credentials (gcloud's application default
+credentials, `GOOGLE_APPLICATION_CREDENTIALS`, Azure's default chain) that Vertex and Foundry would otherwise fall back
+to, so a Vertex or Foundry launcher must pass its credentials explicitly. If a cook stops at Claude's first-run
+screen, as in a new folder a launcher names itself, run `kitchen attach <cook>` once to answer it there.
 A launcher must `exec` its arguments: kitchen matches Claude's hooks to the cook by its process, so a launcher that
 stays running as Claude's parent loses the cook's reports. `kitchen hire eng --account work` hires the cook under
 `work`; the cook keeps its account when it is resumed or restarted, and `kitchen status` shows it. A launcher runs a
