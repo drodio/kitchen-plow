@@ -489,6 +489,13 @@ pub fn launch(home: &Path, agent: &crate::state::Agent, resume: Option<&str>) ->
     // own login must not reach it: Claude would prefer an inherited token over the account's.
     if let Some(account) = &agent.account {
         launch.unset = ACCOUNT_VARS.iter().map(|v| v.to_string()).collect();
+        // Without a config folder Claude would read ~/.claude, the default account's settings and
+        // credentials; this one is the account's own unless its launcher names another.
+        let config = home.join("accounts").join(account);
+        fs::create_dir_all(&config)?;
+        launch
+            .env
+            .insert("CLAUDE_CONFIG_DIR".into(), config.display().to_string());
         let launcher = file.launcher(account)?;
         let claude = std::mem::replace(&mut launch.program, launcher[0].clone());
         let args = std::mem::take(&mut launch.args);
@@ -505,13 +512,13 @@ pub fn launch(home: &Path, agent: &crate::state::Agent, resume: Option<&str>) ->
 /// The variables that choose which Claude login, endpoint or configuration a cook runs with.
 /// ANTHROPIC_* goes whole, model overrides such as ANTHROPIC_MODEL included: a launcher sets
 /// what its account needs.
-/// Cloud credentials such as AWS_* stay: Claude reads them only when a CLAUDE_CODE_USE_* switch
-/// (cleared here) says so, and other tools need them.
+/// AWS_* goes too: a launcher that turns on Bedrock must bring the account's own credentials.
 const ACCOUNT_VARS: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
     "CLAUDE_CODE_OAUTH_*",
     "CLAUDE_CODE_USE_*",
     "ANTHROPIC_*",
+    "AWS_*",
 ];
 
 /// The route line of a notice; kitchen-view (plugin-view/hooks/view.tsx) matches it exactly.
