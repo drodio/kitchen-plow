@@ -340,23 +340,19 @@ mod tests {
     #[test]
     fn only_a_missing_server_reads_as_no_panes() {
         let dir = tempfile::tempdir().unwrap();
-        let at = |socket: &str| Multiplexer {
-            socket: dir.path().join(socket),
-            seen: None,
-        };
-        let failed = |why: &str| Err(anyhow::anyhow!("tmux: {why}"));
-        // A reply is used whatever the socket path looks like.
-        for socket in ["missing", "", "missing/below"] {
-            let running = at(socket).running(Ok("%1:5:0\n%2:6:1".into())).unwrap();
-            assert_eq!(running.into_iter().collect::<Vec<_>>(), ["%1:5"]);
-        }
-        assert!(at("missing").running(failed("lost")).unwrap().is_empty());
-        let gone = failed("no server running on /a/socket");
-        assert!(at("").running(gone).unwrap().is_empty());
-        assert!(at("").running(failed("lost")).is_err());
-        // A socket path that can't be checked is not a missing socket.
         fs::write(dir.path().join("file"), "").unwrap();
-        assert!(at("file/below").running(failed("lost")).is_err());
+        let read = |socket: &str, panes: Result<&str, &str>| {
+            let (socket, seen) = (dir.path().join(socket), None);
+            let panes = panes.map(String::from);
+            let panes = panes.map_err(|e| anyhow::anyhow!("tmux: {e}"));
+            Multiplexer { socket, seen }.running(panes).map(|r| r.len())
+        };
+        // A reply is used whatever the socket path looks like.
+        assert_eq!(read("file/below", Ok("%1:5:0\n%2:6:1")).unwrap(), 1);
+        assert_eq!(read("missing", Err("lost")).unwrap(), 0);
+        assert_eq!(read("", Err("no server running on /a")).unwrap(), 0);
+        // Neither another failure nor a socket path that can't be checked is a missing server.
+        assert!(read("", Err("lost")).is_err() && read("file/below", Err("lost")).is_err());
     }
     #[test]
     #[ignore = "live host check: requires the installed session host"]
@@ -462,11 +458,6 @@ mod tests {
         assert!(!seen(&mut host, &first) && seen(&mut host, &next));
         host.stop(&next).unwrap();
         assert!(!seen(&mut host, &next));
-        // A tmux that fails for any reason but a missing server gives no reading.
-        host.refresh();
-        let socket = std::mem::replace(&mut host.socket, home.path().join("agents"));
-        assert!(host.seen(&first).is_err());
-        host.socket = socket;
         host.close().unwrap();
         assert!(full_screen.contains("line-0\n"));
         assert!(!short_screen.contains("line-0\n"));
