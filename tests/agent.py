@@ -32,12 +32,13 @@ if sys.argv[1:2] == ['resume']:
     # A real Codex UI takes a moment to start before it opens its thread.
     time.sleep(0.3)
 (root / 'launch-args.json').write_text(json.dumps(sys.argv[1:]))
-launch_env = {k:os.environ.get(k) for k in ['CLAUDE_CODE_CHILD_SESSION','CLAUDE_CODE_PARENT_SESSION_ID','CLAUDE_CODE_MAX_OUTPUT_TOKENS','PROFILE_SENTINEL','CLAUDE_CODE_OAUTH_TOKEN','CLAUDE_CODE_OAUTH_REFRESH_TOKEN','CLAUDE_CODE_USE_BEDROCK','CLAUDE_CONFIG_DIR','ANTHROPIC_API_KEY','ANTHROPIC_BASE_URL','AWS_ACCESS_KEY_ID']}
+launch_env = {k:os.environ.get(k) for k in ['CLAUDE_CODE_CHILD_SESSION','CLAUDE_CODE_PARENT_SESSION_ID','CLAUDE_CODE_MAX_OUTPUT_TOKENS','PROFILE_SENTINEL','CLAUDE_CODE_OAUTH_TOKEN','CLAUDE_CODE_OAUTH_REFRESH_TOKEN','CLAUDE_CODE_USE_BEDROCK','CLAUDE_CONFIG_DIR','ANTHROPIC_API_KEY','ANTHROPIC_BASE_URL','AWS_ACCESS_KEY_ID','CODEX_HOME']}
 launch_env['rex'] = sorted(k for k in os.environ if k.startswith(('REX_', 'OSC7577_', 'TERM_PROGRAM')))
 (root / 'launch-env.json').write_text(json.dumps(launch_env))
 if sys.argv[1:2] == ['resume']:
     # Opening the thread is what makes the mock app server report the UI's check-in.
-    (fixture / f'codex-ui-{sys.argv[2]}').touch()
+    control = Path(os.environ.get('CODEX_HOME', '')) / 'app-server-control'
+    (control if control.is_dir() else fixture).joinpath(f'codex-ui-{sys.argv[2]}').touch()
     while True:
         time.sleep(1)
 

@@ -52,7 +52,7 @@ pub struct Agent {
     /// A Codex cook's `.kitchen.json` thread config from its hire, sent again on every resume.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub overlay: serde_json::Value,
-    /// The kitchen.json account a Claude cook was hired under, kept for every relaunch.
+    /// The kitchen.json account a Claude or Codex cook was hired under, kept for every relaunch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
 }

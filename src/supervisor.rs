@@ -833,10 +833,18 @@ impl Supervisor {
                     bail!("open the kitchen first");
                 }
                 if let Some(account) = account {
-                    if *backend != Backend::Claude {
-                        bail!("--account is for Claude cooks; hire without it");
+                    let file = crate::kitchen_json::read(&self.home)?;
+                    match backend {
+                        Backend::Claude => {
+                            file.launcher(account)?;
+                        }
+                        Backend::Codex => {
+                            file.codex_home(account)?;
+                        }
+                        Backend::Agy => {
+                            bail!("--account is for Claude or Codex cooks; hire without it")
+                        }
                     }
-                    crate::kitchen_json::read(&self.home)?.launcher(account)?;
                 }
                 self.add(
                     name,

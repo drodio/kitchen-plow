@@ -97,7 +97,7 @@ enum Action {
         /// Reasoning effort; Claude Code maps ultra to max.
         #[arg(long)]
         effort: Option<String>,
-        /// Run a Claude cook under an account named in kitchen.json's accounts.
+        /// Run a Claude or Codex cook under an account named in kitchen.json's accounts.
         #[arg(long)]
         account: Option<String>,
     },

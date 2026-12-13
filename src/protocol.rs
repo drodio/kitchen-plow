@@ -32,7 +32,8 @@ pub const VERSION: u64 = 8;
 /// build does.
 /// Version 9 adds each cook's `account`; a version 8 binary would drop it on save and resume the
 /// cook under the default login.
-pub const STATE_VERSION: u64 = 9;
+/// Version 10 permits a Codex account; version 9 would resume it on the default daemon.
+pub const STATE_VERSION: u64 = 10;
 /// One control-socket request. Variant and field names are the wire format; old clients send them
 /// without `version`, so fields they never sent need a default.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -481,6 +482,21 @@ mod tests {
             let reloaded = read_state(saved.clone(), "state file").unwrap();
             assert_eq!(stamp_state(&reloaded).unwrap(), saved);
         }
+    }
+
+    #[test]
+    fn version_9_claude_accounts_remain_readable() {
+        let mut input: Value = serde_json::from_str(&fixture("state.json")).unwrap();
+        input["version"] = json!(9);
+        input["agents"]["worker"]["account"] = json!("claude-work");
+        let state = read_state(input, "state file").unwrap();
+        assert_eq!(
+            state.agents["worker"].account.as_deref(),
+            Some("claude-work")
+        );
+        let saved = stamp_state(&state).unwrap();
+        assert_eq!(saved["version"], json!(10));
+        assert_eq!(saved["agents"]["worker"]["account"], "claude-work");
     }
 
     #[test]

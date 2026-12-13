@@ -17,13 +17,13 @@ pub const GLOBAL: &str = "kitchen.json";
 pub struct File {
     sous: Role,
     pub cooks: Role,
-    /// Named accounts a Claude cook can be hired under with `kitchen hire --account NAME`. Only
+    /// Named accounts a Claude or Codex cook can be hired under with `kitchen hire --account NAME`. Only
     /// the global file, which is the user's own and private, may name them, since a launcher
     /// runs a command.
     accounts: std::collections::BTreeMap<String, Account>,
 }
 
-/// A Claude account: `launcher` is a command kitchen starts the cook through, with Claude's own
+/// A named login: Codex uses `codex_home`; Claude uses `launcher`, a command started with its own
 /// command line as its arguments. It selects the account, for example by setting
 /// `CLAUDE_CONFIG_DIR` or reading a token from a password manager, and then runs that command
 /// line, so no credential passes through kitchen. It must `exec` that command line, so the
@@ -32,6 +32,8 @@ pub struct File {
 #[serde(default)]
 struct Account {
     launcher: Vec<String>,
+    /// Codex owns the login and daemon in this folder; kitchen never reads its credentials.
+    codex_home: Option<PathBuf>,
 }
 
 #[derive(Default, Deserialize)]
@@ -134,6 +136,13 @@ fn load(path: &Path, private: bool) -> Result<File> {
         );
     }
     let folder = path.parent().context("kitchen.json has no folder")?;
+    for account in file.accounts.values_mut() {
+        if let Some(dir) = &mut account.codex_home
+            && !dir.as_os_str().is_empty()
+        {
+            *dir = folder.join(&*dir);
+        }
+    }
     let dirs = [
         &mut file.sous.claude.plugin_dirs,
         &mut file.cooks.claude.plugin_dirs,
@@ -282,6 +291,33 @@ impl File {
                 )
             }
         }
+    }
+
+    /// The login and app-server folder of a named Codex account.
+    pub fn codex_home(&self, name: &str) -> Result<PathBuf> {
+        let Some(account) = self.accounts.get(name) else {
+            let known = self.accounts.keys().cloned().collect::<Vec<_>>();
+            bail!(
+                "no account {name} in kitchen.json; accounts there: {}",
+                if known.is_empty() {
+                    "none".into()
+                } else {
+                    known.join(", ")
+                }
+            );
+        };
+        let path = account
+            .codex_home
+            .as_ref()
+            .filter(|p| !p.as_os_str().is_empty())
+            .with_context(|| format!("account {name} in kitchen.json has no codex_home"))?;
+        let path = std::fs::canonicalize(path).with_context(|| {
+            format!("Codex account {name}: codex_home must be an existing folder")
+        })?;
+        if !path.is_dir() {
+            bail!("Codex account {name}: codex_home must be an existing folder");
+        }
+        Ok(path)
     }
 
     /// The agy block for a cook.
