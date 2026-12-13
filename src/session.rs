@@ -36,7 +36,7 @@ impl Launch {
             .collect();
         if !patterns.is_empty() {
             script.push_str(&format!(
-                "for v in $(compgen -e); do case $v in {}) unset \"$v\";; esac; done; ",
+                "for __kitchen_v in $(compgen -e); do case $__kitchen_v in {}) unset \"$__kitchen_v\";; esac; done; unset __kitchen_v; ",
                 patterns.join("|")
             ));
         }
@@ -438,7 +438,10 @@ mod tests {
             cwd: PathBuf::from("/"),
         };
         let script = launch.shell();
-        assert!(script.contains("case $v in ANTHROPIC_*) unset"), "{script}");
+        assert!(
+            script.contains("case $__kitchen_v in ANTHROPIC_*) unset"),
+            "{script}"
+        );
         assert!(
             !script.contains("owned") && !script.contains("$(id)"),
             "{script}"

@@ -503,6 +503,8 @@ pub fn launch(home: &Path, agent: &crate::state::Agent, resume: Option<&str>) ->
 }
 
 /// The variables that choose which Claude login, endpoint or configuration a cook runs with.
+/// ANTHROPIC_* goes whole, model overrides such as ANTHROPIC_MODEL included: a launcher sets
+/// what its account needs.
 /// Cloud credentials such as AWS_* stay: Claude reads them only when a CLAUDE_CODE_USE_* switch
 /// (cleared here) says so, and other tools need them.
 const ACCOUNT_VARS: &[&str] = &[
