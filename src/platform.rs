@@ -28,21 +28,25 @@ pub fn program(name: &'static str) -> Result<PathBuf> {
     let search = std::env::var_os("PATH").unwrap_or_default();
     let path = find_program(name, &search).with_context(|| {
         format!(
-            "{name} not found in PATH {}; install it or add its folder to PATH",
-            search.to_string_lossy()
+            "{name} not found in PATH; install it or add its folder to PATH using an absolute path"
         )
     })?;
     found.insert(name, path.clone());
     Ok(path)
 }
-/// The first executable file `name` in the absolute folders of `search`.
+/// The first file `name` in the absolute folders of `search` that this user may execute.
 fn find_program(name: &str, search: &std::ffi::OsStr) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::ffi::OsStrExt;
     std::env::split_paths(search)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(name))
         .find(|path| {
-            fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+                return false;
+            };
+            // SAFETY: access only reads the NUL-terminated path, which outlives the call.
+            fs::metadata(path).is_ok_and(|m| m.is_file())
+                && unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } == 0
         })
 }
 
@@ -562,15 +566,18 @@ mod tests {
             }
             dir
         };
-        let (empty, plain, first, second) = (
+        // 0o611 lets others execute the file but not its owner, this user.
+        let (empty, plain, others, first, second) = (
             folder("empty", None),
             folder("plain", Some(0o644)),
+            folder("others", Some(0o611)),
             folder("first", Some(0o755)),
             folder("second", Some(0o755)),
         );
         fs::create_dir(first.join("dir-not-file")).unwrap();
         let search =
-            std::env::join_paths([Path::new("first"), &empty, &plain, &first, &second]).unwrap();
+            std::env::join_paths([Path::new("first"), &empty, &plain, &others, &first, &second])
+                .unwrap();
         let found = find_program("tool", &search).unwrap();
         assert!(found.is_absolute());
         assert_eq!(found, first.join("tool"));
@@ -578,11 +585,11 @@ mod tests {
         assert_eq!(find_program("absent", &search), None);
     }
     #[test]
-    fn a_missing_program_names_itself_and_the_path_searched() {
+    fn a_missing_program_names_itself_but_not_the_path_searched() {
         let error = program("kitchen-no-such-program").unwrap_err().to_string();
-        assert!(
-            error.starts_with("kitchen-no-such-program not found in PATH "),
-            "{error}"
+        assert_eq!(
+            error,
+            "kitchen-no-such-program not found in PATH; install it or add its folder to PATH using an absolute path"
         );
         assert!(program("sh").unwrap().is_absolute());
         assert_eq!(program("sh").unwrap(), program("sh").unwrap());
