@@ -306,7 +306,7 @@ fn a_kitchen_reopened_after_a_suspend_fires_once() {
 fn a_missing_target_pauses_with_one_notice_that_waits_for_a_stopped_sous() {
     let (_home, mut s) = active();
     let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-    s.host = Box::new(CountingHost(calls, false));
+    s.host = Box::new(CountingHost(calls, false, None));
     s.state.agents.insert("sous".into(), serde_json::from_value(json!({"name":"sous","role":"sous","cwd":"/w","execution":"sous-session","handle":{"Hosted":"gone"},"ready":false,"busy":false})).unwrap());
     hourly(&mut s, "gone");
     s.fire_schedules(DUE).unwrap();
@@ -334,7 +334,7 @@ fn a_missing_target_pauses_with_one_notice_that_waits_for_a_stopped_sous() {
 fn a_stopped_target_is_skipped_without_a_failure_or_notice() {
     let (_home, mut s) = active();
     let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-    s.host = Box::new(CountingHost(calls, false));
+    s.host = Box::new(CountingHost(calls, false, None));
     s.state.agents.get_mut("eng").unwrap().handle = Handle::Hosted("stopped".into());
     hourly(&mut s, "eng");
     s.fire_schedules(DUE).unwrap();

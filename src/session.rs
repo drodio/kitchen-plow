@@ -72,9 +72,9 @@ pub trait Host {
     fn refresh(&mut self) {}
     /// Whether the agent was alive at the last reading: for the supervisor's regular check and
     /// for status, which ask about every agent at once. Anything that acts on one agent asks
-    /// `alive`.
-    fn seen(&mut self, handle: &str) -> bool {
-        self.alive(handle)
+    /// `alive`. A reading that can't be taken is an error, never a dead agent.
+    fn seen(&mut self, handle: &str) -> Result<bool> {
+        Ok(self.alive(handle))
     }
     fn owns_hook(&self, _handle: &str, _parent: u32) -> bool {
         false
@@ -131,10 +131,10 @@ impl Handle {
             Self::Terminal(p) => p.alive(),
         }
     }
-    pub fn seen(&self, host: &mut dyn Host) -> bool {
+    pub fn seen(&self, host: &mut dyn Host) -> Result<bool> {
         match self {
             Self::Hosted(h) => host.seen(h),
-            _ => self.alive(host),
+            _ => Ok(self.alive(host)),
         }
     }
     pub fn stop(&self, host: &mut dyn Host) -> Result<()> {

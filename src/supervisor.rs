@@ -229,7 +229,7 @@ impl Supervisor {
             })
             .collect();
         // A cook's saved overlay can hold secrets from .kitchen.json.
-        let agents:Vec<_>=self.state.agents.values().map(|a|json!({"agent":Agent{overlay:Value::Null,..a.clone()},"alive":a.handle.seen(&mut *self.host),"view":a.handle.view(&*self.host),"delivering_seconds":delivering_seconds(&self.home, &self.state, a)})).collect();
+        let agents=self.state.agents.values().map(|a|Ok(json!({"agent":Agent{overlay:Value::Null,..a.clone()},"alive":a.handle.seen(&mut *self.host)?,"view":a.handle.view(&*self.host),"delivering_seconds":delivering_seconds(&self.home, &self.state, a)}))).collect::<Result<Vec<_>>>()?;
         let mut status = json!({"kitchen":crate::project::read(&self.home).ok(),"kitchen_id":self.home.file_name().map(|s|s.to_string_lossy()),"attach_command":attach,"wiki":crate::project::wiki(&self.home)?.0,"notes":self.home.join("notes"),"supervisor_pid":std::process::id(),"agents":agents,"tickets":tickets,"reports":reports,"schedules":self.schedules()});
         if cursor {
             status["cursor"] = json!(format!("{}.{}", self.changes.epoch, self.changes.seq));
@@ -675,7 +675,7 @@ impl Supervisor {
     /// `status --metadata`: who is busy, and who ticketed or reported to whom and when.
     /// Names, states, ids and times only: never a ticket, report, prompt or screen text,
     /// so a dashboard can read it without seeing the work.
-    fn metadata(&mut self) -> Value {
+    fn metadata(&mut self) -> Result<Value> {
         let kitchen = self
             .home
             .file_name()
@@ -691,11 +691,11 @@ impl Supervisor {
             .agents
             .values()
             .map(|a| {
-                let state = a.state(a.handle.seen(&mut *self.host));
+                let state = a.state(a.handle.seen(&mut *self.host)?);
                 let own_sous = if a.name == "sous" { None } else { sous.clone() };
-                json!({"name": a.name, "role": a.role, "state": state, "busy": state == "busy", "sous": own_sous})
+                Ok(json!({"name": a.name, "role": a.role, "state": state, "busy": state == "busy", "sous": own_sous}))
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let tickets: Vec<_> = self
             .state
             .tickets
@@ -718,7 +718,9 @@ impl Supervisor {
                 json!({"id": shown, "from": r.cook, "to": to, "ticket": r.ticket.as_deref().map(crate::state::short), "outcome": r.outcome, "first_seen": r.received_at})
             })
             .collect();
-        json!({"kitchen_id": kitchen, "sous": sous, "agents": agents, "tickets": tickets, "reports": reports})
+        Ok(
+            json!({"kitchen_id": kitchen, "sous": sous, "agents": agents, "tickets": tickets, "reports": reports}),
+        )
     }
     pub fn command(&mut self, request: &Request) -> Result<Value> {
         match request {
@@ -953,12 +955,12 @@ impl Supervisor {
                 self.save()?;
                 Ok(json!({"released":name,"still_running":taken}))
             }
-            Request::StatusMetadata => Ok(self.metadata()),
+            Request::StatusMetadata => self.metadata(),
             Request::Status { full, .. } => {
                 if !*full {
                     let attach = self.attach_command();
-                    let agents:Vec<_>=self.state.agents.values().map(|a| {
-                        let alive=a.handle.seen(&mut *self.host);
+                    let agents=self.state.agents.values().map(|a| {
+                        let alive=a.handle.seen(&mut *self.host)?;
                         let mut row = json!({"name":a.name,"role":a.role,"backend":a.backend,"model":a.model,"effort":a.effort,"state":a.state(alive),"active":a.active.as_deref().map(crate::state::short),"queued":self.state.tickets.iter().filter(|t|t.cook==a.name && t.status=="queued").count(),"unread":self.state.reports.iter().filter(|r|r.cook==a.name && !r.acknowledged).count(),"ctx_percent":a.context.as_ref().and_then(|c|c.percent),"blocked":a.blocked,"ready":a.ready});
                         let active = self.state.tickets.iter().find(|t| a.active.as_ref() == Some(&t.id));
                         if let Some(at) = active.and_then(|t| t.queued_at) {
@@ -973,8 +975,8 @@ impl Supervisor {
                         if a.permissions != Permissions::Auto {
                             row["permissions"] = json!(a.permissions);
                         }
-                        row
-                    }).collect();
+                        Ok(row)
+                    }).collect::<Result<Vec<_>>>()?;
                     return Ok(
                         json!({"kitchen":crate::project::read(&self.home)?,"kitchen_id":self.home.file_name().map(|s|s.to_string_lossy()),"attach_command":attach,"wiki":crate::project::wiki(&self.home)?.0,"notes":self.home.join("notes"),"agents":agents,"unread":self.state.reports.iter().filter(|r|!r.acknowledged).count(),"schedules":self.schedules()}),
                     );
@@ -1822,9 +1824,16 @@ impl Supervisor {
                 if matches!(a.handle, Handle::Starting) {
                     continue;
                 }
-                if (a.ready || outstanding || a.startup_deadline.is_some())
-                    && !a.handle.seen(&mut *self.host)
-                {
+                let gone = (a.ready || outstanding || a.startup_deadline.is_some())
+                    && match a.handle.seen(&mut *self.host) {
+                        Ok(seen) => !seen,
+                        // Without a reading nothing is decided this pass; the next one asks again.
+                        Err(e) => {
+                            eprintln!("{e:#}");
+                            break;
+                        }
+                    };
+                if gone {
                     // The turn keeps running in the backend; only its UI is gone.
                     if adapter(&mut self.claude, &mut self.codex, &mut self.agy, a.backend)
                         .turns_outlive_ui()

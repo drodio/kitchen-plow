@@ -19,27 +19,10 @@ use std::{
 const LS: &str = "exa.language_server_pb.LanguageServerService";
 /// The supervisor ticks far more often than turns change.
 const POLL_EVERY: Duration = Duration::from_secs(1);
-/// A ready cook with no ticket only has news when someone types in its pane.
-const IDLE_POLL_EVERY: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub struct Agy {
-    /// When each cook's server was last asked, by cook name.
-    last_poll: std::collections::HashMap<String, Instant>,
-}
-
-fn poll_every(state: &State, a: &Agent) -> Duration {
-    let ticket = || {
-        state
-            .tickets
-            .iter()
-            .any(|t| t.cook == a.name && t.is_pending())
-    };
-    if !a.ready || a.busy || ticket() {
-        POLL_EVERY
-    } else {
-        IDLE_POLL_EVERY
-    }
+    last_poll: Option<Instant>,
 }
 
 fn dir(home: &Path, agent: &Agent) -> PathBuf {
@@ -374,6 +357,10 @@ impl Adapter for Agy {
         Ok(Some(t.id.clone()))
     }
     fn poll(&mut self, home: &Path, state: &State) -> Result<Events<'static>> {
+        if self.last_poll.is_some_and(|at| at.elapsed() < POLL_EVERY) {
+            return Ok(vec![]);
+        }
+        self.last_poll = Some(Instant::now());
         let mut events = Vec::new();
         for a in state
             .agents
@@ -386,11 +373,6 @@ impl Adapter for Agy {
             {
                 continue;
             }
-            let last = self.last_poll.get(&a.name);
-            if last.is_some_and(|at| at.elapsed() < poll_every(state, a)) {
-                continue;
-            }
-            self.last_poll.insert(a.name.clone(), Instant::now());
             match observe(home, a) {
                 Ok(facts) => events.extend(facts),
                 // A ready cook's odd states are for the sous to read in its pane.
@@ -637,41 +619,6 @@ mod tests {
             &resumed[..],
             [(_, Lifecycle::Started { session: "c1", .. })]
         ));
-    }
-
-    #[test]
-    fn an_idle_cook_is_polled_every_ten_seconds_and_one_with_work_every_second() {
-        let (port, requests) = server(conversation);
-        let (_root, home, mut agent) = kitchen(port);
-        (agent.ready, agent.session) = (true, Some("c1".into()));
-        agent.reported_turns = Some(4);
-        let mut state = State::default();
-        state.agents.insert("basil".into(), agent);
-        let mut agy = Agy::default();
-        let mut polls_after = |state: &State, seconds: u64| {
-            let ago = Instant::now() - Duration::from_secs(seconds);
-            if seconds > 0 {
-                agy.last_poll.insert("basil".into(), ago);
-            }
-            agy.poll(&home, state).unwrap();
-            requests.try_iter().count()
-        };
-        assert_eq!(polls_after(&state, 0), 1, "the first poll asks at once");
-        assert_eq!(polls_after(&state, 9), 0, "idle: not yet");
-        assert_eq!(polls_after(&state, 10), 1, "idle: every ten seconds");
-
-        let ticket = json!({"id":"t9","cook":"basil","text":"go","status":"delivered"});
-        state.tickets.push(serde_json::from_value(ticket).unwrap());
-        assert_eq!(polls_after(&state, 1), 1, "a cook with a ticket");
-        state.tickets[0].status = "done".into();
-        assert_eq!(polls_after(&state, 9), 0, "the ticket is finished");
-
-        state.agents.get_mut("basil").unwrap().busy = true;
-        assert_eq!(polls_after(&state, 1), 1, "a cook in a turn");
-        let basil = state.agents.get_mut("basil").unwrap();
-        (basil.busy, basil.ready, basil.startup_deadline) = (false, false, Some(u64::MAX));
-        assert_eq!(polls_after(&state, 1), 1, "a starting cook");
-        assert_eq!(polls_after(&state, 0), 0, "but not twice within a second");
     }
 
     #[test]
