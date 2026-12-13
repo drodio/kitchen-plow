@@ -269,8 +269,10 @@ and then runs that command line, so no credential passes through kitchen:
 Here `work` uses a configuration folder you logged in to once with `CLAUDE_CONFIG_DIR=/Users/me/.claude-work claude`,
 and `claude-team` is your own script that, for example, reads a `claude setup-token` token from a password manager,
 exports it as `CLAUDE_CODE_OAUTH_TOKEN` and runs `exec "$@"`. Claude can't open Remote Control with such a token.
-Kitchen starts a launcher without the supervisor's own Claude login: `CLAUDE_CONFIG_DIR` and every `ANTHROPIC_*`,
-`CLAUDE_CODE_OAUTH_*` and `CLAUDE_CODE_USE_*` variable are cleared, so the cook runs only on what its launcher sets.
+Kitchen starts a launcher without the supervisor's own Claude login: every `ANTHROPIC_*`, `CLAUDE_CODE_OAUTH_*`,
+`CLAUDE_CODE_USE_*` and `AWS_*` variable is cleared, and `CLAUDE_CONFIG_DIR` names a clean folder kitchen keeps for the
+account (`accounts/NAME` in the kitchen's instance folder), so the default account's `~/.claude` settings don't apply.
+A launcher may set its own `CLAUDE_CONFIG_DIR` instead.
 A launcher must `exec` its arguments: kitchen matches Claude's hooks to the cook by its process, so a launcher that
 stays running as Claude's parent loses the cook's reports. `kitchen hire eng --account work` hires the cook under
 `work`; the cook keeps its account when it is resumed or restarted, and `kitchen status` shows it. A launcher runs a

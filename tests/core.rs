@@ -918,6 +918,14 @@ fn a_cook_under_an_account_does_not_inherit_the_default_accounts_login() {
         json!({"accounts": {"work": {"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"]}}})
             .to_string(),
     );
+    // The default account's settings sign Claude in through a key helper, which outranks a token.
+    let default_config = k.home.path().join(".claude");
+    fs::create_dir_all(&default_config).unwrap();
+    fs::write(
+        default_config.join("settings.json"),
+        json!({"apiKeyHelper": "echo default-account-key"}).to_string(),
+    )
+    .unwrap();
     // The supervisor runs with the default account's login in its environment.
     let mut open = k.command();
     for var in [
@@ -927,6 +935,7 @@ fn a_cook_under_an_account_does_not_inherit_the_default_accounts_login() {
         "CLAUDE_CONFIG_DIR",
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_BASE_URL",
+        "AWS_ACCESS_KEY_ID",
     ] {
         open.env(var, "default-account");
     }
@@ -959,14 +968,25 @@ fn a_cook_under_an_account_does_not_inherit_the_default_accounts_login() {
         "CLAUDE_CODE_OAUTH_TOKEN",
         "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
         "CLAUDE_CODE_USE_BEDROCK",
-        "CLAUDE_CONFIG_DIR",
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_BASE_URL",
+        "AWS_ACCESS_KEY_ID",
     ] {
         assert!(eng[var].is_null(), "{var} reached the work cook: {eng}");
         // A cook without an account keeps the default login.
         assert_eq!(plain[var], "default-account");
     }
+    // The work cook reads a clean folder kitchen keeps for the account, not ~/.claude.
+    let config = PathBuf::from(eng["CLAUDE_CONFIG_DIR"].as_str().unwrap());
+    assert_eq!(
+        fs::canonicalize(&config).unwrap(),
+        fs::canonicalize(k.instance().join("accounts/work")).unwrap()
+    );
+    assert!(
+        !fs::read_dir(&config).unwrap().any(|_| true),
+        "{config:?} is not empty"
+    );
+    assert_eq!(plain["CLAUDE_CONFIG_DIR"], "default-account");
 }
 
 #[test]
