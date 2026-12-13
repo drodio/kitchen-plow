@@ -538,7 +538,17 @@ fn account_config(home: &Path, account: &str, cwd: &Path) -> Result<PathBuf> {
         return Ok(dir);
     }
     let _lock = FileLock::exclusive(&parent.join("claude.lock"))?;
-    let mut state = read_claude_state(&file)?;
+    // Claude rewrites the file without kitchen's lock: a read that catches it mid-write is tried
+    // again before the file is called broken.
+    let mut state = read_claude_state(&file);
+    for _ in 0..10 {
+        if state.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        state = read_claude_state(&file);
+    }
+    let mut state = state?;
     if answered(&state) {
         return Ok(dir);
     }
@@ -569,10 +579,16 @@ fn private_dir(folder: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     match fs::DirBuilder::new().mode(0o700).create(folder) {
         Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(fs::set_permissions(
-            folder,
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )?),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Never chmod through a link, or a file standing where the folder should be.
+            if !fs::symlink_metadata(folder)?.is_dir() {
+                bail!("{} is not a folder; move it aside", folder.display());
+            }
+            Ok(fs::set_permissions(
+                folder,
+                std::os::unix::fs::PermissionsExt::from_mode(0o700),
+            )?)
+        }
         Err(e) => Err(e.into()),
     }
 }
@@ -1160,6 +1176,11 @@ mod tests {
             );
             assert_eq!(mode & 0o777, 0o700, "{}", folder.display());
         }
+        // A link where the account's folder should be is refused, not followed.
+        let elsewhere = root.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.path().join("accounts/linked")).unwrap();
+        assert!(account_config(&home, "linked", &one).is_err());
         // A broken file is named, not overwritten.
         fs::write(&file, "{not json").unwrap();
         let err = account_config(&home, "work", &root.path().join("three")).unwrap_err();
