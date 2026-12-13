@@ -287,6 +287,7 @@ fn close_waits_after_host_pane_disappears() {
         program: "/usr/bin/python3".into(),
         args: vec!["-c".into(), "import pathlib, signal, sys, time\np=pathlib.Path(sys.argv[1])\ndef stop(*args):\n time.sleep(0.3)\n (p/'finished').touch()\n sys.exit(0)\nsignal.signal(signal.SIGHUP, stop)\nsignal.signal(signal.SIGTERM, stop)\nprint('READY: delayed-exit agent', flush=True)\n(p/'ready').touch()\ntime.sleep(15)".into(), home.root.path().display().to_string()],
         env: std::collections::BTreeMap::from([("KITCHEN_EXECUTION".into(), "native".into()), ("KITCHEN_INSTANCE".into(), home.path().display().to_string())]),
+        unset: Vec::new(),
         cwd: home.path().into(),
     };
     let handle = s.host.start(&launch).unwrap();

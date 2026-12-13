@@ -13,11 +13,17 @@ pub struct Launch {
     pub program: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    /// Variables the agent must not inherit from the supervisor, on top of [`SESSION_VARS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unset: Vec<String>,
     pub cwd: PathBuf,
 }
 impl Launch {
     pub fn shell(&self) -> String {
         let mut script = format!("unset {}; ", SESSION_VARS.join(" "));
+        if !self.unset.is_empty() {
+            script.push_str(&format!("unset {}; ", self.unset.join(" ")));
+        }
         for (key, value) in &self.env {
             script.push_str(&format!(
                 "export {}; ",
