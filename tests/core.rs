@@ -3815,6 +3815,54 @@ fn statusline_context_is_used_for_status_and_report_snapshots() {
     );
 }
 
+#[test]
+fn statusline_rate_limits_show_in_status_once_claude_reports_them() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    let ready = k.wait(|s| agent(s, "worker")["ready"] == true);
+    let execution = agent(&ready, "worker")["execution"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let statusline = |payload: Value| {
+        let mut child = k
+            .command()
+            .arg("statusline")
+            .env("KITCHEN_INSTANCE", k.instance())
+            .env("KITCHEN_AGENT", "worker")
+            .env("KITCHEN_EXECUTION", &execution)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{payload}").unwrap();
+        assert!(child.wait_with_output().unwrap().status.success());
+    };
+    let row = |status: &Value| {
+        status["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "worker")
+            .unwrap()
+            .clone()
+    };
+    // Before its first reply a session reports no rate_limits, and status shows none.
+    statusline(json!({"context_window":{"used_percentage":1.0}}));
+    k.wait(|s| agent(s, "worker")["context"]["percent"] == 1.0);
+    assert!(row(&k.call(&["status"])).get("rate_limits").is_none());
+    let limits = json!({
+        "five_hour":{"used_percentage":23.5,"resets_at":1738425600},
+        "seven_day":{"used_percentage":41.2,"resets_at":1738857600}
+    });
+    statusline(json!({"context_window":{"used_percentage":2.0},"rate_limits":limits}));
+    k.wait(|s| agent(s, "worker")["context"]["percent"] == 2.0);
+    let status = k.call(&["status"]);
+    assert_eq!(row(&status)["rate_limits"], limits);
+    assert_eq!(row(&status)["ctx_percent"], 2.0);
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .env_clear()
