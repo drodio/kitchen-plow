@@ -79,6 +79,17 @@ impl Multiplexer {
         command.arg("-S").arg(&self.socket);
         Ok(command)
     }
+    /// The handles of the running panes in a list-panes reply. Only a server that is gone means
+    /// every pane is; any other failure, the socket's included, gives no reading.
+    fn running(&self, panes: Result<String>) -> Result<std::collections::HashSet<String>> {
+        let panes = match panes {
+            Err(_) if !self.socket.try_exists()? => String::new(),
+            Err(e) if e.to_string().starts_with("tmux: no server running") => String::new(),
+            panes => panes.context("can't tell which agents are running")?,
+        };
+        let running = panes.lines().filter_map(|l| l.strip_suffix(":0"));
+        Ok(running.map(String::from).collect())
+    }
     fn run(&self, args: &[&str]) -> Result<String> {
         let output = self.tmux()?.args(args).output()?;
         if !output.status.success() {
@@ -194,14 +205,8 @@ impl Host for Multiplexer {
     }
     fn seen(&mut self, h: &str) -> Result<bool> {
         if self.seen.is_none() {
-            // One call for every pane. Only a server that is gone means every pane is.
-            let panes = match self.run(&["list-panes", "-a", "-F", PANE]) {
-                _ if !self.socket.exists() => String::new(),
-                Err(e) if e.to_string().starts_with("tmux: no server running") => String::new(),
-                panes => panes.context("can't tell which agents are running")?,
-            };
-            let running = panes.lines().filter_map(|l| l.strip_suffix(":0"));
-            self.seen = Some(running.map(String::from).collect());
+            // One call for every pane.
+            self.seen = Some(self.running(self.run(&["list-panes", "-a", "-F", PANE]))?);
         }
         Ok(self.seen.as_ref().is_some_and(|seen| seen.contains(h)))
     }
@@ -331,6 +336,27 @@ mod tests {
                 assert!(error.starts_with("tmux not found in PATH"), "{error}");
             }
         }
+    }
+    #[test]
+    fn only_a_missing_server_reads_as_no_panes() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |socket: &str| Multiplexer {
+            socket: dir.path().join(socket),
+            seen: None,
+        };
+        let failed = |why: &str| Err(anyhow::anyhow!("tmux: {why}"));
+        // A reply is used whatever the socket path looks like.
+        for socket in ["missing", "", "missing/below"] {
+            let running = at(socket).running(Ok("%1:5:0\n%2:6:1".into())).unwrap();
+            assert_eq!(running.into_iter().collect::<Vec<_>>(), ["%1:5"]);
+        }
+        assert!(at("missing").running(failed("lost")).unwrap().is_empty());
+        let gone = failed("no server running on /a/socket");
+        assert!(at("").running(gone).unwrap().is_empty());
+        assert!(at("").running(failed("lost")).is_err());
+        // A socket path that can't be checked is not a missing socket.
+        fs::write(dir.path().join("file"), "").unwrap();
+        assert!(at("file/below").running(failed("lost")).is_err());
     }
     #[test]
     #[ignore = "live host check: requires the installed session host"]
