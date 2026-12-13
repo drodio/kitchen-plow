@@ -33,13 +33,19 @@ const SETTINGS: &[&[&str]] = &[
     &["-g", "window-status-current-format", "#[bold,fg=cyan] #W "],
 ];
 
+/// A pane's handle, then whether its program has ended.
+const PANE: &str = "#{pane_id}:#{pane_pid}:#{pane_dead}";
+
 pub struct Multiplexer {
     socket: PathBuf,
+    /// The handles of the panes that were running when `seen` last asked tmux.
+    seen: Option<std::collections::HashSet<String>>,
 }
 impl Multiplexer {
     pub fn new(home: &Path) -> Result<Self> {
         Ok(Self {
             socket: crate::runtime::socket_path(home, "host.sock")?,
+            seen: None,
         })
     }
     fn attach_args(&self, h: &str) -> Vec<String> {
@@ -61,14 +67,7 @@ impl Multiplexer {
     }
     fn target(&self, handle: &str) -> Result<String> {
         let pane = handle.split(':').next().unwrap_or(handle);
-        if self.run(&[
-            "display-message",
-            "-p",
-            "-t",
-            pane,
-            "#{pane_id}:#{pane_pid}:#{pane_dead}",
-        ])? != format!("{handle}:0")
-        {
+        if self.run(&["display-message", "-p", "-t", pane, PANE])? != format!("{handle}:0") {
             bail!("stale session handle");
         }
         Ok(pane.to_owned())
@@ -183,10 +182,27 @@ impl Host for Multiplexer {
             );
         }
         self.run(&["set-window-option", "-t", pane, "automatic-rename", "off"])?;
+        if let Some(seen) = &mut self.seen {
+            seen.insert(result.clone());
+        }
         Ok(result)
     }
     fn alive(&mut self, h: &str) -> bool {
         self.target(h).is_ok()
+    }
+    fn refresh(&mut self) {
+        self.seen = None;
+    }
+    fn seen(&mut self, h: &str) -> bool {
+        if self.seen.is_none() {
+            // One call for every pane. As with `alive`, a tmux that doesn't answer has no panes.
+            let panes = self
+                .run(&["list-panes", "-a", "-F", PANE])
+                .unwrap_or_default();
+            let running = panes.lines().filter_map(|l| l.strip_suffix(":0"));
+            self.seen = Some(running.map(String::from).collect());
+        }
+        self.seen.as_ref().is_some_and(|seen| seen.contains(h))
     }
     fn owns_hook(&self, h: &str, parent: u32) -> bool {
         h.split_once(':')
@@ -196,6 +212,9 @@ impl Host for Multiplexer {
     fn stop(&mut self, h: &str) -> Result<()> {
         if let Ok(pane) = self.target(h) {
             self.run(&["kill-pane", "-t", &pane])?;
+        }
+        if let Some(seen) = &mut self.seen {
+            seen.remove(h);
         }
         Ok(())
     }
@@ -270,6 +289,7 @@ impl Host for Multiplexer {
         Ok(())
     }
     fn close(&mut self) -> Result<()> {
+        self.seen = None;
         if self.run(&["has-session", "-t", "=kitchen"]).is_ok() {
             self.run(&["kill-server"])?;
         }
@@ -368,8 +388,18 @@ mod tests {
         let active = host
             .run(&["display-message", "-p", "#{window_id}"])
             .unwrap();
+        // One reading covers every pane, and a start or stop after it keeps it current.
+        assert!(host.seen(&first) && !host.seen("%99:1"));
         let second = host.start(&launch).unwrap();
         assert_ne!(first, second);
+        assert!(host.seen(&second));
+        // A pane that ends by itself shows at the next reading.
+        let ended = host.start(&launch).unwrap();
+        host.run(&["kill-pane", "-t", ended.split(':').next().unwrap()])
+            .unwrap();
+        assert!(host.seen(&ended) && !host.alive(&ended));
+        host.refresh();
+        assert!(host.seen(&first) && host.seen(&second) && !host.seen(&ended));
         // A tmux.conf that hides the status line and styles it.
         host.run(&["set-option", "-g", "status", "off"]).unwrap();
         host.run(&["set-option", "-g", "window-status-format", " #W "])
@@ -402,7 +432,9 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(100));
         let next = host.start(&launch).unwrap();
         let old_alive = host.alive(&first);
+        assert!(!host.seen(&first) && host.seen(&next));
         host.stop(&next).unwrap();
+        assert!(!host.seen(&next));
         host.close().unwrap();
         assert!(full_screen.contains("line-0\n"));
         assert!(!short_screen.contains("line-0\n"));

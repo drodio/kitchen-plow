@@ -2013,3 +2013,70 @@ fn a_stopped_cook_is_reported_once_and_its_queue_waits_until_it_takes_input() {
     assert!(s.state.agents["eng"].blocked.is_none());
     assert!(mailbox.join("t1.json").exists());
 }
+use std::sync::atomic::{AtomicUsize, Ordering};
+type Count = std::sync::Arc<AtomicUsize>;
+/// A host that counts its liveness questions: `.0` one agent at a time, `.1` readings of all.
+#[derive(Default)]
+struct Counting(Count, Count, bool);
+impl Host for Counting {
+    fn start(&mut self, _: &crate::session::Launch) -> Result<String> {
+        Ok("new".into())
+    }
+    fn alive(&mut self, _: &str) -> bool {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+    fn refresh(&mut self) {
+        self.2 = false;
+    }
+    fn seen(&mut self, handle: &str) -> bool {
+        if !std::mem::replace(&mut self.2, true) {
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+        handle != "gone"
+    }
+    fn stop(&mut self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    fn view(&self, _: &str) -> String {
+        String::new()
+    }
+    fn close(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+#[test]
+fn a_tick_reads_every_agents_liveness_once_and_status_reuses_it() {
+    let (_home, mut s) = active();
+    let (one, all) = (Count::default(), Count::default());
+    s.host = Box::new(Counting(one.clone(), all.clone(), false));
+    let mut cook = s.state.agents["eng"].clone();
+    s.state.agents.get_mut("eng").unwrap().handle = Handle::Hosted("pane".into());
+    for name in ["basil", "gone"] {
+        (cook.name, cook.execution) = (name.into(), name.into());
+        (cook.handle, cook.active) = (Handle::Hosted(name.into()), None);
+        s.state.agents.insert(name.into(), cook.clone());
+    }
+    let counts = || (one.load(Ordering::SeqCst), all.load(Ordering::SeqCst));
+    s.tick().unwrap();
+    assert_eq!(counts(), (0, 1), "one reading for three agents");
+    assert!(!s.state.agents["gone"].ready && s.state.agents["basil"].ready);
+
+    for op in [json!({"op":"status"}), json!({"op":"status","full":true})] {
+        let status = s.command(&request(op)).unwrap();
+        assert_eq!(status["agents"].as_array().unwrap().len(), 3);
+    }
+    s.command(&request(json!({"op":"status-metadata"})))
+        .unwrap();
+    assert_eq!(counts(), (0, 1), "status asks the host nothing");
+
+    s.tick().unwrap();
+    assert_eq!(counts(), (0, 1), "no new reading within three seconds");
+    s.last_liveness = Some(std::time::Instant::now() - Duration::from_secs(3));
+    s.tick().unwrap();
+    assert_eq!(counts(), (0, 2));
+
+    // Acting on one agent still asks about that agent, now.
+    let _ = s.command(&request(json!({"op":"peek","name":"basil"})));
+    assert_eq!(counts(), (1, 2));
+}

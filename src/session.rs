@@ -68,6 +68,14 @@ pub trait Host {
     }
     fn start(&mut self, launch: &Launch) -> Result<String>;
     fn alive(&mut self, handle: &str) -> bool;
+    /// Drops the last reading of every agent's liveness, so the next `seen` takes a new one.
+    fn refresh(&mut self) {}
+    /// Whether the agent was alive at the last reading: for the supervisor's regular check and
+    /// for status, which ask about every agent at once. Anything that acts on one agent asks
+    /// `alive`.
+    fn seen(&mut self, handle: &str) -> bool {
+        self.alive(handle)
+    }
     fn owns_hook(&self, _handle: &str, _parent: u32) -> bool {
         false
     }
@@ -121,6 +129,12 @@ impl Handle {
             Self::Starting => false,
             Self::Hosted(h) => host.alive(h),
             Self::Terminal(p) => p.alive(),
+        }
+    }
+    pub fn seen(&self, host: &mut dyn Host) -> bool {
+        match self {
+            Self::Hosted(h) => host.seen(h),
+            _ => self.alive(host),
         }
     }
     pub fn stop(&self, host: &mut dyn Host) -> Result<()> {

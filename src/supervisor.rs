@@ -229,7 +229,7 @@ impl Supervisor {
             })
             .collect();
         // A cook's saved overlay can hold secrets from .kitchen.json.
-        let agents:Vec<_>=self.state.agents.values().map(|a|json!({"agent":Agent{overlay:Value::Null,..a.clone()},"alive":a.handle.alive(&mut *self.host),"view":a.handle.view(&*self.host),"delivering_seconds":delivering_seconds(&self.home, &self.state, a)})).collect();
+        let agents:Vec<_>=self.state.agents.values().map(|a|json!({"agent":Agent{overlay:Value::Null,..a.clone()},"alive":a.handle.seen(&mut *self.host),"view":a.handle.view(&*self.host),"delivering_seconds":delivering_seconds(&self.home, &self.state, a)})).collect();
         let mut status = json!({"kitchen":crate::project::read(&self.home).ok(),"kitchen_id":self.home.file_name().map(|s|s.to_string_lossy()),"attach_command":attach,"wiki":crate::project::wiki(&self.home)?.0,"notes":self.home.join("notes"),"supervisor_pid":std::process::id(),"agents":agents,"tickets":tickets,"reports":reports,"schedules":self.schedules()});
         if cursor {
             status["cursor"] = json!(format!("{}.{}", self.changes.epoch, self.changes.seq));
@@ -691,7 +691,7 @@ impl Supervisor {
             .agents
             .values()
             .map(|a| {
-                let state = a.state(a.handle.alive(&mut *self.host));
+                let state = a.state(a.handle.seen(&mut *self.host));
                 let own_sous = if a.name == "sous" { None } else { sous.clone() };
                 json!({"name": a.name, "role": a.role, "state": state, "busy": state == "busy", "sous": own_sous})
             })
@@ -958,7 +958,7 @@ impl Supervisor {
                 if !*full {
                     let attach = self.attach_command();
                     let agents:Vec<_>=self.state.agents.values().map(|a| {
-                        let alive=a.handle.alive(&mut *self.host);
+                        let alive=a.handle.seen(&mut *self.host);
                         let mut row = json!({"name":a.name,"role":a.role,"backend":a.backend,"model":a.model,"effort":a.effort,"state":a.state(alive),"active":a.active.as_deref().map(crate::state::short),"queued":self.state.tickets.iter().filter(|t|t.cook==a.name && t.status=="queued").count(),"unread":self.state.reports.iter().filter(|r|r.cook==a.name && !r.acknowledged).count(),"ctx_percent":a.context.as_ref().and_then(|c|c.percent),"blocked":a.blocked,"ready":a.ready});
                         let active = self.state.tickets.iter().find(|t| a.active.as_ref() == Some(&t.id));
                         if let Some(at) = active.and_then(|t| t.queued_at) {
@@ -1810,6 +1810,7 @@ impl Supervisor {
             .is_none_or(|last| last.elapsed() >= Duration::from_secs(3))
         {
             self.last_liveness = Some(std::time::Instant::now());
+            self.host.refresh();
             for name in &names {
                 let a = &self.state.agents[name];
                 // A Claude cook's queued tickets wait for its next execution.
@@ -1822,7 +1823,7 @@ impl Supervisor {
                     continue;
                 }
                 if (a.ready || outstanding || a.startup_deadline.is_some())
-                    && !a.handle.alive(&mut *self.host)
+                    && !a.handle.seen(&mut *self.host)
                 {
                     // The turn keeps running in the backend; only its UI is gone.
                     if adapter(&mut self.claude, &mut self.codex, &mut self.agy, a.backend)
