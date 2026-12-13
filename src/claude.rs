@@ -1,7 +1,7 @@
 use crate::session::{Adapter, Backend, Events, Lifecycle};
 use crate::state::{Agent, State, Ticket};
 use crate::{platform, session::Launch, settings::Permissions};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -486,15 +486,14 @@ pub fn launch(home: &Path, agent: &crate::state::Agent, resume: Option<&str>) ->
         }
     }
     // The account's launcher chooses the login, then execs Claude's command line. The supervisor's
-    // own login must not reach it: Claude would prefer an inherited token over the account's.
+    // own login must not reach it: Claude would prefer an inherited token over the account's, and
+    // the default configuration folder's settings (an apiKeyHelper) over both. So the cook starts
+    // in a configuration folder of the account's own, which its launcher may replace.
     if let Some(account) = &agent.account {
+        // An unknown account fails here, before any folder is made for it.
         let launcher = file.launcher(account)?;
         launch.unset = ACCOUNT_VARS.iter().map(|v| v.to_string()).collect();
-        // Without a config folder Claude would read ~/.claude, the default account's settings and
-        // credentials; this one is the account's own unless its launcher names another.
-        let config = home.join("accounts").join(account);
-        fs::create_dir_all(&config)?;
-        fs::set_permissions(&config, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        let config = account_config(home, account, &agent.cwd)?;
         launch
             .env
             .insert("CLAUDE_CONFIG_DIR".into(), config.display().to_string());
@@ -508,6 +507,120 @@ pub fn launch(home: &Path, agent: &crate::state::Agent, resume: Option<&str>) ->
             .collect();
     }
     Ok(launch)
+}
+
+/// The Claude configuration folder for cooks under `account`: `accounts/<name>/claude` in the
+/// kitchen root, owner-only, with Claude's first-run screens already answered (onboarding, and
+/// trusting `cwd`) so the cook starts at its prompt. Claude keeps its own state in the same file;
+/// only those two answers are added, when missing, under a lock other kitchen launches share.
+fn account_config(home: &Path, account: &str, cwd: &Path) -> Result<PathBuf> {
+    // The name becomes a folder: nothing but a plain name may reach the path.
+    crate::kitchen_json::check_account_name(account)?;
+    let root = crate::project::kitchen_root(home).context("invalid kitchen home")?;
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
+    let accounts = root.join("accounts");
+    fs::create_dir_all(&accounts)?;
+    let parent = accounts.join(account);
+    let dir = parent.join("claude");
+    for folder in [&parent, &dir] {
+        private_dir(folder)?;
+    }
+    let file = dir.join(".claude.json");
+    let cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
+    let cwd = cwd.display().to_string();
+    let answered = |state: &Value| {
+        state["hasCompletedOnboarding"] == true
+            && state["projects"][&cwd]["hasTrustDialogAccepted"] == true
+    };
+    // Without the lock a running Claude may be mid-write: an unreadable file only means "check
+    // again under the lock".
+    if read_claude_state(&file).is_ok_and(|state| answered(&state)) {
+        return Ok(dir);
+    }
+    let _lock = FileLock::exclusive(&parent.join("claude.lock"))?;
+    let mut state = read_claude_state(&file)?;
+    if answered(&state) {
+        return Ok(dir);
+    }
+    let shape = || {
+        anyhow!(
+            "{} has an unexpected shape; move it aside and kitchen starts the account's Claude state afresh",
+            file.display()
+        )
+    };
+    let object = state.as_object_mut().ok_or_else(shape)?;
+    object.insert("hasCompletedOnboarding".into(), json!(true));
+    object
+        .entry("projects")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(shape)?
+        .entry(cwd)
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(shape)?
+        .insert("hasTrustDialogAccepted".into(), json!(true));
+    platform::atomic(&file, &serde_json::to_vec_pretty(&state)?)?;
+    Ok(dir)
+}
+
+/// Make `folder` if it is missing, owner-only from the start, and owner-only if it was there.
+fn private_dir(folder: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    match fs::DirBuilder::new().mode(0o700).create(folder) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(fs::set_permissions(
+            folder,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )?),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Claude's state file, or an empty object before Claude or kitchen has written one.
+fn read_claude_state(file: &Path) -> Result<Value> {
+    match fs::read(file) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
+            anyhow!(
+                "{} is not valid JSON; move it aside and kitchen starts the account's Claude state afresh",
+                file.display()
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// An exclusive `flock` on a file, released when dropped.
+struct FileLock(fs::File);
+impl FileLock {
+    fn exclusive(path: &Path) -> Result<Self> {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+        loop {
+            // SAFETY: the descriptor belongs to `file`, which outlives the call.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(Self(file));
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                return Err(e.into());
+            }
+        }
+    }
+}
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: as above.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 /// The variables that choose which Claude login, endpoint or configuration a cook runs with.
@@ -1000,6 +1113,90 @@ pub fn can_resume(agent: &crate::state::Agent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_account_name_that_is_not_a_plain_name_gets_no_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("kitchens/k");
+        fs::create_dir_all(&home).unwrap();
+        for bad in ["", "..", ".hidden", "a/b", "../../etc"] {
+            assert!(account_config(&home, bad, root.path()).is_err(), "{bad:?}");
+        }
+        assert!(!root.path().join("accounts").exists());
+        let dir = account_config(&home, "work-2", root.path()).unwrap();
+        assert!(dir.ends_with("accounts/work-2/claude"));
+    }
+
+    #[test]
+    fn an_accounts_claude_state_keeps_what_is_there_and_gains_each_cooks_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("kitchens/k");
+        let (one, two) = (root.path().join("one"), root.path().join("two"));
+        for d in [&home, &one, &two] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let dir = account_config(&home, "work", &one).unwrap();
+        let file = dir.join(".claude.json");
+        // Claude's own state, written meanwhile, stays.
+        let mut state: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        state["numStartups"] = json!(7);
+        fs::write(&file, state.to_string()).unwrap();
+        account_config(&home, "work", &two).unwrap();
+        let state: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(state["numStartups"], 7);
+        for cwd in [&one, &two] {
+            let key = fs::canonicalize(cwd).unwrap().display().to_string();
+            assert_eq!(state["projects"][key]["hasTrustDialogAccepted"], true);
+        }
+        // Nothing to add: the file isn't rewritten (a rewrite renames a new file over it).
+        let inode = |f: &Path| std::os::unix::fs::MetadataExt::ino(&fs::metadata(f).unwrap());
+        let before = inode(&file);
+        account_config(&home, "work", &one).unwrap();
+        assert_eq!(inode(&file), before);
+        // Folders are owner-only, the account's as well as Claude's.
+        for folder in [dir.parent().unwrap(), dir.as_path()] {
+            let mode = std::os::unix::fs::PermissionsExt::mode(
+                &fs::metadata(folder).unwrap().permissions(),
+            );
+            assert_eq!(mode & 0o777, 0o700, "{}", folder.display());
+        }
+        // A broken file is named, not overwritten.
+        fs::write(&file, "{not json").unwrap();
+        let err = account_config(&home, "work", &root.path().join("three")).unwrap_err();
+        assert!(
+            err.to_string().contains(".claude.json is not valid JSON"),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{not json");
+    }
+
+    #[test]
+    fn cooks_of_one_account_starting_at_once_all_keep_their_folders_trusted() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("kitchens/k");
+        fs::create_dir_all(&home).unwrap();
+        let cwds: Vec<PathBuf> = (0..12)
+            .map(|i| root.path().join(format!("cook{i}")))
+            .collect();
+        for c in &cwds {
+            fs::create_dir_all(c).unwrap();
+        }
+        std::thread::scope(|scope| {
+            for c in &cwds {
+                let home = &home;
+                scope.spawn(move || account_config(home, "work", c).unwrap());
+            }
+        });
+        let file = root.path().join("accounts/work/claude/.claude.json");
+        let state: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        for c in &cwds {
+            let key = fs::canonicalize(c).unwrap().display().to_string();
+            assert_eq!(
+                state["projects"][&key]["hasTrustDialogAccepted"], true,
+                "{key}"
+            );
+        }
+    }
     #[test]
     fn the_global_review_setting_chooses_the_sous_review_guidance() {
         let root = tempfile::tempdir().unwrap();
