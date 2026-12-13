@@ -440,6 +440,7 @@ pub fn launch(home: &Path, agent: &crate::state::Agent, resume: Option<&str>) ->
         program,
         cwd: agent.cwd.clone(),
         env: vars,
+        unset: Vec::new(),
         args: vec![
             "--disallowedTools".into(),
             "AskUserQuestion".into(),
@@ -484,8 +485,10 @@ pub fn launch(home: &Path, agent: &crate::state::Agent, resume: Option<&str>) ->
             launch.args.extend([flag.into(), value.clone()]);
         }
     }
-    // The account's launcher chooses the login, then execs Claude's command line.
+    // The account's launcher chooses the login, then execs Claude's command line. The supervisor's
+    // own login must not reach it: Claude would prefer an inherited token over the account's.
     if let Some(account) = &agent.account {
+        launch.unset = ACCOUNT_VARS.iter().map(|v| v.to_string()).collect();
         let launcher = file.launcher(account)?;
         let claude = std::mem::replace(&mut launch.program, launcher[0].clone());
         let args = std::mem::take(&mut launch.args);
@@ -498,6 +501,16 @@ pub fn launch(home: &Path, agent: &crate::state::Agent, resume: Option<&str>) ->
     }
     Ok(launch)
 }
+
+/// The variables that choose which Claude login or configuration a cook runs with.
+const ACCOUNT_VARS: &[&str] = &[
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+];
 
 /// The route line of a notice; kitchen-view (plugin-view/hooks/view.tsx) matches it exactly.
 const NOTICE: &str = "Notice: information only. This is not a new work ticket; do not answer it.";

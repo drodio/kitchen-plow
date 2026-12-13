@@ -435,6 +435,7 @@ fn launch(home: &Path, agent: &Agent) -> Result<Launch> {
         ],
         cwd: agent.cwd.clone(),
         env: session::environment(home, &agent.name, &agent.execution)?,
+        unset: Vec::new(),
     })
 }
 pub fn report(turn: &Value) -> (String, bool) {

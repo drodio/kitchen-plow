@@ -911,6 +911,56 @@ fn a_cook_hired_under_an_account_starts_through_its_launcher_on_every_launch() {
 }
 
 #[test]
+fn a_cook_under_an_account_does_not_inherit_the_default_accounts_login() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"]}}})
+            .to_string(),
+    );
+    // The supervisor runs with the default account's login in its environment.
+    let mut open = k.command();
+    for var in [
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CONFIG_DIR",
+        "ANTHROPIC_API_KEY",
+    ] {
+        open.env(var, "default-account");
+    }
+    assert!(
+        open.args(["open", "--detach"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    k.call(&["hire", "eng", "--account", "work"]);
+    k.call(&["hire", "plain"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "plain")["ready"] == true);
+    let launch_env = |name: &str| -> Value {
+        let execution = agent(&ready, name)["execution"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let path = k
+            .instance()
+            .join(format!("agents/{execution}/launch-env.json"));
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    let (eng, plain) = (launch_env("eng"), launch_env("plain"));
+    assert_eq!(eng["PROFILE_SENTINEL"], "work");
+    for var in [
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CONFIG_DIR",
+        "ANTHROPIC_API_KEY",
+    ] {
+        assert!(eng[var].is_null(), "{var} reached the work cook: {eng}");
+        // A cook without an account keeps the default login.
+        assert_eq!(plain[var], "default-account");
+    }
+}
+
+#[test]
 fn a_hire_under_an_unknown_account_or_a_non_claude_backend_is_refused() {
     let k = Kitchen::new();
     write_global(
