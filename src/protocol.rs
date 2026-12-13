@@ -22,7 +22,9 @@ use std::path::PathBuf;
 /// Version 6 adds command schedules; a version 5 supervisor would add one as a ticket schedule.
 /// Version 7 adds a hire's MCP grants; a version 6 supervisor would hire the cook without them.
 /// This build refuses a hire that carries them.
-pub const VERSION: u64 = 7;
+/// Version 8 adds a hire's own `instructions`; a version 7 supervisor would hire the cook with its
+/// role's text instead.
+pub const VERSION: u64 = 8;
 /// The state format this build writes and the newest it reads. It counts on from `VERSION` 5,
 /// which state shared until then, so a new field in state alone needs no new request format.
 /// Version 6 adds `schedules`; a version 5 binary would drop them on save.
@@ -62,14 +64,12 @@ pub enum Request {
         model: Option<String>,
         #[serde(default)]
         effort: Option<String>,
-        /// The cook's own instructions in place of its role's text. A supervisor that predates
-        /// them would ignore the field, so the CLI sends it only to one whose `wake` lists
-        /// `instructions`.
+        /// The cook's own instructions in place of its role's text.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         instructions: Option<String>,
     },
     /// Show a cook's own instructions, or with `set`, replace them. A supervisor that predates it
-    /// refuses it as an unknown op.
+    /// refuses it as a newer request.
     Instructions {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

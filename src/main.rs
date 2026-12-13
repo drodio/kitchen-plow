@@ -423,7 +423,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
         } => {
             kitchen_json::read(&home)?;
             let instructions = instructions.as_deref().map(read_text).transpose()?;
-            if backend != session::Backend::Claude || instructions.is_some() {
+            if backend != session::Backend::Claude {
                 let capabilities = platform::request(&home, &Request::Wake)?;
                 if !capabilities["backends"]
                     .as_array()
@@ -431,11 +431,6 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
                 {
                     bail!(
                         "The running supervisor doesn't support {backend:?} cooks. Restart it with this binary: kitchen close, then kitchen open. Closing forgets agents."
-                    );
-                }
-                if instructions.is_some() && capabilities["instructions"] != true {
-                    bail!(
-                        "The running supervisor doesn't support hire --instructions. Restart it with this binary: kitchen suspend, then kitchen open --resume."
                     );
                 }
             }

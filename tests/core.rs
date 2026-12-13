@@ -1214,7 +1214,7 @@ fn control_request_can_arrive_after_accept() {
     assert!(response.ends_with('\n'), "{response}");
     assert_eq!(
         serde_json::from_str::<Value>(&response).unwrap(),
-        json!({"ok":true,"backends":["claude","codex","agy"],"instructions":true,"version":7})
+        json!({"ok":true,"backends":["claude","codex","agy"],"version":8})
     );
 }
 
@@ -1223,7 +1223,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     use std::{io::Read, os::unix::net::UnixStream};
     let k = Kitchen::new();
     k.open();
-    assert_eq!(k.call(&["status"])["version"], 7);
+    assert_eq!(k.call(&["status"])["version"], 8);
     let state_path = k.instance().join("state.json");
     let state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     assert_eq!(state["version"], 9);
@@ -1245,7 +1245,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
         r#"UNSUPPORTED: this kitchen doesn't know the request op "frobnicate"."#
     );
     let before = k.call(&["status", "--full"]);
-    let refused = send(r#"{"op":"wake","version":8}"#)["error"]
+    let refused = send(r#"{"op":"wake","version":9}"#)["error"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1254,7 +1254,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     assert_eq!(
         refused,
         format!(
-            "UNSUPPORTED: this kitchen's supervisor (pid {pid}) runs an older build and reads up to format version 7, but the request uses version 8. Restart it with kill {pid}, then kitchen --kitchen-id {id} open --resume."
+            "UNSUPPORTED: this kitchen's supervisor (pid {pid}) runs an older build and reads up to format version 8, but the request uses version 9. Restart it with kill {pid}, then kitchen --kitchen-id {id} open --resume."
         )
     );
     // Run the two commands the refusal prints, from a folder that belongs to no kitchen.
@@ -1732,7 +1732,7 @@ fn a_cook_hired_with_its_own_instructions_launches_with_them_and_they_can_be_rep
     assert_eq!(args[at + 1], own.display().to_string());
     assert_eq!(
         k.call(&["instructions", "mine"]),
-        json!({"version": 7, "name": "mine", "role": "_default", "instructions": "Run make check before reporting.\n"})
+        json!({"version": 8, "name": "mine", "role": "_default", "instructions": "Run make check before reporting.\n"})
     );
     // A cook hired with a role has none of its own until --set gives it some.
     assert_eq!(
@@ -5926,31 +5926,6 @@ fn open_finds_a_newer_supervisor_running_instead_of_starting_another() {
     let error = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(error.contains("format version 99"), "{error}");
-}
-
-#[test]
-fn hire_with_instructions_is_refused_by_a_supervisor_that_predates_them() {
-    let k = Kitchen::new();
-    k.open();
-    let file = k.home.path().join("instructions.md");
-    fs::write(&file, "Run make check.\n").unwrap();
-    let older = replace_supervisor(
-        &k,
-        r#"{"version":7,"ok":true,"backends":["claude","codex","agy"]}"#,
-        None,
-    );
-    let out = k
-        .command()
-        .args(["hire", "mine", "--instructions", file.to_str().unwrap()])
-        .output()
-        .unwrap();
-    drop(older);
-    let error = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success());
-    assert!(
-        error.contains("doesn't support hire --instructions"),
-        "{error}"
-    );
 }
 
 #[test]

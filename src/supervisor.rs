@@ -730,9 +730,7 @@ impl Supervisor {
     }
     pub fn command(&mut self, request: &Request) -> Result<Value> {
         match request {
-            Request::Wake => {
-                Ok(json!({"ok":true,"backends":["claude","codex","agy"],"instructions":true}))
-            }
+            Request::Wake => Ok(json!({"ok":true,"backends":["claude","codex","agy"]})),
             Request::Open {
                 resume,
                 attach,
