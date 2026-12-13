@@ -976,73 +976,17 @@ fn a_cook_under_an_account_does_not_inherit_the_default_accounts_login() {
         // A cook without an account keeps the default login.
         assert_eq!(plain[var], "default-account");
     }
-    // The work cook reads a folder kitchen keeps for the account, not ~/.claude.
-    assert_ne!(eng["CLAUDE_CONFIG_DIR"], "default-account");
+    // The work cook reads a clean folder kitchen keeps for the account, not ~/.claude.
+    let config = PathBuf::from(eng["CLAUDE_CONFIG_DIR"].as_str().unwrap());
+    assert_eq!(
+        fs::canonicalize(&config).unwrap(),
+        fs::canonicalize(k.instance().join("accounts/work")).unwrap()
+    );
+    assert!(
+        !fs::read_dir(&config).unwrap().any(|_| true),
+        "{config:?} is not empty"
+    );
     assert_eq!(plain["CLAUDE_CONFIG_DIR"], "default-account");
-}
-
-#[test]
-fn a_cook_under_an_account_gets_its_own_claude_configuration_not_the_default_one() {
-    let k = Kitchen::new();
-    write_global(
-        &k,
-        json!({"accounts": {
-            "work": {"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"]},
-            "mine": {"launcher": ["/usr/bin/env", "CLAUDE_CONFIG_DIR=/launcher/chose/this"]},
-        }})
-        .to_string(),
-    );
-    // The default account's settings name a key helper, which Claude ranks above an OAuth token.
-    let default = k.home.path().join(".claude");
-    fs::create_dir_all(&default).unwrap();
-    fs::write(
-        default.join("settings.json"),
-        json!({"apiKeyHelper": "echo default-account-key"}).to_string(),
-    )
-    .unwrap();
-    k.open();
-    k.call(&["hire", "eng", "--account", "work"]);
-    k.call(&["hire", "own", "--account", "mine"]);
-    let ready = k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "own")["ready"] == true);
-    let launch_env = |name: &str| -> Value {
-        let execution = agent(&ready, name)["execution"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let path = k
-            .instance()
-            .join(format!("agents/{execution}/launch-env.json"));
-        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
-    };
-    let eng = launch_env("eng");
-    let config = PathBuf::from(
-        eng["CLAUDE_CONFIG_DIR"]
-            .as_str()
-            .expect("no CLAUDE_CONFIG_DIR"),
-    );
-    let root = fs::canonicalize(k.home.path()).unwrap();
-    assert_eq!(config, root.join("accounts/work/claude"));
-    assert_ne!(config, fs::canonicalize(&default).unwrap());
-    assert!(!config.join("settings.json").exists());
-    assert_eq!(
-        std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&config).unwrap().permissions())
-            & 0o777,
-        0o700
-    );
-    // Claude starts there without its first-run screens: onboarding done, the cook's folder trusted.
-    let state: Value =
-        serde_json::from_slice(&fs::read(config.join(".claude.json")).unwrap()).unwrap();
-    assert_eq!(state["hasCompletedOnboarding"], true);
-    let cwd = fs::canonicalize(&k.cwd).unwrap();
-    assert_eq!(
-        state["projects"][cwd.to_str().unwrap()]["hasTrustDialogAccepted"],
-        true
-    );
-    // A launcher that names its own configuration folder keeps it.
-    assert_eq!(
-        launch_env("own")["CLAUDE_CONFIG_DIR"],
-        "/launcher/chose/this"
-    );
 }
 
 #[test]
@@ -1065,22 +1009,6 @@ fn a_hire_under_an_unknown_account_or_a_non_claude_backend_is_refused() {
     );
     let error = refused(&["hire", "eng", "--backend", "codex", "--account", "work"]);
     assert!(error.contains("--account is for Claude cooks"), "{error}");
-    // An account's name becomes a folder, so the file is refused when it names one that isn't plain.
-    let good = fs::read(k.home.path().join("kitchen.json")).unwrap();
-    write_global(
-        &k,
-        json!({"accounts": {"../x": {"launcher": ["/usr/bin/env"]}}}).to_string(),
-    );
-    // Caught when the file is read, before any cook launches, with or without an account.
-    for args in [
-        &["hire", "eng", "--account", "../x"][..],
-        &["hire", "plain"][..],
-    ] {
-        let error = refused(args);
-        assert!(error.contains("account name \"../x\" must be"), "{error}");
-    }
-    assert!(!k.home.path().join("x").exists());
-    write_global(&k, String::from_utf8(good).unwrap());
     // A launcher runs a command, so a kitchen folder's file may not name one.
     fs::write(
         k.cwd.join(".kitchen.json"),

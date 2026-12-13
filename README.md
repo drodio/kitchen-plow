@@ -270,19 +270,9 @@ Here `work` uses a configuration folder you logged in to once with `CLAUDE_CONFI
 and `claude-team` is your own script that, for example, reads a `claude setup-token` token from a password manager,
 exports it as `CLAUDE_CODE_OAUTH_TOKEN` and runs `exec "$@"`. Claude can't open Remote Control with such a token.
 Kitchen starts a launcher without the supervisor's own Claude login: every `ANTHROPIC_*`, `CLAUDE_CODE_OAUTH_*`,
-`CLAUDE_CODE_USE_*` and `AWS_*` variable is cleared, so a launcher that turns on Bedrock brings the account's own
-credentials, and `CLAUDE_CONFIG_DIR` points at the account's own folder, `accounts/<name>/claude` in the kitchen
-home, never at your default `~/.claude`. Such a cook doesn't see your `~/.claude` settings, hooks, plugins, skills,
-MCP servers or `CLAUDE.md`. Kitchen marks Claude's first-run questions answered there: onboarding, and trust in the
-cook's folder, so its project settings, hooks and `.mcp.json` load without asking, as they would once you trust a
-folder yourself. A launcher that sets `CLAUDE_CONFIG_DIR` itself, like `work` above, uses that folder and its
-settings instead. Account names must be letters, digits, `_`, `-` or `.`.
-An account supports two kinds of login: a subscription login kept in its configuration folder, or credentials its
-launcher passes explicitly (a token, or a cloud provider's keys). Logins stored outside that folder are not supported:
-a keyless Claude Console sign-in, and the Google and Azure default credentials (gcloud's application default
-credentials, `GOOGLE_APPLICATION_CREDENTIALS`, Azure's default chain) that Vertex and Foundry would otherwise fall back
-to, so a Vertex or Foundry launcher must pass its credentials explicitly. If a cook stops at Claude's first-run
-screen, as in a new folder a launcher names itself, run `kitchen attach <cook>` once to answer it there.
+`CLAUDE_CODE_USE_*` and `AWS_*` variable is cleared, and `CLAUDE_CONFIG_DIR` names a clean folder kitchen keeps for the
+account (`accounts/NAME` in the kitchen's instance folder), so the default account's `~/.claude` settings don't apply.
+A launcher may set its own `CLAUDE_CONFIG_DIR` instead.
 A launcher must `exec` its arguments: kitchen matches Claude's hooks to the cook by its process, so a launcher that
 stays running as Claude's parent loses the cook's reports. `kitchen hire eng --account work` hires the cook under
 `work`; the cook keeps its account when it is resumed or restarted, and `kitchen status` shows it. A launcher runs a
