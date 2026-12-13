@@ -502,14 +502,14 @@ pub fn launch(home: &Path, agent: &crate::state::Agent, resume: Option<&str>) ->
     Ok(launch)
 }
 
-/// The variables that choose which Claude login or configuration a cook runs with.
+/// The variables that choose which Claude login, endpoint or configuration a cook runs with.
+/// Cloud credentials such as AWS_* stay: Claude reads them only when a CLAUDE_CODE_USE_* switch
+/// (cleared here) says so, and other tools need them.
 const ACCOUNT_VARS: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_OAUTH_*",
+    "CLAUDE_CODE_USE_*",
+    "ANTHROPIC_*",
 ];
 
 /// The route line of a notice; kitchen-view (plugin-view/hooks/view.tsx) matches it exactly.

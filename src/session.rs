@@ -13,7 +13,9 @@ pub struct Launch {
     pub program: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
-    /// Variables the agent must not inherit from the supervisor, on top of [`SESSION_VARS`].
+    /// Variables the agent must not inherit from the supervisor, on top of [`SESSION_VARS`]: names,
+    /// or name prefixes ending in `*`. They are cleared before `env` is exported, so `env` still
+    /// sets any of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unset: Vec<String>,
     pub cwd: PathBuf,
@@ -21,8 +23,22 @@ pub struct Launch {
 impl Launch {
     pub fn shell(&self) -> String {
         let mut script = format!("unset {}; ", SESSION_VARS.join(" "));
-        if !self.unset.is_empty() {
-            script.push_str(&format!("unset {}; ", self.unset.join(" ")));
+        // Only names and prefixes reach the script; anything else could be shell syntax.
+        let patterns: Vec<&str> = self
+            .unset
+            .iter()
+            .map(String::as_str)
+            .filter(|p| {
+                let name = p.strip_suffix('*').unwrap_or(p);
+                name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+            .collect();
+        if !patterns.is_empty() {
+            script.push_str(&format!(
+                "for v in $(compgen -e); do case $v in {}) unset \"$v\";; esac; done; ",
+                patterns.join("|")
+            ));
         }
         for (key, value) in &self.env {
             script.push_str(&format!(
@@ -402,4 +418,30 @@ pub trait Adapter {
     }
     /// Facts the backend reported since the last call.
     fn poll(&mut self, home: &Path, state: &crate::state::State) -> Result<Events<'static>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_unsets_only_names_and_prefixes() {
+        let launch = Launch {
+            program: "claude".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            unset: vec![
+                "ANTHROPIC_*".into(),
+                "X;touch /tmp/owned".into(),
+                "$(id)".into(),
+            ],
+            cwd: PathBuf::from("/"),
+        };
+        let script = launch.shell();
+        assert!(script.contains("case $v in ANTHROPIC_*) unset"), "{script}");
+        assert!(
+            !script.contains("owned") && !script.contains("$(id)"),
+            "{script}"
+        );
+    }
 }
