@@ -127,6 +127,9 @@ fn load(path: &Path, private: bool) -> Result<File> {
         ),
         _ => anyhow!("{}: {e}", path.display()),
     })?;
+    for name in file.accounts.keys() {
+        check_account_name(name).with_context(|| path.display().to_string())?;
+    }
     if !private && !file.accounts.is_empty() {
         bail!(
             "{}: name accounts in the global {GLOBAL}, not in a kitchen folder's file",
@@ -304,4 +307,19 @@ pub fn merge(base: &mut Value, top: Value) {
         }
         (base, top) => *base = top,
     }
+}
+
+/// An account's name becomes a folder under the kitchen root, so it must be a plain name.
+pub fn check_account_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.starts_with('.')
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+    {
+        bail!(
+            "account name {name:?} must be letters, digits, '_', '-' or '.', not starting with '.'"
+        );
+    }
+    Ok(())
 }
