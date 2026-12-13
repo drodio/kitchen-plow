@@ -33,7 +33,8 @@ pub const VERSION: u64 = 8;
 /// Version 9 adds each cook's `account`; a version 8 binary would drop it on save and resume the
 /// cook under the default login.
 /// Version 10 saves pending lead account cutovers, which must survive a supervisor restart.
-pub const STATE_VERSION: u64 = 10;
+/// Version 11 permits a Codex account; version 10 would resume it on the default daemon.
+pub const STATE_VERSION: u64 = 11;
 /// One control-socket request. Variant and field names are the wire format; old clients send them
 /// without `version`, so fields they never sent need a default.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -495,6 +496,44 @@ mod tests {
             let reloaded = read_state(saved.clone(), "state file").unwrap();
             assert_eq!(stamp_state(&reloaded).unwrap(), saved);
         }
+    }
+
+    #[test]
+    fn version_9_claude_accounts_remain_readable() {
+        let mut input: Value = serde_json::from_str(&fixture("state.json")).unwrap();
+        input["version"] = json!(9);
+        input["agents"]["worker"]["account"] = json!("claude-work");
+        let state = read_state(input, "state file").unwrap();
+        assert_eq!(
+            state.agents["worker"].account.as_deref(),
+            Some("claude-work")
+        );
+        let saved = stamp_state(&state).unwrap();
+        assert_eq!(saved["version"], json!(11));
+        assert_eq!(saved["agents"]["worker"]["account"], "claude-work");
+    }
+
+    #[test]
+    fn version_10_account_moves_and_cutovers_remain_readable() {
+        let input = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v10/state.json"
+        ));
+        let state = read_state(serde_json::from_str(input).unwrap(), "state file").unwrap();
+        let saved = stamp_state(&state).unwrap();
+        assert_eq!(saved["version"], json!(11));
+        let worker = &saved["agents"]["worker"];
+        assert_eq!(worker["account"], "claude-work");
+        assert_eq!(
+            (&worker["moving"], &worker["carry"]),
+            (&json!(true), &json!(true))
+        );
+        assert_eq!(
+            saved["agents"]["sous"]["cutover"],
+            json!({"account":"claude-work","phase":"requested","interrupted":false})
+        );
+        assert_eq!(saved["tickets"][0]["finished_at"], 1700000000);
+        assert!(saved["agents"]["reviewer"].get("account").is_none());
     }
 
     #[test]
