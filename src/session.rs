@@ -70,9 +70,8 @@ pub trait Host {
     fn alive(&mut self, handle: &str) -> bool;
     /// Drops the last reading of every agent's liveness, so the next `seen` takes a new one.
     fn refresh(&mut self) {}
-    /// Whether the agent was alive at the last reading: for the supervisor's regular check and
-    /// for status, which ask about every agent at once. Anything that acts on one agent asks
-    /// `alive`. A reading that can't be taken is an error, never a dead agent.
+    /// Whether the agent was alive at the last reading, for whatever asks about every agent at
+    /// once. A reading that can't be taken is an error, never a dead agent.
     fn seen(&mut self, handle: &str) -> Result<bool> {
         Ok(self.alive(handle))
     }

@@ -452,7 +452,6 @@ fn report_prefixes_are_unambiguous_and_ids_remain_full() {
 }
 /// Counts liveness questions about one agent. `.1` answers them, and answers a reading of all
 /// agents too unless `.2` sets that apart: its count of readings, and their answer or failure.
-#[derive(Default)]
 struct CountingHost(Count, bool, Option<(Count, Option<bool>, bool)>);
 type Count = std::rc::Rc<std::cell::Cell<usize>>;
 impl Host for CountingHost {
@@ -491,13 +490,8 @@ impl Host for CountingHost {
 fn a_pass_reads_every_agents_liveness_once_and_status_reuses_it() {
     let (_home, mut s) = active();
     let (one, all) = (Count::default(), Count::default());
-    let host = |seen| {
-        Box::new(CountingHost(
-            one.clone(),
-            false,
-            Some((all.clone(), seen, false)),
-        ))
-    };
+    let apart = |seen| Some((all.clone(), seen, false));
+    let host = |seen| Box::new(CountingHost(one.clone(), false, apart(seen)));
     s.host = host(Some(true));
     let mut cook = s.state.agents["eng"].clone();
     for name in ["eng", "basil"] {
@@ -529,10 +523,7 @@ fn a_pass_reads_every_agents_liveness_once_and_status_reuses_it() {
     let shown = status(&mut s, ops[1].clone()).unwrap();
     assert_eq!(shown["agents"][0]["alive"], true);
     let peek = status(&mut s, json!({"op":"peek","name":"basil"})).unwrap();
-    assert_eq!(
-        (&peek["state"], &peek["lines"]),
-        (&json!("exited"), &json!([]))
-    );
+    assert_eq!(json!([peek["state"], peek["lines"]]), json!(["exited", []]));
     assert_eq!((one.get(), all.get()), (1, 3));
 
     s.host = host(Some(false));
