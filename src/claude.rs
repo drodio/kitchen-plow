@@ -488,15 +488,16 @@ pub fn launch(home: &Path, agent: &crate::state::Agent, resume: Option<&str>) ->
     // The account's launcher chooses the login, then execs Claude's command line. The supervisor's
     // own login must not reach it: Claude would prefer an inherited token over the account's.
     if let Some(account) = &agent.account {
+        let launcher = file.launcher(account)?;
         launch.unset = ACCOUNT_VARS.iter().map(|v| v.to_string()).collect();
         // Without a config folder Claude would read ~/.claude, the default account's settings and
         // credentials; this one is the account's own unless its launcher names another.
         let config = home.join("accounts").join(account);
         fs::create_dir_all(&config)?;
+        fs::set_permissions(&config, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
         launch
             .env
             .insert("CLAUDE_CONFIG_DIR".into(), config.display().to_string());
-        let launcher = file.launcher(account)?;
         let claude = std::mem::replace(&mut launch.program, launcher[0].clone());
         let args = std::mem::take(&mut launch.args);
         launch.args = launcher[1..]
