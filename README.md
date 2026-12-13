@@ -273,6 +273,13 @@ Kitchen starts a launcher without the supervisor's own Claude login: every `ANTH
 `CLAUDE_CODE_USE_*` and `AWS_*` variable is cleared, and `CLAUDE_CONFIG_DIR` names a clean folder kitchen keeps for the
 account (`accounts/NAME` in the kitchen's instance folder), so the default account's `~/.claude` settings don't apply.
 A launcher may set its own `CLAUDE_CONFIG_DIR` instead.
+An account supports two kinds of login: a subscription login kept in its configuration folder, or credentials its
+launcher passes explicitly (a token, or a cloud provider's keys). Logins stored outside that folder are not supported:
+a keyless Claude Console sign-in, and the Google and Azure default credentials (gcloud's application default
+credentials, `GOOGLE_APPLICATION_CREDENTIALS`, Azure's default chain) that Vertex and Foundry would otherwise fall back
+to, so a Vertex or Foundry launcher must pass its credentials explicitly. In a new configuration folder Claude first
+shows its first-run screens (a theme picker, then whether to trust the cook's folder), which no ticket can answer:
+run `kitchen attach <cook>` once to click through them for an account's first cook, and again for a new folder.
 A launcher must `exec` its arguments: kitchen matches Claude's hooks to the cook by its process, so a launcher that
 stays running as Claude's parent loses the cook's reports. `kitchen hire eng --account work` hires the cook under
 `work`; the cook keeps its account when it is resumed or restarted, and `kitchen status` shows it. A launcher runs a
