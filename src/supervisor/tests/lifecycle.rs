@@ -105,3 +105,91 @@ fn resume_recovery_is_not_an_explicit_new_hire() {
     assert_eq!(s.state.lifecycle, before);
     assert_eq!(load(home.path()).unwrap().lifecycle, before);
 }
+
+#[test]
+fn ticket_scoped_status_omits_unrelated_lifecycle_history() {
+    let (home, mut s, _mock) = fixture();
+    s.command(&request(
+        json!({"op":"hire","backend":"codex","name":"flash","role":"_default","cwd":home.path()}),
+    ))
+    .unwrap();
+    s.state.tickets.push(
+        serde_json::from_value(
+            json!({"id":"probe","cook":"flash","text":"read","status":"completed"}),
+        )
+        .unwrap(),
+    );
+    let scoped = s
+        .command(&Request::StatusChanges {
+            since: None,
+            tickets: vec!["probe".into()],
+        })
+        .unwrap();
+    assert_eq!(scoped["tickets"].as_array().unwrap().len(), 1);
+    assert_eq!(scoped["lifecycle"], json!([]));
+}
+
+#[test]
+fn partial_cursor_returns_only_later_roster_changes() {
+    let (home, mut s, _mock) = fixture();
+    s.command(&request(
+        json!({"op":"hire","backend":"codex","name":"flash","role":"_default","cwd":home.path()}),
+    ))
+    .unwrap();
+    let first = s.command(&Request::Status { full: true }).unwrap();
+    s.command(&request(json!({"op":"clock-out","name":"flash"})))
+        .unwrap();
+    let second = s
+        .command(&Request::StatusChanges {
+            since: Some(first["cursor"].as_str().unwrap().into()),
+            tickets: vec![],
+        })
+        .unwrap();
+    assert_eq!(second["lifecycle"].as_array().unwrap().len(), 1);
+    assert_eq!(second["lifecycle"][0]["kind"], "clocked_out");
+}
+
+#[test]
+fn replacement_records_the_old_roster_exit_before_the_new_hire() {
+    let (home, mut s, _mock) = fixture();
+    let add = request(
+        json!({"op":"hire","backend":"codex","name":"flash","role":"_default","cwd":home.path()}),
+    );
+    s.command(&add).unwrap();
+    let old = s.state.agents.get_mut("flash").unwrap();
+    old.prompt = None;
+    old.handle = Handle::Hosted("stopped-fake".into());
+    s.command(&add).unwrap();
+    assert_eq!(s.state.lifecycle.len(), 3);
+    assert_eq!(s.state.lifecycle[1].reason, "replaced");
+    assert_eq!(
+        s.state.lifecycle[1].execution,
+        s.state.lifecycle[0].execution
+    );
+    assert_eq!(s.state.lifecycle[2].kind, LifecycleKind::Hired);
+    assert_ne!(
+        s.state.lifecycle[2].execution,
+        s.state.lifecycle[0].execution
+    );
+}
+
+#[test]
+fn version_eight_state_without_history_loads_without_fabricated_events() {
+    let (home, s, mock) = fixture();
+    let mut old = serde_json::to_value(&s.state).unwrap();
+    old["version"] = json!(8);
+    old.as_object_mut().unwrap().remove("lifecycle");
+    fs::write(
+        home.path().join("state.json"),
+        serde_json::to_vec(&old).unwrap(),
+    )
+    .unwrap();
+    drop(s);
+    drop(mock);
+    let mut reopened = Supervisor::new(home.path().into(), Box::new(FakeHost)).unwrap();
+    assert!(reopened.state.lifecycle.is_empty());
+    assert_eq!(
+        reopened.command(&Request::Status { full: true }).unwrap()["lifecycle"],
+        json!([])
+    );
+}

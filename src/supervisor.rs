@@ -1042,7 +1042,7 @@ impl Supervisor {
                     .map(|r| r.ticket.as_ref().is_some_and(|id| ids.contains(&id)))
                     .collect();
                 let t: Vec<_> = all.iter().map(|t| ids.contains(&&t.id)).collect();
-                self.full(false, |i| t[i], |i| r[i], |_| true)
+                self.full(false, |i| t[i], |i| r[i], |_| false)
             }
             Request::Attach { name: None } => Ok(json!({"attach":self.host.attach_kitchen()?})),
             Request::Attach { name: Some(name) } => {

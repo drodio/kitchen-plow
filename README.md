@@ -290,7 +290,7 @@ is not recorded; clients must not infer one from the supervising agent.
 The ledger is saved atomically with the roster in `state.json`, including agents added
 and removed entirely between status reads. `--since` returns only new lifecycle records;
 a full read after supervisor restart replays the retained ledger with the same IDs and
-times. Ticket filters leave lifecycle history intact. Failed bootstrap attempts, normal
+times. Ticket-scoped reads omit unrelated lifecycle history. Failed bootstrap attempts, normal
 resume, and fresh-session recovery do not manufacture explicit hires. History begins
 with this state-format version; earlier lifecycle cannot be reconstructed. It lives for
 the lifetime of the saved swarm state, which an explicit permanent close deletes.
