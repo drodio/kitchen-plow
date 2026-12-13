@@ -2724,6 +2724,104 @@ fn codex_model_tiers_follow_the_newest_listed_version_across_resumes() {
 }
 
 #[test]
+fn codex_cook_on_another_provider_keeps_it_across_resumes() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    // A provider defined for the kitchen is inert until a cook picks it.
+    let provider = json!({"name": "Other", "base_url": "http://example.com/v1",
+        "auth": {"command": "echo", "args": ["x"]}});
+    fs::write(
+        k.cwd.join(".kitchen.json"),
+        json!({"cooks": {"codex": {"config": {"model_providers": {"or": provider}}}}}).to_string(),
+    )
+    .unwrap();
+    k.open();
+    let refused = |args: &[&str], message: &str| {
+        let out = k.command().args(args).output().unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(message),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    refused(
+        &["hire", "c", "--backend", "claude", "--provider", "or"],
+        "--provider is for Codex cooks",
+    );
+    refused(
+        &[
+            "hire",
+            "c",
+            "--backend",
+            "codex",
+            "--provider",
+            "or",
+            "--model",
+            "sol",
+        ],
+        "pass the provider's model ID",
+    );
+    k.call(&[
+        "hire",
+        "grok",
+        "--backend",
+        "codex",
+        "--provider",
+        "or",
+        "--model",
+        "x-ai/grok-4.7",
+    ]);
+    k.call(&["hire", "plain", "--backend", "codex", "--model", "gpt-x"]);
+    k.wait(|s| agent(s, "grok")["ready"] == true && agent(s, "plain")["ready"] == true);
+    let sent = |method: &str| {
+        let requests = mock.requests();
+        let sent = requests.iter().filter(|r| r["method"] == method);
+        sent.map(|r| r["params"].clone()).collect::<Vec<_>>()
+    };
+    // Hires start their threads in order; the model itself goes with each turn.
+    let starts = sent("thread/start");
+    let (grok, plain) = (&starts[0], &starts[1]);
+    assert!(
+        sent("turn/start")
+            .iter()
+            .any(|p| p["model"] == "x-ai/grok-4.7")
+    );
+    assert_eq!(grok["config"]["model_provider"], "or");
+    assert!(plain["config"].get("model_provider").is_none());
+    for start in [grok, plain] {
+        assert_eq!(start["config"]["model_providers"]["or"], provider);
+    }
+    let rows = k.call(&["status"])["agents"].clone();
+    let row = |name: &str| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(row("grok")["provider"], "or");
+    assert!(row("plain").get("provider").is_none());
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    k.call(&["open", "--resume", "--detach"]);
+    let s = k.wait(|s| agent(s, "grok")["ready"] == true && agent(s, "plain")["ready"] == true);
+    // Every resume of a thread carries its cook's provider, and only its own.
+    for (name, expected) in [("grok", json!("or")), ("plain", Value::Null)] {
+        let thread = &agent(&s, name)["session"];
+        let resumes: Vec<_> = sent("thread/resume")
+            .into_iter()
+            .filter(|p| p["threadId"] == *thread)
+            .collect();
+        assert!(!resumes.is_empty(), "{name}");
+        for p in resumes {
+            assert_eq!(p["config"]["model_provider"], expected, "{name}");
+        }
+    }
+}
+
+#[test]
 fn a_failed_codex_rehire_keeps_the_old_cook_and_its_tickets() {
     let k = Kitchen::new();
     let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));

@@ -373,6 +373,9 @@ pub fn environment(home: &Path, agent: &Agent) -> Result<Value> {
     // Commands take the shared daemon's environment, which may be that of the terminal that
     // started it. Kitchen's own settings go over the hire's kitchen.json overlay.
     let mut config = agent.overlay.clone();
+    if let Some(provider) = &agent.provider {
+        crate::kitchen_json::merge(&mut config, json!({ "model_provider": provider }));
+    }
     crate::kitchen_json::merge(
         &mut config,
         json!({

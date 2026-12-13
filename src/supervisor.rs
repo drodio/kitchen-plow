@@ -474,6 +474,7 @@ impl Supervisor {
             backend,
             model,
             effort,
+            provider,
             permissions,
             overlay,
         } = profile;
@@ -489,6 +490,7 @@ impl Supervisor {
             backend,
             model: backend.model(model.as_deref())?,
             effort: backend.effort(effort.as_deref()),
+            provider,
             permissions,
             handle: Handle::Starting,
             ready: false,
@@ -641,6 +643,7 @@ impl Supervisor {
                 backend: old.backend,
                 model: old.model.clone(),
                 effort: old.effort.clone(),
+                provider: old.provider.clone(),
                 permissions: old.permissions,
                 overlay: old.overlay.clone(),
             },
@@ -804,6 +807,7 @@ impl Supervisor {
                         backend: Backend::Claude,
                         model: model.clone(),
                         effort: effort.clone(),
+                        provider: None,
                         permissions,
                         overlay: Value::Null,
                     },
@@ -817,9 +821,23 @@ impl Supervisor {
                 cwd,
                 model,
                 effort,
+                provider,
             } => {
                 if name == "sous" {
                     bail!("sous is reserved");
+                }
+                if provider.is_some() {
+                    if *backend != Backend::Codex {
+                        bail!("--provider is for Codex cooks");
+                    }
+                    if model
+                        .as_deref()
+                        .is_some_and(|m| crate::codex::TIERS.contains(&m))
+                    {
+                        bail!(
+                            "a tier shorthand picks an OpenAI model; pass the provider's model ID with --model"
+                        );
+                    }
                 }
                 if role == "sous" {
                     bail!("the sous role is the kitchen's own; choose a cook role (kitchen roles)");
@@ -836,6 +854,7 @@ impl Supervisor {
                         backend: *backend,
                         model: model.clone(),
                         effort: effort.clone(),
+                        provider: provider.clone(),
                         permissions: settings::for_kitchen(&self.home)?.permissions,
                         overlay: Value::Null,
                     },
@@ -969,6 +988,9 @@ impl Supervisor {
                         }
                         if a.permissions != Permissions::Auto {
                             row["permissions"] = json!(a.permissions);
+                        }
+                        if let Some(provider) = &a.provider {
+                            row["provider"] = json!(provider);
                         }
                         row
                     }).collect();
@@ -2106,6 +2128,7 @@ struct Profile {
     backend: Backend,
     model: Option<String>,
     effort: Option<String>,
+    provider: Option<String>,
     permissions: Permissions,
     /// A replacement thread keeps the saved cook's `.kitchen.json` overlay; a hire reads the file.
     overlay: Value,

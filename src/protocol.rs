@@ -61,6 +61,8 @@ pub enum Request {
         model: Option<String>,
         #[serde(default)]
         effort: Option<String>,
+        #[serde(default)]
+        provider: Option<String>,
     },
     ClockOut {
         name: String,
@@ -327,6 +329,7 @@ mod tests {
                 cwd: "/w".into(),
                 model: None,
                 effort: None,
+                provider: None,
             }
         );
         for request in [

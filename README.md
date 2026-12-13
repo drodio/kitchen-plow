@@ -63,6 +63,7 @@ You rarely need these. Each prints indented JSON (`--pretty` is still accepted a
 | `kitchen status` | Shows every cook, what it's doing and its unread reports. |
 | `kitchen hire eng` | Adds a cook named eng. `kitchen roles` lists the roles it can take. |
 | `kitchen hire reviewer --backend codex` | Adds a Codex cook. |
+| `kitchen hire grok --backend codex --provider openrouter --model x-ai/grok-4.7` | Adds a Codex cook that runs on another model provider (below). |
 | `kitchen hire gem --backend agy` | Adds an `agy` (Google Antigravity) cook. Needs `agy` installed and signed in; pass `--model` to pick from `agy models`. |
 | `kitchen ticket eng "Write hello.txt"` | Gives eng a task; it waits until eng is free. |
 | `kitchen schedule add standup --at 09:00 --days mon-fri "Summarize yesterday's merged PRs."` | Sends a ticket on a recurring timer (`--every` or `--at`). Tickets the sous by default; pass `--to NAME` for a cook. With `--run CMD` it runs a command instead, ticketing only its failures; the command runs as an outside caller, so it can `kitchen ticket sous` itself. `ls`, `rm` and `resume` manage schedules. |
@@ -212,6 +213,33 @@ Codex cooks:
 `cooks.codex` takes Codex's own `config`, `mcpServers` and `env`, read when a Codex cook is hired and sent with each
 of its threads; an edit applies when the cook is hired again. An `mcpServers` name that is also one of your Codex
 servers stops the hire, but a same-name entry in `config` merges with yours and keeps fields such as its headers.
+
+A Codex cook can run on another provider that speaks the Responses API, such as OpenRouter. Define the provider in
+`config`, using Codex's own field names. A defined provider changes nothing until a cook is hired with
+`--provider ID` and the provider's model ID in `--model`; other Codex cooks stay on your default. Give the key through
+`auth.command`, never as a literal token, because this file is plain text. On a Mac this reads it from the Keychain:
+
+```json
+{
+  "cooks": {
+    "codex": {
+      "config": {
+        "model_providers": {
+          "openrouter": {
+            "name": "OpenRouter",
+            "base_url": "https://openrouter.ai/api/v1",
+            "auth": { "command": "security", "args": ["find-generic-password", "-s", "openrouter", "-w"] }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+The cook keeps its provider when it resumes, and `kitchen status` shows it.
+Codex refuses an ID it doesn't know when the cook starts. The tier shorthands (sol, luna, astra) name OpenAI models, so
+`--provider` takes a full model ID. Hiring still needs `codex login`.
 
 `pluginDirs` load plugin folders (relative to the kitchen folder) without installing them, `mcpServers` adds servers
 in the `.mcp.json` format, and environment variables go in Claude's own `settings.env`. Claude and agy agents read the
