@@ -58,7 +58,9 @@ impl Client {
                 .output()
                 .context("Codex is not installed; install it and sign in first")?;
             if !output.status.success() {
-                bail!("cannot start Codex's app-server daemon; check the selected account's login");
+                bail!(
+                    "cannot start Codex's app-server daemon; check the selected account's configuration and login"
+                );
             }
         }
         Self::connect_at(&path, home)
@@ -528,7 +530,17 @@ impl Runtime {
             Some(path) => path.clone(),
             None => {
                 let path = match &agent.account {
-                    Some(name) => crate::kitchen_json::read(home)?.codex_home(name)?,
+                    Some(name) => {
+                        let path = crate::kitchen_json::read(home)?.codex_home(name)?;
+                        // A default daemon may inherit its terminal's API-key login. A named
+                        // profile must never share that daemon and depend on which cook came first.
+                        if path == codex_home()? {
+                            bail!(
+                                "Codex account {name} uses the default CODEX_HOME; hire without --account or choose a separate login folder"
+                            );
+                        }
+                        path
+                    }
                     None => codex_home()?,
                 };
                 self.bindings.insert(agent.execution.clone(), path.clone());

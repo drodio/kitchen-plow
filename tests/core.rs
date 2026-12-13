@@ -7210,6 +7210,8 @@ fn codex_accounts_keep_daemons_events_and_ui_logins_separate() {
         .unwrap();
         if name == "work" {
             assert_eq!(env["CODEX_HOME"], json!(fs::canonicalize(&work).unwrap()));
+        } else {
+            assert_eq!(env["CODEX_HOME"], json!(k.home.path().join(".codex")));
         }
     }
     let personal = k.call(&["ticket", "personal", "PERSONAL_ONLY"])["ticket"].clone();
@@ -7389,12 +7391,31 @@ fn a_codex_account_reads_its_own_config_and_refuses_missing_profiles() {
         "[mcp_servers.private]\ncommand = 'true'\n",
     )
     .unwrap();
-    write_global(&k,json!({"accounts":{"work":{"codex_home":work},"claude-only":{"launcher":["env"]}},"cooks":{"codex":{"mcpServers":{"private":{"command":"true"}}}}}).to_string());
+    let default_home = k.home.path().join(".codex");
+    fs::create_dir_all(&default_home).unwrap();
+    let not_directory = k.home.path().join("not-directory");
+    fs::write(&not_directory, "not a profile").unwrap();
+    write_global(
+        &k,
+        json!({"accounts":{
+        "work":{"codex_home":"work"},
+        "default-alias":{"codex_home":default_home},
+        "missing":{"codex_home":"missing"},
+        "file":{"codex_home":not_directory},
+        "tilde":{"codex_home":"~/work"},
+        "claude-only":{"launcher":["env"]}
+    },"cooks":{"codex":{"mcpServers":{"private":{"command":"true"}}}}})
+        .to_string(),
+    );
     k.open();
     for (account, expected) in [
         ("work", "is also a server in your Codex config"),
         ("claude-only", "has no codex_home"),
         ("absent", "no account absent"),
+        ("default-alias", "uses the default CODEX_HOME"),
+        ("missing", "must be an existing folder"),
+        ("file", "must be an existing folder"),
+        ("tilde", "must be an existing folder"),
     ] {
         let out = k
             .command()
@@ -7408,5 +7429,12 @@ fn a_codex_account_reads_its_own_config_and_refuses_missing_profiles() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+    let out = k
+        .command()
+        .args(["hire", "worker", "--account", "work"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("has no launcher command"));
     assert_eq!(k.call(&["status"])["agents"].as_array().unwrap().len(), 1);
 }

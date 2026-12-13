@@ -293,10 +293,12 @@ For a Codex account, name its existing login folder instead of a launcher:
 
 Sign in once with `CODEX_HOME=/Users/me/.codex-work codex login`, then use
 `kitchen hire eng --backend codex --account codex-work`. A relative `codex_home` is relative to the global
-`kitchen.json`. The folder must exist. Codex owns its authentication files and tokens; kitchen does not copy or inspect `auth.json`.
+`kitchen.json`; `~` is a literal path component, not a home-directory expansion. The folder must exist. Codex owns its authentication files and tokens; kitchen does not copy or inspect `auth.json`.
 The login check, app-server daemon, terminal UI and thread command environment all use this folder. Each canonical
 folder gets one client and Codex daemon; aliases of the same folder share it. Different folders have independent
-connections, event routing and reconnects, even when their daemons return the same thread IDs. A disconnected account
+connections, event routing and reconnects, even when their daemons return the same thread IDs.
+A named profile cannot point at the default `CODEX_HOME`: use the default login without `--account`, or sign in
+in a separate folder. This prevents daemon authentication from depending on which cook was hired first. A disconnected account
 does not take another account's cooks offline. Named accounts do not inherit `OPENAI_*` or `CODEX_*` login variables
 from the supervisor; their own `CODEX_HOME` is set explicitly. Explicit account configuration still belongs to you.
 The account name stays on the cook across resume and supervisor restart; keep a name pointing at the same login
