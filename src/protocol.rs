@@ -29,7 +29,8 @@ pub const VERSION: u64 = 7;
 /// Version 7 adds command schedules; a version 6 binary would load one as a ticket schedule.
 /// Version 8 adds each cook's MCP grants; a version 7 binary would drop them on save, as this
 /// build does.
-pub const STATE_VERSION: u64 = 8;
+/// Version 9 retains roster lifecycle history; older writers would drop it.
+pub const STATE_VERSION: u64 = 9;
 /// One control-socket request. Variant and field names are the wire format; old clients send them
 /// without `version`, so fields they never sent need a default.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

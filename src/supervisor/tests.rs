@@ -1,4 +1,5 @@
 use super::*;
+mod lifecycle;
 mod schedules;
 fn request(value: Value) -> Request {
     serde_json::from_value(value).unwrap()
@@ -419,6 +420,7 @@ fn spooled_completion_survives_retirement_and_replacement() {
                     effort: None,
                     permissions: Permissions::Auto,
                     overlay: Value::Null,
+                    record_lifecycle: true,
                 },
             );
         } else {

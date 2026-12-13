@@ -279,3 +279,18 @@ See [SECURITY.md](SECURITY.md) for Kitchen's trust boundary and how to report vu
 ## License
 
 Apache-2.0: see [LICENSE](LICENSE) and [NOTICE](NOTICE). Copyright 2026 The Plow Collective, Inc.
+
+### Replayable roster history
+
+`status --full` includes a `lifecycle` array of committed roster changes. Each record has
+an immutable UUID `id`, source Unix-seconds `at`, `kind` (`hired` or `clocked_out`),
+`agent`, `execution`, and `reason` (`hired`, `clocked_out`, or `replaced`). The requester
+is not recorded; clients must not infer one from the supervising agent.
+
+The ledger is saved atomically with the roster in `state.json`, including agents added
+and removed entirely between status reads. `--since` returns only new lifecycle records;
+a full read after supervisor restart replays the retained ledger with the same IDs and
+times. Ticket filters leave lifecycle history intact. Failed bootstrap attempts, normal
+resume, and fresh-session recovery do not manufacture explicit hires. History begins
+with this state-format version; earlier lifecycle cannot be reconstructed. It lives for
+the lifetime of the saved swarm state, which an explicit permanent close deletes.
