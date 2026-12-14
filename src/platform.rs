@@ -15,6 +15,41 @@ use std::{
     time::Duration,
 };
 
+/// The absolute path of `name` as the first executable in PATH, found once per process. A program
+/// spawned by bare name is searched for again on every spawn, and on macOS that search
+/// (posix_spawnp) creates and discards a process for each PATH entry tried before the right one.
+pub fn program(name: &'static str) -> Result<PathBuf> {
+    static FOUND: std::sync::Mutex<std::collections::BTreeMap<&str, PathBuf>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(path) = found.get(name) {
+        return Ok(path.clone());
+    }
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    let path = find_program(name, &search).with_context(|| {
+        format!(
+            "{name} not found in PATH; install it or add its folder to PATH using an absolute path"
+        )
+    })?;
+    found.insert(name, path.clone());
+    Ok(path)
+}
+/// The first file `name` in the absolute folders of `search` that this user may execute.
+fn find_program(name: &str, search: &std::ffi::OsStr) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    std::env::split_paths(search)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|path| {
+            let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+                return false;
+            };
+            // SAFETY: access only reads the NUL-terminated path, which outlives the call.
+            fs::metadata(path).is_ok_and(|m| m.is_file())
+                && unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } == 0
+        })
+}
+
 // kill reads 0 as our own process group and negative values as other groups or every process,
 // so only a positive pid names a single process.
 fn signal_target(pid: u32) -> Option<libc::pid_t> {
@@ -518,6 +553,47 @@ impl Drop for Endpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_program_is_the_first_executable_in_an_absolute_path_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let folder = |name: &str, mode: Option<u32>| {
+            let dir = root.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            if let Some(mode) = mode {
+                fs::write(dir.join("tool"), "").unwrap();
+                fs::set_permissions(dir.join("tool"), fs::Permissions::from_mode(mode)).unwrap();
+            }
+            dir
+        };
+        // 0o611 lets others execute the file but not its owner, this user.
+        let (empty, plain, others, first, second) = (
+            folder("empty", None),
+            folder("plain", Some(0o644)),
+            folder("others", Some(0o611)),
+            folder("first", Some(0o755)),
+            folder("second", Some(0o755)),
+        );
+        fs::create_dir(first.join("dir-not-file")).unwrap();
+        let search =
+            std::env::join_paths([Path::new("first"), &empty, &plain, &others, &first, &second])
+                .unwrap();
+        let found = find_program("tool", &search).unwrap();
+        assert!(found.is_absolute());
+        assert_eq!(found, first.join("tool"));
+        assert_eq!(find_program("dir-not-file", &search), None);
+        assert_eq!(find_program("absent", &search), None);
+    }
+    #[test]
+    fn a_missing_program_names_itself_but_not_the_path_searched() {
+        let error = program("kitchen-no-such-program").unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "kitchen-no-such-program not found in PATH; install it or add its folder to PATH using an absolute path"
+        );
+        assert!(program("sh").unwrap().is_absolute());
+        assert_eq!(program("sh").unwrap(), program("sh").unwrap());
+    }
     #[test]
     fn a_kitchen_replaced_by_an_update_still_names_its_install_path() {
         let path = |p: &str| PathBuf::from(p);

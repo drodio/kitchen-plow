@@ -73,12 +73,14 @@ impl Multiplexer {
         }
         Ok(pane.to_owned())
     }
+    /// tmux on this kitchen's server, by its absolute path.
+    fn tmux(&self) -> Result<Command> {
+        let mut command = Command::new(crate::platform::program("tmux")?);
+        command.arg("-S").arg(&self.socket);
+        Ok(command)
+    }
     fn run(&self, args: &[&str]) -> Result<String> {
-        let output = Command::new("tmux")
-            .args(["-S"])
-            .arg(&self.socket)
-            .args(args)
-            .output()?;
+        let output = self.tmux()?.args(args).output()?;
         if !output.status.success() {
             bail!("tmux: {}", String::from_utf8_lossy(&output.stderr).trim());
         }
@@ -251,9 +253,8 @@ impl Host for Multiplexer {
     fn type_text(&self, h: &str, text: &str) -> Result<()> {
         let target = self.target(h)?;
         // On stdin, so the text never shows in a process list.
-        let mut load = Command::new("tmux")
-            .arg("-S")
-            .arg(&self.socket)
+        let mut load = self
+            .tmux()?
             .args(["load-buffer", "-b", "kitchen-type", "-"])
             .stdin(Stdio::piped())
             .spawn()?;
@@ -293,6 +294,25 @@ impl Drop for Multiplexer {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    #[test]
+    fn tmux_runs_by_its_absolute_path() {
+        let home = tempfile::tempdir().unwrap();
+        let host = Multiplexer::new(home.path()).unwrap();
+        match crate::platform::program("tmux") {
+            Ok(tmux) => {
+                let command = host.tmux().unwrap();
+                assert!(Path::new(command.get_program()).is_absolute());
+                assert_eq!(command.get_program(), tmux);
+                let args: Vec<_> = command.get_args().collect();
+                assert_eq!(args, [std::ffi::OsStr::new("-S"), host.socket.as_os_str()]);
+            }
+            // Without tmux the command is refused up front, not searched for at each spawn.
+            Err(_) => {
+                let error = host.tmux().unwrap_err().to_string();
+                assert!(error.starts_with("tmux not found in PATH"), "{error}");
+            }
+        }
+    }
     #[test]
     #[ignore = "live host check: requires the installed session host"]
     fn handles_windows_and_socket_cleanup() {

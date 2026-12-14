@@ -356,7 +356,7 @@ pub fn environment(home: &Path, agent: &Agent) -> Result<Value> {
         .into_iter()
         .filter(|(k, _)| !k.starts_with("KITCHEN_TEST_"))
         .collect();
-    let path = Command::new("bash")
+    let path = Command::new(crate::platform::program("bash")?)
         .args(["-lc", "printf %s \"$PATH\""])
         .output()?;
     if !path.status.success() {
