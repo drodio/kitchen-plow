@@ -68,6 +68,11 @@ Use `kitchen hire gem --backend agy` for a Google
 Antigravity (Gemini) cook. It needs `agy` installed and signed in; `agy models`
 lists the models `--model` takes.
 
+Use `kitchen hire hal --backend hermes` for a Hermes cook. It needs `hermes`
+installed and a model provider set up (`hermes setup`), and takes no `--model`.
+It has no interactive UI: its pane is a transcript, and `kitchen press`/`type`
+do nothing useful there.
+
 To give a cook its own checkout, add a worktree with
 `git worktree add ../eng-work -b eng-work`, then hire the cook there with
 `kitchen hire eng --role eng --cwd ../eng-work`. Claude Code asks once whether to

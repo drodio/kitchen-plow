@@ -1,6 +1,6 @@
 # Kitchen
 
-Run a team of Claude Code, Codex, and Google Antigravity (`agy`) agents, led by a Claude Code session you talk to.
+Run a team of Claude Code, Codex, Google Antigravity (`agy`) and Hermes agents, led by a Claude Code session you talk to.
 
 The session you talk to is the **sous**. The sous hands **tickets** (tasks) to **cooks** (coding agents) and
 reads their **reports** when they finish.
@@ -17,7 +17,8 @@ The installer downloads the right build for your machine, checks its checksum, a
 
 You need macOS or Linux and Claude Code, installed and logged in, plus tmux for agents run the default way, or a
 running Rex app for [agents run in Rex](#running-agents-in-rex). Codex is only needed for Codex cooks, and Google
-Antigravity (`agy`) is only needed for `agy` cooks.
+Antigravity (`agy`) is only needed for `agy` cooks, and Hermes (`hermes`, with a model provider chosen in
+`hermes setup`) only for Hermes cooks.
 
 ## Quick start
 
@@ -64,6 +65,7 @@ You rarely need these. Each prints indented JSON (`--pretty` is still accepted a
 | `kitchen hire eng` | Adds a cook named eng. `kitchen roles` lists the roles it can take. |
 | `kitchen hire reviewer --backend codex` | Adds a Codex cook. |
 | `kitchen hire gem --backend agy` | Adds an `agy` (Google Antigravity) cook. Needs `agy` installed and signed in; pass `--model` to pick from `agy models`. |
+| `kitchen hire hal --backend hermes` | Adds a Hermes cook. Needs `hermes` installed and a model provider set up with `hermes setup`; it runs that provider's model, so it takes no `--model`. Its pane shows a transcript of its turns. |
 | `kitchen ticket eng "Write hello.txt"` | Gives eng a task; it waits until eng is free. |
 | `kitchen schedule add standup --at 09:00 --days mon-fri "Summarize yesterday's merged PRs."` | Sends a ticket on a recurring timer (`--every` or `--at`). Tickets the sous by default; pass `--to NAME` for a cook. With `--run CMD` it runs a command instead, ticketing only its failures; the command runs as an outside caller, so it can `kitchen ticket sous` itself. `ls`, `rm` and `resume` manage schedules. |
 | `kitchen reports` | Lists unread reports. `kitchen reports --ack ID` marks one read. |

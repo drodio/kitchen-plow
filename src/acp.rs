@@ -2,9 +2,6 @@
 //! speaks it (hermes-agent v1.0.3, agent-client-protocol 0.9). The client owns the agent
 //! process; a reader thread turns its stdout into messages, and `poll` turns those into events.
 
-// The Hermes backend is this module's first caller; until it is wired in, only tests call it.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
