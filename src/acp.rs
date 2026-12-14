@@ -154,8 +154,7 @@ impl Client {
 
     /// Reattach to `session`. ACP has the agent replay the session's history as updates before
     /// it answers, and no turn runs meanwhile, so every update for `session` that arrives
-    /// before the answer is history. It is dropped: it was
-    /// reported when it happened.
+    /// before the answer is history. It is dropped: it was reported when it happened.
     pub fn resume_session(&mut self, session: &str, cwd: &Path, wait: Duration) -> Result<()> {
         let cwd = cwd.to_str().context("the working folder isn't UTF-8")?;
         let before = self.held.len();
@@ -328,7 +327,9 @@ impl Client {
                 }
                 return Ok(message["result"].clone());
             }
-            // The agent may wait on its own request before answering: answer those now.
+            // The agent may wait on its own request before answering: answer those now. For a
+            // request, `handle` only writes the answer; it neither yields an event nor touches
+            // `held`, which `resume_session` relies on.
             if message["method"].is_string() && !message["id"].is_null() {
                 self.handle(message);
             } else {
@@ -605,12 +606,32 @@ mod tests {
             .find(|m| m["id"] == "ask-1")
             .unwrap();
         assert_eq!(refusal["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn rejecting_falls_back_to_reject_always() {
         assert_eq!(
             permission_outcome(
                 Permission::Reject,
                 &json!([{"optionId": "never", "kind": "reject_always"}])
             ),
             json!({"outcome": "selected", "optionId": "never"})
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_working_folder_that_isnt_utf8_is_an_error_and_nothing_is_sent() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut f = fake(true, Permission::AllowOnce);
+        f.client.initialize(WAIT).unwrap();
+        let odd = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff"));
+        assert!(f.client.new_session(odd, WAIT).is_err());
+        assert!(f.client.resume_session("sess-1", odd, WAIT).is_err());
+        let sent: Vec<Value> = received(&f.log);
+        assert_eq!(
+            sent.iter().map(|m| m["method"].clone()).collect::<Vec<_>>(),
+            [json!("initialize")]
         );
     }
 
