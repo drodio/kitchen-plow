@@ -1,7 +1,7 @@
 # Kitchen on exe.dev
 
 An exe.dev box that runs Kitchen and talks to its owner in iMessage through Plow. Plow launches it; the owner logs
-Claude in by text, with their own Claude plan. No other setup.
+Claude in on one Plow setup page, with their own Claude plan. No other setup.
 
 ## Deploy
 
@@ -10,9 +10,9 @@ launches this image, pinned by digest (`ghcr.io/plow-pbc/kitchen@sha256:...`); `
 does the same. Plow makes the VM with `PLOW_API_BASE`, the VM's Plow proxy, which puts the
 agent's credential on every call: no token or phone number is ever on the box.
 
-Once the owner has a chat with the agent, the box texts them a Claude login link and a one-time Plow secret link
-there. The owner taps the first, approves, and pastes the code it shows into the second. The box texts "We're
-connected! I'm ready whenever you are." From then on, the sous answers the owner's texts.
+Plow texts the owner a link to the agent's setup page. There the owner taps the Claude login link the box reported,
+approves, and pastes the code it shows into the page; the page shows when Claude is connected. From then on, the sous
+answers the owner's texts.
 
 ## What runs on the box
 
@@ -29,32 +29,28 @@ switchboard and you-should-know plugins off for Claude cooks and denies plow's M
 and the name `plow` an older plow registered it under, so only the sous receives chats.
 
 `login-watch.py` checks every 15 s with no model call, so no tokens: `claude auth status`, and Anthropic's profile
-call with the saved token. On a logout or a 401 it runs `claude auth login`, finds the agent's home chat (its
-owner alone with it, from `GET $PLOW_API_BASE/v1/agents/me`), mints a one-time secret link
-(`POST $PLOW_API_BASE/v1/connectors/secret/connect-code`), sends four texts by `plow chat send`
-("To get started, I'll need you to connect your Claude subscription using the link below.", the Claude link, "Then
-copy the code Claude gives you and enter it here:", the secret link; each link alone, so it shows as a preview), and polls the link's `fetch` every 5 s. The code the owner
-pastes there is typed into Claude, never texted or logged. After 10 minutes with no code it nudges the owner once and
-waits for their next text before polling again. When Plow answers that the link expired or was used, it texts
-"That link expired. Enter the code here instead:" and a fresh secret link alone. When the code doesn't log in, it
-texts "That code didn't work. Here's a fresh link:", a new Claude link, "Then copy the new code and enter it here:"
-and a new secret link, each link alone. A text that fails to send is sent again, with the same Claude login and
-links, before anything else; Plow's `repeat` answer counts as sent, and so does an unknown outcome when the box's newest
-outbound message in the chat is that text and its status isn't `failed`.
-
-After the "We're connected!" text it runs `latch status`. If that succeeds and lists no online machine (or no machine at
-all), it texts the owner one optional offer ("If you'd like me to use the browser on your Mac, you can connect it
-with Latch. ... Set it up anytime at plow.co/latch."), then checks every 3 minutes for 24 hours and texts "Connected to NAME." once
-when a machine is online and answers latch. `~/.latch-offer` records this, so neither text repeats after a restart.
-When latch fails it texts nothing.
+call with the saved token. On a logout or a 401 it reports each sign-in step to the setup page by
+`PUT $PLOW_API_BASE/v1/agents/me/setup` (`{"claude": {"state", "login_url", "secret_code"}}`, each replacing the last):
+`signed_out`; `awaiting_code` with the Claude link from `claude auth login` and the code of a one-time secret link
+(`POST $PLOW_API_BASE/v1/connectors/secret/connect-code`), whose `fetch` it polls every 5 s; `checking` once the
+pasted code is typed into Claude (never texted or logged); then `connected`. Beside the poll, from the first
+`awaiting_code` until the sign-in ends, it asks Plow to text the owner the page's link
+(`POST $PLOW_API_BASE/v1/agents/me/setup/notify`), one request at a time, until a 204 or 429; a 502 or no answer is
+asked again 5 s later. An expired or spent secret link, or a 410 to its report, gets a new link; a code that doesn't
+log in gets a new Claude link too. After 5 such codes it reports `failed`, and after 24 hours with no code it gives up;
+the next check starts over with `signed_out`. The first check that finds Claude logged in with no sign-in reporting it
+reports `connected`, which covers a last report lost to a reboot. A report that can't reach Plow or gets 503 is sent
+again every 5 s. Any other refusal is logged by its status alone and stops the watcher with a nonzero exit, and
+`start.sh` ends with that status: the box needs Plow's setup routes.
 
 ## Test
 
-1. Text "Let's cook" to Plow's main number. Text the new agent's line, approve the link, paste the code into the
-   secret link. `ssh NAME.exe.xyz tail login-watch.log` shows `logged in`.
+1. Text "Let's cook" to Plow's main number. Open the setup link Plow texts, approve the Claude link, paste the code
+   on the page. `ssh NAME.exe.xyz tail login-watch.log` shows `logged in`.
 2. Text the line a question. The sous answers in iMessage. `ssh -t NAME.exe.xyz kitchen attach` shows the sous.
-3. Log out on purpose: `ssh NAME.exe.xyz claude auth logout`. A new link arrives within 15 s. Approve it and
-   paste the code into the new secret link. The sous answers again.
+3. Log out on purpose: `ssh NAME.exe.xyz claude auth logout`. Within 15 s Plow texts the setup link again (unless it
+   did in the last 10 minutes) and the page shows a new Claude link. Approve it and paste the code. The sous answers
+   again.
 4. Unit test: `python3 exe-dev/test_login_watch.py`.
 
 ## Image
@@ -67,4 +63,4 @@ can reuse Docker's cached layer and keep old versions: `docker build --no-cache 
 them.
 On the VM, latch's first command signs in as the agent with no `latch login`; there is no default host, so each
 command that runs on a host (such as `browser` or `exec`) names one with `--host NAME`, and browser use prefers
-`--engine chrome` on the host. Account-wide commands such as `latch status`, which `login-watch.py` runs, need no host.
+`--engine chrome` on the host. Account-wide commands such as `latch status` need no host.

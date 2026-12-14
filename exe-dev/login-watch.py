@@ -1,6 +1,7 @@
-"""Keeps Claude Code logged in on a Kitchen box by text, in the agent's Plow home chat: see README.md.
-The owner pastes the login code into a Plow secret link, never a text; it is typed into `claude` only, never logged."""
+"""Keeps Claude Code logged in on a Kitchen box through the owner's Plow setup page: see README.md.
+The owner pastes the login code on that page, never in a text; it is typed into `claude` only, never logged."""
 import fcntl
+import http.client
 import json
 import os
 import pty
@@ -10,9 +11,11 @@ import struct
 import subprocess
 import sys
 import termios
+import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 CREDS = Path.home() / ".claude" / ".credentials.json"
@@ -21,80 +24,43 @@ EVERY = 15
 ATTEMPTS = 5
 CODE_WAIT = 24 * 3600
 POLL = 5
-NUDGE_AFTER = 10 * 60
-# Each login sends these texts in this order; each link is a text of its own, so it shows as a preview.
-LOGGED_OUT = ("To get started, I'll need you to connect your Claude subscription using the link below.", "{url}",
-              "Then copy the code Claude gives you and enter it here:", "{secret_url}")
-AGAIN = ("That code didn't work. Here's a fresh link:", "{url}", "Then copy the new code and enter it here:",
-         "{secret_url}")
-NUDGE = "Haven't gotten it yet. Text me when you've pasted it"
-FRESH = ("That link expired. Enter the code here instead:", "{secret_url}")
 GONE = object()  # a secret link that expired or was spent
 ANSI = re.compile(rb"\x1b\][^\x07]*\x07|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][0-9A-Za-z]")
 OSC_LINK = re.compile(rb"\x1b\]8;[^;]*;(https://[^\x07\x1b]+)(?:\x07|\x1b\\)")
-LATCH_MARK = Path.home() / ".latch-offer"  # "offered" while waiting for a machine to connect, then "done"
-LATCH_EVERY = 3 * 60
-LATCH_WAIT = 24 * 3600
-LATCH_OFFER = ("If you'd like me to use the browser on your Mac, you can connect it with Latch. I'll only take actions "
-               "that align with what you've asked me to do, and you can always say no.\nSet it up anytime at plow.co/latch.")
-LATCH_CONNECTED = "Connected to {host}. I can use it when you ask."
 
 
 def log(msg):
     print(time.strftime("%H:%M:%S"), "login-watch:", msg, file=sys.stderr, flush=True)
 
 
-class PlowFailed(OSError):
-    """A failed `plow` command, with plow's error code when it printed one (such as repeat or outcome_unknown)."""
-    def __init__(self, message, code=None):
-        super().__init__(message)
-        self.code = code
+class PlowRefused(Exception):
+    """Plow refused a setup report or notice in a way trying again can't fix: the watcher stops, loudly."""
 
 
-def plow(*args):
-    """A `plow` command's JSON answer; any failure is an OSError, as a network error would be."""
-    try:
-        ran = subprocess.run(["plow", *args], capture_output=True, text=True, timeout=90)
-    except subprocess.TimeoutExpired as e:
-        raise PlowFailed(f"plow {args[0]} {args[1]} timed out", "outcome_unknown") from e
-    if ran.returncode:
-        try:  # plow reports a failure as one JSON line on stderr: {"error": {"code": ...}}
-            code = json.loads(ran.stderr.strip().splitlines()[-1])["error"]["code"]
-        except (ValueError, IndexError, KeyError, TypeError):
-            code = None
-        raise PlowFailed(f"plow {args[0]} {args[1]} failed: {ran.stdout.strip() or ran.stderr.strip()}", code)
-    try:
-        return json.loads(ran.stdout)
-    except ValueError as e:
-        raise OSError(f"plow {args[0]} {args[1]} answered no JSON") from e
-
-
-def api(path, method="GET"):
-    """(status, JSON answer or None) from Plow; the VM's proxy at PLOW_API_BASE adds the agent's credential.
+def call(path, method, body):
+    """Plow's open answer to a JSON `body`, or none; the VM's proxy at PLOW_API_BASE adds the agent's credential.
     A 4xx or 5xx raises urllib.error.HTTPError, an OSError."""
-    req = urllib.request.Request(os.environ["PLOW_API_BASE"].rstrip("/") + path, method=method,
-                                 data=b"{}" if method == "POST" else None,
-                                 headers={"Authorization": "Bearer proxied", "Accept": "application/json",
-                                          "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        body = r.read()
+    return urllib.request.urlopen(urllib.request.Request(
+        os.environ["PLOW_API_BASE"].rstrip("/") + path, method=method,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"Authorization": "Bearer proxied", "Accept": "application/json", "Content-Type": "application/json"}),
+        timeout=30)
+
+
+def api(path, method, body):
+    """(status, JSON answer or None) from Plow. An answer cut off mid-body is an OSError, as a dropped call is."""
+    with call(path, method, body) as r:
+        try:
+            body = r.read()
+        except http.client.IncompleteRead:
+            raise OSError("Plow's answer was cut off") from None  # its path may carry a secret link's code
         return r.status, json.loads(body) if body else None
-
-
-def me():
-    """Plow's identity of this agent."""
-    return api("/v1/agents/me")[1]
-
-
-def secret_link():
-    """A fresh one-time link the owner pastes the code into: {"code", "url", ...}."""
-    return api("/v1/connectors/secret/connect-code", "POST")[1]
 
 
 def fetch_secret(code):
     """The owner's pasted secret, once; None until they paste it; GONE after."""
     try:
-        status, body = api(f"/v1/connectors/secret/connect-code/{code}/fetch", "POST")
+        status, body = api(f"/v1/connectors/secret/connect-code/{code}/fetch", "POST", {})
     except urllib.error.HTTPError as e:
         if e.code == 410:
             return GONE
@@ -102,98 +68,80 @@ def fetch_secret(code):
     return body["secret"] if status == 200 else None
 
 
-def is_home(chat, line):
-    """Plow's home-chat rule: active, on this agent's own line, with only this agent and its owner in it."""
-    people = chat.get("participants") or []
-    agents = [p for p in people if p.get("type") == "agent"]
-    members = [p for p in people if p.get("type") == "member"]
-    return (chat.get("status") == "active" and len(agents) == 1 and agents[0].get("relationship") == "self"
-            and (agents[0].get("line") or {}).get("uid") == line
-            and len(members) == 1 and members[0].get("role") == "owner")
+def status_of(path, method, body):
+    """Plow's HTTP status for a call, its answer unread; an OSError when it can't reach Plow."""
+    try:
+        with call(path, method, body) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
 
 
-def home_chat():
-    """The owner's 1:1 chat with this agent (never a stranger's or a group), once it exists; Plow lists oldest first."""
+def report(state, login_url=None, secret_code=None):
+    """Puts the box's Claude sign-in state on the owner's setup page; each report replaces the last. Sent again every
+    POLL seconds while it can't reach Plow or Plow answers 503. GONE when Plow says the reported secret link is gone;
+    any other refusal raises PlowRefused. Plow may echo what was sent in an error, so only the status is logged."""
+    body = {"claude": {"state": state, "login_url": login_url, "secret_code": secret_code}}
     while True:
         try:
-            chat = find_home()
-            if chat:
-                return chat
-            log("waiting for the owner to text the line")
-        except (OSError, ValueError) as e:
-            log(f"chat list failed ({e})")
-        time.sleep(10)
+            status = status_of("/v1/agents/me/setup", "PUT", body)
+            if status != 503:
+                break
+            log(f"PUT /v1/agents/me/setup ({state}): HTTP 503, trying again")
+        except OSError as e:
+            log(f"PUT /v1/agents/me/setup ({state}): {e}, trying again")
+        notice_refused()
+        time.sleep(POLL)
+    if status == 410 and secret_code:
+        return GONE
+    if status != 204:
+        raise PlowRefused(f"PUT /v1/agents/me/setup ({state}): HTTP {status}")
 
 
-def find_home():
-    """The home chat now, or None."""
-    ident = me()
-    line = (ident.get("line") or {}).get("uid")
-    return next((c["uid"] for c in ident.get("chats") or [] if is_home(c, line)), None)
+def offer(url):
+    """The code of a fresh one-time secret link, which the owner's code is pasted into on the setup page, reported
+    with Claude's login `url` as awaiting_code; minted again while Plow calls the new one gone."""
+    while True:
+        code = api("/v1/connectors/secret/connect-code", "POST", {})[1]["code"]
+        if report("awaiting_code", url, code) is not GONE:
+            return code
+        log("the new secret link was already gone: minting another")
 
 
-def messages(chat):
-    return [{"id": m["uid"],
-             "from_owner": m.get("direction") == "inbound" and (m.get("sender") or {}).get("type") == "member"
-             and (m.get("sender") or {}).get("role") == "owner",
-             "outbound": m.get("direction") == "outbound", "body": m.get("body") or "", "status": m.get("status")}
-            for m in plow("chat", "read", chat).get("messages") or []]
-
-
-def text(chat, body):
-    """Sends `body`. It counts as sent when Plow holds it as a repeat of the agent's last message, or when a send
-    whose outcome is unknown shows up, not failed, as the agent's newest message; otherwise a failure raises."""
+def notify():
+    """Asks Plow once to text the owner the setup page's link from its main number. True once it did, now or lately
+    (429); False when it should be asked again (a 502, the text did not go out, or Plow unreachable)."""
     try:
-        plow("chat", "send", chat, body)
-    except PlowFailed as e:
-        mine = next((m for m in messages(chat) if m["outbound"]), None) if e.code == "outcome_unknown" else None
-        if e.code != "repeat" and not (mine and mine["body"] == body and mine["status"] != "failed"):
-            raise
-        log(f"plow chat send: {e.code}, already sent")
-
-
-def latch_hosts():
-    """The owner's machines `latch status` lists, or None if latch can't say."""
-    try:
-        ran = subprocess.run(["latch", "status"], capture_output=True, text=True, timeout=60)
-        return None if ran.returncode else json.loads(ran.stdout).get("hosts") or []
-    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
-        return None
-
-
-def offer_latch(chat):
-    """Once ever: offer latch to an owner with no machine connected yet."""
-    if LATCH_MARK.exists():
-        return
-    hosts = latch_hosts()
-    try:
-        if hosts is None:
-            return
-        online = any(h.get("online") for h in hosts)
-        if not online:
-            text(chat, LATCH_OFFER)
-        LATCH_MARK.write_text("done" if online else "offered")
+        status = status_of("/v1/agents/me/setup/notify", "POST", None)
     except OSError as e:
-        log(f"latch offer failed ({e})")
+        log(f"POST /v1/agents/me/setup/notify: {e}, asking again")
+        return False
+    if status == 502:
+        log("POST /v1/agents/me/setup/notify: HTTP 502, asking again")
+        return False
+    if status == 429:
+        log("Plow texted the owner the setup link lately: not again")
+    elif status != 204:
+        raise PlowRefused(f"POST /v1/agents/me/setup/notify: HTTP {status}")
+    return True
 
 
-def follow_latch():
-    """For LATCH_WAIT after the offer: texts once when one of the owner's machines answers latch (a host that
-    answered has its plugins listed). Never waits for the home chat, so login checks go on."""
-    try:
-        if not LATCH_MARK.exists() or LATCH_MARK.read_text() != "offered":
-            return
-        if time.time() - LATCH_MARK.stat().st_mtime > LATCH_WAIT:
-            LATCH_MARK.write_text("done")
-            return
-        host = next((h.get("name") or "your machine" for h in latch_hosts() or []
-                     if h.get("online") and h.get("plugins") is not None), None)
-        chat = host and find_home()
-        if chat:
-            text(chat, LATCH_CONNECTED.format(host=host))
-            LATCH_MARK.write_text("done")
-    except (OSError, ValueError) as e:
-        log(f"latch check failed ({e})")
+NOTICES = ThreadPoolExecutor(max_workers=1)
+notice_over = threading.Event()  # set when the sign-in ends
+notice = None  # the sign-in's request for the setup text, a Future, once its first awaiting_code report is in
+
+
+def keep_notifying():
+    """Asks Plow to text the owner the setup page's link, one request at a time, again POLL seconds after each
+    retryable answer, until Plow has sent it or the sign-in ends."""
+    while not notify() and not notice_over.wait(POLL):
+        pass
+
+
+def notice_refused():
+    """Raises the notice's PlowRefused, once it has stopped with one."""
+    if notice and notice.done():
+        notice.result()
 
 
 def read_until(fd, done, seconds):
@@ -252,78 +200,70 @@ def stop(pid, fd):
     os.close(fd)
 
 
-def wait_for_code(chat, link, opening=()):
-    """Texts `opening`, then returns the code the owner pastes into a secret link, polled every POLL seconds.
-    After NUDGE_AFTER with nothing, one nudge, then no polling until the owner texts again. A link Plow calls
-    expired or spent is replaced and texted; texts that fail to send are sent again, from the first unsent one,
-    before anything else."""
+def wait_for_code(secret_code, url):
+    """The code the owner pastes on the setup page into secret link `secret_code`, polled every POLL seconds for up
+    to CODE_WAIT; None after that. A link Plow calls expired or spent is replaced and reported with the same `url`."""
     end = time.time() + CODE_WAIT
-    minted, nudged, seen = time.time(), False, None  # seen: the chat at the nudge, until the owner texts
-    pending = list(opening)  # texts not sent yet, in order
-
-    def flush():
-        while pending:
-            text(chat, pending[0])
-            pending.pop(0)
-
-    pause = 0  # the opening texts go out at once
     while time.time() < end:
-        time.sleep(pause)
-        pause = POLL
+        notice_refused()
         try:
-            flush()
-            if seen is not None:
-                if not [m for m in messages(chat) if m["from_owner"] and m["id"] not in seen]:
-                    continue
-                seen = None  # the owner texted: poll again, with no second nudge for this link
-            got = fetch_secret(link["code"])
+            got = fetch_secret(secret_code)
             if got is GONE:
-                link, minted, nudged = secret_link(), time.time(), False
-                pending[:] = [body.format(secret_url=link["url"]) for body in FRESH]
-                flush()
-                log("secret link expired: texted a fresh one")
-            elif got is not None:
+                secret_code = offer(url)
+                log("secret link expired: reported a fresh one")
+                continue
+            if got is not None:
                 return got.strip()
-            elif not nudged and time.time() - minted >= NUDGE_AFTER:
-                nudged, seen, pending[:] = True, {m["id"] for m in messages(chat)}, [NUDGE]
-                flush()
-                log("no code yet: nudged the owner")
         except OSError as e:
             log(f"waiting for the code failed ({e})")
+        time.sleep(POLL)
     return None
 
 
-def relogin(chat):
-    for attempt in range(ATTEMPTS):
-        pid, fd, url = start()
-        try:
-            link = secret_link()
-            opening = [body.format(url=url, secret_url=link["url"]) for body in (AGAIN if attempt else LOGGED_OUT)]
-            code = wait_for_code(chat, link, opening)
-            if not code:
-                return False
-            # The code, then Enter on its own: in one write the Enter lands inside the pasted text.
-            os.write(fd, code.encode())
-            time.sleep(1)
-            os.write(fd, b"\r")
-            screen = flat(read_until(fd, lambda b: any(w in flat(b) for w in (b"loginsuccessful", b"error")), 90))
-        finally:
-            stop(pid, fd)
-        if b"loginsuccessful" in screen:
-            text(chat, "We're connected! I'm ready whenever you are.")
-            offer_latch(chat)
-            return True
-        log("that code did not log in")
-    text(chat, "I couldn't log in after a few tries. Text me anything and I'll send a new link.")
-    return False
+def relogin():
+    """One sign-in: up to ATTEMPTS codes, each with a fresh `claude auth login` and secret link, every step reported
+    to the setup page. True once Claude is logged in."""
+    global notice
+    report("signed_out")
+    notice_over.clear()
+    try:
+        for _ in range(ATTEMPTS):
+            pid, fd, url = start()
+            try:
+                secret_code = offer(url)
+                notice = notice or NOTICES.submit(keep_notifying)  # after the first report, so the page has the link
+                code = wait_for_code(secret_code, url)
+                if not code:
+                    return False
+                # The code, then Enter on its own: in one write the Enter lands inside the pasted text.
+                os.write(fd, code.encode())
+                time.sleep(1)
+                os.write(fd, b"\r")
+                report("checking")
+                screen = flat(read_until(fd, lambda b: any(w in flat(b) for w in (b"loginsuccessful", b"error")), 90))
+            finally:
+                stop(pid, fd)
+            if b"loginsuccessful" in screen:
+                report("connected")
+                return True
+            log("that code did not log in")
+        report("failed")
+        return False
+    finally:
+        notice_over.set()
+        ended, notice = notice, None
+        if ended:
+            ended.result()
 
 
 def logged_in():
+    """True or False as `claude auth status` says; None when it can't tell."""
     try:
         out = subprocess.run(["claude", "auth", "status"], capture_output=True, text=True, timeout=60).stdout
-        return json.loads(out).get("loggedIn") is not False
+        said = json.loads(out).get("loggedIn")
+        return said if isinstance(said, bool) else None
     except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
-        return True  # cannot tell: never text a link on a guess
+        return None
 
 
 def refused():
@@ -342,8 +282,9 @@ def refused():
         return False
 
 
-def problem():
-    if not logged_in():
+def problem(said):
+    """Why Claude needs a sign-in, given what `claude auth status` `said`; None when it doesn't."""
+    if said is False:  # never ask for a sign-in on a guess
         return "Claude is logged out"
     if refused():
         return "Anthropic refused Claude's login"
@@ -351,20 +292,27 @@ def problem():
 
 
 def main():
-    latch_due = 0
+    connected = False  # reported since this watcher started, or since its last sign-in began
     while True:
-        why = problem()
+        said = logged_in()
+        why = problem(said)
         if why:
-            log(f"{why}: texting the owner a login link")
+            log(f"{why}: asking the owner to sign in on the setup page")
+            connected = False
             try:
-                log("logged in" if relogin(home_chat()) else "not logged in yet; checking again")
+                connected = relogin()
+                log("logged in" if connected else "not logged in yet; checking again")
             except (OSError, RuntimeError) as e:
-                log(f"login by text failed ({e}); checking again")
-        if time.time() >= latch_due:
-            follow_latch()
-            latch_due = time.time() + LATCH_EVERY
+                log(f"sign-in failed ({e}); checking again")
+        elif said and not connected:
+            report("connected")  # a sign-in whose last report was lost, such as to a reboot, still shows as done
+            connected = True
         time.sleep(EVERY)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except PlowRefused as e:
+        log(f"stopped: Plow refused {e}")
+        sys.exit(1)
