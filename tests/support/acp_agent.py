@@ -1,6 +1,6 @@
 """A fake ACP agent over stdio, shaped after hermes-agent v1.0.3's `hermes acp`.
 
-One JSON-RPC message per line. Prompts decide what the agent does:
+One JSON-RPC message per line. A prompt's last line decides what the agent does:
   "slow"    waits for session/cancel, then ends the turn with stopReason "cancelled"
   "edit"    asks session/request_permission and says which option was picked
   "refuse"  ends the turn with stopReason "refusal"
@@ -62,6 +62,8 @@ def say(session, text):
 def prompt(rid, params):
     session = params["sessionId"]
     text = "".join(b.get("text", "") for b in params["prompt"])
+    # Kitchen heads a ticket with a line naming it; the last line is the instruction.
+    text = text.splitlines()[-1] if text else text
     if text == "slow":
         say(session, "working")
         wait_for(lambda m: m.get("method") == "session/cancel" and m["params"]["sessionId"] == session)
