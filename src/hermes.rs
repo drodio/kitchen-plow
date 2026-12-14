@@ -127,7 +127,8 @@ impl Hermes {
         .map_err(|error| {
             let missing = error
                 .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                && agent.cwd.is_dir();
             if missing {
                 error.context("Hermes isn't installed: no `hermes` on PATH. Install hermes-agent, run `hermes setup`, then hire again")
             } else {
@@ -162,7 +163,9 @@ impl Hermes {
         let path = transcript(home, &session);
         fs::create_dir_all(path.parent().unwrap())?;
         let transcript = OpenOptions::new().create(true).append(true).open(&path)?;
+        // A live connection ends any earlier stop or loss; a crash after it backs off afresh.
         self.lost.remove(&agent.name);
+        self.retired.remove(&agent.execution);
         self.conns.insert(
             agent.name.clone(),
             Conn {
@@ -609,7 +612,7 @@ mod tests {
         // The fake says "working" before it waits for the cancel.
         let pane = transcript(&k.home, "sess-1");
         let deadline = Instant::now() + WAIT;
-        while !fs::read_to_string(&pane).unwrap().ends_with("working") {
+        while !fs::read_to_string(&pane).unwrap().contains("working") {
             assert!(Instant::now() < deadline, "the turn never started");
             k.hermes.poll(&k.home, &k.state).unwrap();
             std::thread::sleep(Duration::from_millis(10));
