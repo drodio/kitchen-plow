@@ -1,7 +1,10 @@
-#!/bin/sh
+#!/bin/bash
 # exe.dev starts this as root at every boot; it runs the rest as the kitchen user.
 set -eu
 if [ "$(id -u)" = 0 ]; then exec runuser -u kitchen -- "$0" "$@"; fi
+# Everything this script and its commands print goes to the exe.dev console and to ~/start.log on the box.
+exec > >(tee -a "$HOME/start.log") 2>&1
+echo "$(date -u +%FT%TZ) start.sh: boot"
 : "${PLOW_API_BASE:?missing: launch this image from Plow, which sets PLOW_API_BASE to the Plow proxy of the VM}"
 mkdir -p "$HOME/work" && cd "$HOME/work"
 
@@ -19,12 +22,28 @@ plow install claude --scope local >/dev/null
 # It exits only when Plow refuses its reports, and then this script ends with its status.
 python3 /opt/kitchen-exe/login-watch.py >>"$HOME/login-watch.log" 2>&1 &
 watch=$!
+watching() { kill -0 "$watch" 2>/dev/null || { wait "$watch"; exit; }; }
 
-# Once Claude is logged in, open the kitchen. A reboot resumes the saved sous and cooks; only the first boot
-# starts a new kitchen.
+# Once Claude is logged in, open the kitchen. A reboot resumes the sous and cooks saved for ~/work; only a boot
+# with no kitchen saved for it starts a new one. A failed open is logged and tried again, waiting 5 s, then twice
+# as long each time up to 5 min, until a kitchen is up: the box has nothing else to answer the owner's chats.
+open_kitchen() {
+  kitchens=$(kitchen ls) || return
+  saved=$(printf %s "$kitchens" | python3 -c 'import json, os, sys
+print(any(k["cwd"] == os.getcwd() for k in json.load(sys.stdin)["kitchens"]))') || return
+  if [ "$saved" = True ]; then kitchen open --resume --detach; else kitchen open --detach; fi
+}
 until claude auth status 2>/dev/null | grep -q '"loggedIn": true'; do
-  kill -0 "$watch" 2>/dev/null || { wait "$watch"; exit; }
+  watching
   sleep 5
 done
-if [ -d "$HOME/.kitchen/kitchens" ]; then kitchen open --resume --detach; else kitchen open --detach; fi
+delay=5
+until open_kitchen; do
+  status=$?
+  echo "$(date -u +%FT%TZ) start.sh: ERROR: the kitchen did not open (exit $status); trying again in ${delay}s"
+  watching
+  sleep "$delay"
+  delay=$((delay * 2 > 300 ? 300 : delay * 2))
+done
+echo "$(date -u +%FT%TZ) start.sh: kitchen open"
 wait "$watch"
