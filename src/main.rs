@@ -208,11 +208,30 @@ enum ScheduleAction {
     /// Clear a schedule's pause and failure count, and work out its next run from now.
     Resume { name: String },
 }
-fn home() -> Result<PathBuf> {
+/// The kitchen root, made by `create` when missing. Without `create` a missing root is returned
+/// as is, and a command finds no kitchen in it.
+fn home(create: bool) -> Result<PathBuf> {
     let p = env::var_os("KITCHEN_HOME")
         .map(PathBuf::from)
         .unwrap_or(PathBuf::from(env::var_os("HOME").context("HOME is not set")?).join(".kitchen"));
-    fs::create_dir_all(&p)?;
+    // An empty root would put kitchens in whatever folder a command runs in.
+    if p.as_os_str().is_empty() {
+        bail!(
+            "KITCHEN_HOME is set but empty. Set it to the kitchen root or unset it to use ~/.kitchen."
+        );
+    }
+    let exists = p
+        .try_exists()
+        .with_context(|| format!("cannot read the kitchen root {}", p.display()))?;
+    if exists && !p.is_dir() {
+        bail!("The kitchen root {} is not a folder.", p.display());
+    }
+    if !exists {
+        if !create {
+            return Ok(p);
+        }
+        fs::create_dir_all(&p)?;
+    }
     Ok(fs::canonicalize(p)?)
 }
 fn ensure_supervisor(home: &std::path::Path, exe: &std::path::Path) -> Result<()> {
@@ -271,7 +290,14 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
     if cli.kitchen.is_some() && cli.kitchen_id.is_some() {
         bail!("Refused: pass --kitchen NAME or --kitchen-id ID, not both.");
     }
-    let root = home()?;
+    // Only an open that may add a kitchen makes the root: open NAME, or a plain open that names no
+    // saved kitchen. Everything else finds its kitchen or fails, and leaves no folder behind.
+    let unnamed = cli.kitchen.is_none() && cli.kitchen_id.is_none();
+    let root = home(match &cli.command {
+        Action::Open { name: Some(_), .. } => true,
+        Action::Open { resume, .. } => !resume && unnamed,
+        _ => false,
+    })?;
     if matches!(cli.command, Action::Ls) {
         return output(&project::list(&root)?);
     }

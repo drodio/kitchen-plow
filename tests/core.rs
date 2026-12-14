@@ -6209,6 +6209,133 @@ fn outside_git_the_missing_kitchen_error_names_no_checkout() {
     ));
 }
 
+#[test]
+fn commands_without_a_kitchen_leave_no_kitchen_folders() {
+    let k = Kitchen::new();
+    let root = k.home.path().join("kitchen root");
+    let run = |args: &[&str]| {
+        k.command()
+            .env("KITCHEN_HOME", &root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &["status"][..],
+        &["peek", "sous"],
+        &["open", "--resume", "--detach"],
+    ] {
+        let out = run(args);
+        assert!(!out.status.success(), "{args:?}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains("No ") && error.contains("kitchen"),
+            "{args:?}: {error}"
+        );
+    }
+    for args in [&["ls"][..], &["roles"]] {
+        let out = run(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    for args in [
+        &["--kitchen-id", "nope", "open", "--detach"][..],
+        &["--kitchen", "nope", "open", "--detach"],
+    ] {
+        assert!(!run(args).status.success(), "{args:?}");
+    }
+    let out = k
+        .command()
+        .env("KITCHEN_HOME", "")
+        .args(["open", "--detach"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains(
+        "KITCHEN_HOME is set but empty. Set it to the kitchen root or unset it to use ~/.kitchen."
+    ));
+    assert_eq!(fs::read_dir(&k.cwd).unwrap().count(), 0);
+    assert!(!root.exists());
+    fs::create_dir(&root).unwrap();
+    assert!(!run(&["status"]).status.success());
+    assert!(run(&["ls"]).status.success());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+}
+
+/// A kitchen root that exists but is not a folder, or that lies below a file, is refused before
+/// any command acts, so open NAME adds no worktree.
+#[test]
+fn a_kitchen_root_that_is_a_file_is_refused() {
+    let k = Kitchen::new();
+    let file = k.home.path().join("root-file");
+    fs::write(&file, "").unwrap();
+    let repo = k.home.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    let below = file.join("root");
+    for (root, said) in [
+        (
+            &file,
+            format!("The kitchen root {} is not a folder.", file.display()),
+        ),
+        (
+            &below,
+            format!("cannot read the kitchen root {}", below.display()),
+        ),
+    ] {
+        for args in [&["status"][..], &["open", "gui", "--detach"]] {
+            let out = k
+                .command()
+                .env("KITCHEN_HOME", root)
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(error.contains(&said), "{args:?}: {error}");
+        }
+    }
+    assert!(!k.home.path().join("repo-gui").exists());
+    assert_eq!(git(&repo, &["branch", "--list", "gui"]), "");
+}
+
+/// open NAME creates a missing kitchen root before adding the worktree, so a root inside the new
+/// worktree's folder is refused instead of being supplied by the branch's checkout.
+#[test]
+fn open_name_refuses_a_worktree_that_would_hold_the_kitchen_root() {
+    let k = Kitchen::new();
+    let repo = k.home.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    git(&repo, &["checkout", "-q", "-b", "gui"]);
+    fs::create_dir(repo.join(".kroot")).unwrap();
+    fs::write(repo.join(".kroot/config.toml"), "permissions = \"yolo\"\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "kitchen root"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    let root = k.home.path().join("repo-gui/.kroot");
+    let run = |args: &[&str]| {
+        let mut c = k.command();
+        c.env("KITCHEN_HOME", &root).current_dir(&repo).args(args);
+        c.output().unwrap()
+    };
+    let out = run(&["open", "gui", "--detach"]);
+    if out.status.success() {
+        let status =
+            String::from_utf8_lossy(&run(&["--kitchen", "gui", "status", "--full"]).stdout)
+                .into_owned();
+        run(&["--kitchen", "gui", "close"]);
+        panic!("open gui used the checkout's kitchen root: {status}");
+    }
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("exists but isn't a worktree"), "{error}");
+    assert!(!root.join("config.toml").exists());
+}
+
 /// Kills the supervisor and waits for it to exit, leaving its agents running.
 fn kill_supervisor(k: &Kitchen) -> Value {
     let state = k.call(&["status", "--full"]);

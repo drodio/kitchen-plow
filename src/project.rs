@@ -39,7 +39,10 @@ pub fn read(home: &Path) -> Result<Project> {
 /// The calling agent's own kitchen: `KITCHEN_INSTANCE`, canonical, when it names a saved kitchen
 /// under `root`. A stale or foreign marker is None, so the caller is treated as a shell.
 pub fn agent_instance(root: &Path) -> Result<Option<PathBuf>> {
-    let kitchens = fs::canonicalize(root.join("kitchens"))?;
+    let kitchens = match fs::canonicalize(root.join("kitchens")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        kitchens => kitchens?,
+    };
     Ok(std::env::var_os("KITCHEN_INSTANCE")
         .and_then(|instance| fs::canonicalize(instance).ok())
         .filter(|instance| instance.parent() == Some(kitchens.as_path()) && read(instance).is_ok()))
@@ -63,10 +66,12 @@ pub fn resolve(
     cwd: &Path,
     lookup: Lookup,
 ) -> Result<(PathBuf, bool)> {
-    let kitchens = root.join("kitchens");
-    fs::create_dir_all(&kitchens)?;
     if let Some(name) = name {
         return select(root, name, cwd).map(|home| (home, false));
+    }
+    let kitchens = root.join("kitchens");
+    if lookup == Lookup::Open {
+        fs::create_dir_all(&kitchens)?;
     }
     let cwd = fs::canonicalize(cwd)?;
     // Opening uses exactly this folder, even inside an agent, so nested kitchens can exist.
@@ -100,7 +105,6 @@ pub fn resolve(
 /// to the checkout's top folder, outside git only this folder's own.
 pub fn nearest(root: &Path, cwd: &Path) -> Result<Option<PathBuf>> {
     let kitchens = root.join("kitchens");
-    fs::create_dir_all(&kitchens)?;
     if let Some(instance) = agent_instance(root)? {
         return Ok(Some(instance));
     }
@@ -430,7 +434,11 @@ fn saved_home(kitchens: &Path, cwd: &Path) -> Result<Option<PathBuf>> {
         return Ok(Some(home));
     }
     // Saved project paths let older directory IDs keep their state and sockets.
-    for entry in fs::read_dir(kitchens)? {
+    let entries = match fs::read_dir(kitchens) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        entries => entries?,
+    };
+    for entry in entries {
         let home = entry?.path();
         if home.join("project.json").exists() && read(&home)?.cwd == cwd {
             return Ok(Some(home));
