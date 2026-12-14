@@ -2015,3 +2015,16 @@ fn a_stopped_cook_is_reported_once_and_its_queue_waits_until_it_takes_input() {
     assert!(s.state.agents["eng"].blocked.is_none());
     assert!(mailbox.join("t1.json").exists());
 }
+#[test]
+fn a_move_whose_relaunch_fails_still_owes_its_transcript_copy() {
+    let (_home, mut s, pid) = slow_relaunch(|| Err(anyhow::anyhow!("logged out")));
+    // Moved back to the user's own login, which the relaunch checks first.
+    let a = s.state.agents.get_mut("eng").unwrap();
+    (a.account, a.moving, a.carry) = (None, true, true);
+    relaunch(&mut s);
+    let a = &s.state.agents["eng"];
+    assert!(a.blocked.is_some(), "the failed relaunch blocks the cook");
+    assert!(!a.moving, "a failed move is not retried");
+    assert!(a.carry, "the next resume must still copy the conversation");
+    platform::kill(pid);
+}

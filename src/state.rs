@@ -58,6 +58,10 @@ pub struct Agent {
     /// `kitchen move` changed `account`; the session relaunches on it once its turn has ended.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub moving: bool,
+    /// `kitchen move` changed `account` and its transcript is not yet in that account's config
+    /// folder; the next resume copies it there, whether or not the queued relaunch succeeded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub carry: bool,
 }
 impl Agent {
     /// The lifecycle label shown by `status` and `peek`; `alive` is the host's

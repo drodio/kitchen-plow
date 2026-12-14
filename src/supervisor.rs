@@ -530,6 +530,7 @@ impl Supervisor {
             imported: false,
             reported_turns: None,
             moving: false,
+            carry: false,
             overlay,
             account,
         };
@@ -613,7 +614,7 @@ impl Supervisor {
         let from = a.account.clone();
         let a = self.state.agents.get_mut(name).unwrap();
         a.account = account.clone();
-        a.moving = true;
+        (a.moving, a.carry) = (true, true);
         let label = |x: &Option<String>| x.clone().unwrap_or_else(|| "your own login".into());
         let text = format!(
             "{name} moves from {} to {} when its current turn ends.",
@@ -627,10 +628,11 @@ impl Supervisor {
     }
     /// Copies a moved cook's transcript into its new account's config folder, where `--resume`
     /// looks for it, and points the cook at the copy. Run once the old session has exited, so
-    /// nothing more is written to the original.
+    /// nothing more is written to the original. A transcript that is gone is left for the resume
+    /// to find missing, which starts a fresh conversation.
     fn carry_transcript(&mut self, name: &str) -> Result<()> {
         let a = &self.state.agents[name];
-        let Some(transcript) = a.transcript.clone() else {
+        let Some(transcript) = a.transcript.clone().filter(|t| t.is_file()) else {
             return Ok(());
         };
         let config = match &a.account {
@@ -652,7 +654,7 @@ impl Supervisor {
     }
     fn resume_agent(&mut self, name: &str, terminal: Option<u32>) -> Result<Value> {
         self.drain_events()?;
-        if self.state.agents[name].moving {
+        if self.state.agents[name].carry {
             self.carry_transcript(name)?;
         }
         let saved = &self.state.agents[name];
@@ -681,7 +683,7 @@ impl Supervisor {
         a.ready = false;
         a.blocked = None;
         // Whichever restart this is, it launches on the account a move chose.
-        a.moving = false;
+        (a.moving, a.carry) = (false, false);
         a.startup_deadline = Some(crate::pause::now() + 30);
         let adapter = adapter(&mut self.claude, &mut self.codex, &mut self.agy, backend);
         let launch = adapter.launch(&self.home, &a, true)?;

@@ -1123,6 +1123,31 @@ fn a_move_applied_by_another_restart_does_not_relaunch_the_cook_again() {
 }
 
 #[test]
+fn a_moved_cook_whose_transcript_is_gone_resumes_with_a_fresh_conversation() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env"]}}}).to_string(),
+    );
+    k.open();
+    k.call(&["hire", "eng"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true);
+    let first = agent(&ready, "eng")["execution"].clone();
+    let transcript = PathBuf::from(agent(&ready, "eng")["transcript"].as_str().unwrap());
+    k.call(&["ticket", "eng", "sleep=3 a long turn"]);
+    k.wait(|s| agent(s, "eng")["busy"] == true);
+    k.call(&["move", "eng", "--account", "work"]);
+    k.call(&["suspend"]);
+    // Claude Code clears old transcripts away while the kitchen is stopped.
+    fs::remove_file(&transcript).unwrap();
+    let opened = k.call(&["open", "--resume", "--detach"]);
+    assert_eq!(opened["warnings"], json!([]), "{opened}");
+    let resumed =
+        k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != first);
+    assert!(agent(&resumed, "eng").get("carry").is_none());
+}
+
+#[test]
 fn a_move_to_an_unknown_or_the_same_account_is_refused() {
     let k = Kitchen::new();
     write_global(
