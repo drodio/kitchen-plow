@@ -287,8 +287,8 @@ command, so only the global `kitchen.json` may name accounts, and a folder's `.k
 Accounts are for Claude cooks; a hire with `--account` and another backend is refused.
 
 `kitchen move eng --account work` moves a running Claude cook to another account, for example when its account reaches
-a plan limit. Kitchen copies the cook's conversation into the new account's configuration folder and relaunches the cook
-there with `--resume` once its current turn ends; a cook paused on a limit moves at once and its pause is cleared.
+a plan limit. Once its current turn ends, kitchen stops the cook, copies its conversation into the new account's
+configuration folder and relaunches it there with `--resume`; a cook paused on a limit moves at once and its pause is cleared.
 Without `--account` the cook moves back to your own login. A launcher that points `CLAUDE_CONFIG_DIR` somewhere else
 keeps the copy out of Claude's sight, so moving a cook to that account can't resume its conversation. Codex cooks can't move; clock one out and hire it again.
 

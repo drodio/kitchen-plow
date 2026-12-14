@@ -1049,6 +1049,80 @@ fn a_moved_cook_resumes_its_conversation_through_the_new_accounts_launcher() {
 }
 
 #[test]
+fn a_cook_moved_mid_turn_carries_the_rest_of_that_turn_to_the_new_account() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env"]}}}).to_string(),
+    );
+    k.open();
+    k.call(&["hire", "eng"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true);
+    let first = agent(&ready, "eng")["execution"].clone();
+    let transcript = PathBuf::from(agent(&ready, "eng")["transcript"].as_str().unwrap());
+    fs::write(&transcript, "{\"turn\":1}\n").unwrap();
+    k.call(&["ticket", "eng", "sleep=3 a long turn"]);
+    k.wait(|s| agent(s, "eng")["busy"] == true);
+
+    k.call(&["move", "eng", "--account", "work"]);
+    // The cook is still in its turn, and Claude keeps writing that turn to the old transcript.
+    let mut old = fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript)
+        .unwrap();
+    std::io::Write::write_all(&mut old, b"{\"turn\":2}\n").unwrap();
+    drop(old);
+    k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != first);
+
+    let copy = fs::canonicalize(k.instance())
+        .unwrap()
+        .join("accounts/work/projects")
+        .join(transcript.parent().unwrap().file_name().unwrap())
+        .join(transcript.file_name().unwrap());
+    assert_eq!(
+        fs::read_to_string(&copy).unwrap(),
+        "{\"turn\":1}\n{\"turn\":2}\n"
+    );
+}
+
+#[test]
+fn a_move_applied_by_another_restart_does_not_relaunch_the_cook_again() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"]}}})
+            .to_string(),
+    );
+    k.open();
+    k.call(&["hire", "eng"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true);
+    let first = agent(&ready, "eng")["execution"].clone();
+    k.call(&["ticket", "eng", "sleep=3 a long turn"]);
+    k.wait(|s| agent(s, "eng")["busy"] == true);
+    k.call(&["move", "eng", "--account", "work"]);
+
+    // The kitchen stops before the turn ends; reopening it resumes the cook on the new account.
+    k.call(&["suspend"]);
+    k.call(&["open", "--resume", "--detach"]);
+    let resumed =
+        k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != first);
+    let execution = agent(&resumed, "eng")["execution"].clone();
+    let env = k.instance().join(format!(
+        "agents/{}/launch-env.json",
+        execution.as_str().unwrap()
+    ));
+    let env: Value = serde_json::from_slice(&fs::read(env).unwrap()).unwrap();
+    assert_eq!(env["PROFILE_SENTINEL"], "work");
+    // The move is done: the relaunch loop leaves the resumed session alone.
+    for _ in 0..30 {
+        let s = k.call(&["status", "--full"]);
+        assert_eq!(agent(&s, "eng")["execution"], execution);
+        assert!(agent(&s, "eng").get("moving").is_none());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
 fn a_move_to_an_unknown_or_the_same_account_is_refused() {
     let k = Kitchen::new();
     write_global(

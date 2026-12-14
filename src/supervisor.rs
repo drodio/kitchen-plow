@@ -333,10 +333,6 @@ impl Supervisor {
             let a = &self.state.agents[&r.name];
             // A folder deleted during the check is blocked on the next tick, before anything stops.
             if ready.is_ok() && (a.busy || a.released.is_some() || !a.cwd.is_dir()) {
-                // Tried again on a later tick; a move must stay queued for that.
-                if r.moved {
-                    self.state.agents.get_mut(&r.name).unwrap().moving = true;
-                }
                 return Ok(());
             }
             fs::create_dir_all(claude::mailbox(&self.home, a))?;
@@ -383,6 +379,10 @@ impl Supervisor {
                 Err(e) => restart_failed(&r.name, &e),
             }
         };
+        // One attempt per move: a relaunch that fails blocks the cook instead of retrying.
+        if let Some(a) = self.state.agents.get_mut(&r.name) {
+            a.moving = false;
+        }
         self.state.block(&r.name, "startup".into(), why);
         self.save()
     }
@@ -422,6 +422,7 @@ impl Supervisor {
             }
             if !claude::can_resume(a) {
                 fs::create_dir_all(claude::mailbox(&self.home, a))?;
+                self.state.agents.get_mut(&name).unwrap().moving = false;
                 let e = anyhow::anyhow!("its saved transcript is missing");
                 return Ok(Some((name.clone(), cant_restart(&name, &e))));
             }
@@ -438,8 +439,6 @@ impl Supervisor {
                 self.login
             };
             let (execution, moved) = (a.execution.clone(), a.moving);
-            // One attempt per move: a relaunch that fails blocks the cook instead of retrying.
-            self.state.agents.get_mut(&name).unwrap().moving = false;
             self.relaunch = Some(Relaunch {
                 name,
                 execution,
@@ -586,8 +585,8 @@ impl Supervisor {
         }
     }
     /// Points a Claude cook at another account and queues its relaunch there, which resumes its
-    /// conversation once its turn has ended. The transcript is copied into the new account's
-    /// config folder first, where `--resume` looks for it.
+    /// conversation once its turn has ended. The transcript is copied at that relaunch, after the
+    /// old session has exited, so the copy holds the whole conversation.
     fn move_agent(&mut self, name: &str, account: Option<String>) -> Result<Value> {
         self.drain_events()?;
         let a = self
@@ -612,8 +611,29 @@ impl Supervisor {
             );
         }
         let from = a.account.clone();
-        let transcript = a.transcript.clone().unwrap();
-        let config = match &account {
+        let a = self.state.agents.get_mut(name).unwrap();
+        a.account = account.clone();
+        a.moving = true;
+        let label = |x: &Option<String>| x.clone().unwrap_or_else(|| "your own login".into());
+        let text = format!(
+            "{name} moves from {} to {} when its current turn ends.",
+            label(&from),
+            label(&account)
+        );
+        let key = format!("{}:move", a.execution);
+        self.state.untracked(name, key, text.clone(), "moved");
+        self.save()?;
+        Ok(json!({"agent": name, "from": from, "to": account, "message": text}))
+    }
+    /// Copies a moved cook's transcript into its new account's config folder, where `--resume`
+    /// looks for it, and points the cook at the copy. Run once the old session has exited, so
+    /// nothing more is written to the original.
+    fn carry_transcript(&mut self, name: &str) -> Result<()> {
+        let a = &self.state.agents[name];
+        let Some(transcript) = a.transcript.clone() else {
+            return Ok(());
+        };
+        let config = match &a.account {
             Some(account) => self.home.join("accounts").join(account),
             None => claude::own_config_dir(),
         };
@@ -627,23 +647,14 @@ impl Supervisor {
             fs::copy(&transcript, &copy)
                 .with_context(|| format!("copy {name}'s conversation to {}", copy.display()))?;
         }
-        let a = self.state.agents.get_mut(name).unwrap();
-        a.account = account.clone();
-        a.transcript = Some(copy);
-        a.moving = true;
-        let label = |x: &Option<String>| x.clone().unwrap_or_else(|| "your own login".into());
-        let text = format!(
-            "{name} moves from {} to {} when its current turn ends.",
-            label(&from),
-            label(&account)
-        );
-        let key = format!("{}:move", a.execution);
-        self.state.untracked(name, key, text.clone(), "moved");
-        self.save()?;
-        Ok(json!({"agent": name, "from": from, "to": account, "message": text}))
+        self.state.agents.get_mut(name).unwrap().transcript = Some(copy);
+        Ok(())
     }
     fn resume_agent(&mut self, name: &str, terminal: Option<u32>) -> Result<Value> {
         self.drain_events()?;
+        if self.state.agents[name].moving {
+            self.carry_transcript(name)?;
+        }
         let saved = &self.state.agents[name];
         // A cook saved with the sous role by an older release has no cook prompt to write, and a
         // Codex thread keeps the role text it was hired with.
@@ -669,6 +680,8 @@ impl Supervisor {
         a.execution = uuid::Uuid::new_v4().to_string();
         a.ready = false;
         a.blocked = None;
+        // Whichever restart this is, it launches on the account a move chose.
+        a.moving = false;
         a.startup_deadline = Some(crate::pause::now() + 30);
         let adapter = adapter(&mut self.claude, &mut self.codex, &mut self.agy, backend);
         let launch = adapter.launch(&self.home, &a, true)?;
