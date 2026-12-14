@@ -70,9 +70,6 @@ pub fn resolve(
         return select(root, name, cwd).map(|home| (home, false));
     }
     let kitchens = root.join("kitchens");
-    if lookup == Lookup::Open {
-        fs::create_dir_all(&kitchens)?;
-    }
     let cwd = fs::canonicalize(cwd)?;
     // Opening uses exactly this folder, even inside an agent, so nested kitchens can exist.
     if lookup != Lookup::Find {
@@ -170,7 +167,6 @@ pub fn open_worktree(root: &Path, cwd: &Path, name: &str) -> Result<(PathBuf, bo
     };
     let target = fs::canonicalize(&target)?;
     let kitchens = root.join("kitchens");
-    fs::create_dir_all(&kitchens)?;
     if let Some(home) = saved_home(&kitchens, &target)? {
         if created {
             let _lock = lock_for_open(&home)?;

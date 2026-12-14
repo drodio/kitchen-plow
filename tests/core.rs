@@ -40,6 +40,14 @@ impl Kitchen {
             .unwrap()
             .path()
     }
+    /// Runs kitchen with `args` against the kitchen root `root` instead of the fixture's own.
+    fn run_at_root(&self, root: &Path, args: &[&str]) -> Output {
+        self.command()
+            .env("KITCHEN_HOME", root)
+            .args(args)
+            .output()
+            .unwrap()
+    }
     fn command(&self) -> Command {
         self.command_with(Path::new(env!("CARGO_BIN_EXE_kitchen")))
     }
@@ -6213,13 +6221,7 @@ fn outside_git_the_missing_kitchen_error_names_no_checkout() {
 fn commands_without_a_kitchen_leave_no_kitchen_folders() {
     let k = Kitchen::new();
     let root = k.home.path().join("kitchen root");
-    let run = |args: &[&str]| {
-        k.command()
-            .env("KITCHEN_HOME", &root)
-            .args(args)
-            .output()
-            .unwrap()
-    };
+    let run = |args: &[&str]| k.run_at_root(&root, args);
     for args in [
         &["status"][..],
         &["peek", "sous"],
@@ -6247,12 +6249,12 @@ fn commands_without_a_kitchen_leave_no_kitchen_folders() {
     ] {
         assert!(!run(args).status.success(), "{args:?}");
     }
-    let out = k
-        .command()
-        .env("KITCHEN_HOME", "")
-        .args(["open", "--detach"])
-        .output()
-        .unwrap();
+    for flag in ["--kitchen", "--kitchen-id"] {
+        let out = run(&[flag, "nope", "open", "gui", "--detach"]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains(&format!("drop {flag}")), "{error}");
+    }
+    let out = k.run_at_root(Path::new(""), &["open", "--detach"]);
     assert!(String::from_utf8_lossy(&out.stderr).contains(
         "KITCHEN_HOME is set but empty. Set it to the kitchen root or unset it to use ~/.kitchen."
     ));
@@ -6268,13 +6270,14 @@ fn commands_without_a_kitchen_leave_no_kitchen_folders() {
 /// any command acts, so open NAME adds no worktree.
 #[test]
 fn a_kitchen_root_that_is_a_file_is_refused() {
-    let k = Kitchen::new();
+    let mut k = Kitchen::new();
     let file = k.home.path().join("root-file");
     fs::write(&file, "").unwrap();
     let repo = k.home.path().join("repo");
     fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "-q"]);
     git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    k.cwd = repo.clone();
     let below = file.join("root");
     for (root, said) in [
         (
@@ -6287,14 +6290,7 @@ fn a_kitchen_root_that_is_a_file_is_refused() {
         ),
     ] {
         for args in [&["status"][..], &["open", "gui", "--detach"]] {
-            let out = k
-                .command()
-                .env("KITCHEN_HOME", root)
-                .current_dir(&repo)
-                .args(args)
-                .output()
-                .unwrap();
-            let error = String::from_utf8_lossy(&out.stderr);
+            let error = String::from_utf8_lossy(&k.run_at_root(root, args).stderr).into_owned();
             assert!(error.contains(&said), "{args:?}: {error}");
         }
     }
@@ -6306,7 +6302,7 @@ fn a_kitchen_root_that_is_a_file_is_refused() {
 /// worktree's folder is refused instead of being supplied by the branch's checkout.
 #[test]
 fn open_name_refuses_a_worktree_that_would_hold_the_kitchen_root() {
-    let k = Kitchen::new();
+    let mut k = Kitchen::new();
     let repo = k.home.path().join("repo");
     fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
@@ -6317,19 +6313,16 @@ fn open_name_refuses_a_worktree_that_would_hold_the_kitchen_root() {
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "kitchen root"]);
     git(&repo, &["checkout", "-q", "main"]);
+    k.cwd = repo;
     let root = k.home.path().join("repo-gui/.kroot");
-    let run = |args: &[&str]| {
-        let mut c = k.command();
-        c.env("KITCHEN_HOME", &root).current_dir(&repo).args(args);
-        c.output().unwrap()
-    };
-    let out = run(&["open", "gui", "--detach"]);
+    let out = k.run_at_root(&root, &["open", "gui", "--detach"]);
     if out.status.success() {
-        let status =
-            String::from_utf8_lossy(&run(&["--kitchen", "gui", "status", "--full"]).stdout)
-                .into_owned();
-        run(&["--kitchen", "gui", "close"]);
-        panic!("open gui used the checkout's kitchen root: {status}");
+        let status = k.run_at_root(&root, &["--kitchen", "gui", "status", "--full"]);
+        k.run_at_root(&root, &["--kitchen", "gui", "close"]);
+        panic!(
+            "open gui used the checkout's kitchen root: {}",
+            String::from_utf8_lossy(&status.stdout)
+        );
     }
     let error = String::from_utf8_lossy(&out.stderr);
     assert!(error.contains("exists but isn't a worktree"), "{error}");
