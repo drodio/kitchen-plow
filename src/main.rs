@@ -208,11 +208,30 @@ enum ScheduleAction {
     /// Clear a schedule's pause and failure count, and work out its next run from now.
     Resume { name: String },
 }
-fn home() -> Result<PathBuf> {
+/// The kitchen root, made by `create` when missing. Without `create` a missing root is returned
+/// as is, and a command finds no kitchen in it.
+fn home(create: bool) -> Result<PathBuf> {
     let p = env::var_os("KITCHEN_HOME")
         .map(PathBuf::from)
         .unwrap_or(PathBuf::from(env::var_os("HOME").context("HOME is not set")?).join(".kitchen"));
-    fs::create_dir_all(&p)?;
+    // An empty root would put kitchens in whatever folder a command runs in.
+    if p.as_os_str().is_empty() {
+        bail!(
+            "KITCHEN_HOME is set but empty. Set it to the kitchen root or unset it to use ~/.kitchen."
+        );
+    }
+    let exists = p
+        .try_exists()
+        .with_context(|| format!("cannot read the kitchen root {}", p.display()))?;
+    if exists && !p.is_dir() {
+        bail!("The kitchen root {} is not a folder.", p.display());
+    }
+    if !exists {
+        if !create {
+            return Ok(p);
+        }
+        fs::create_dir_all(&p)?;
+    }
     Ok(fs::canonicalize(p)?)
 }
 fn ensure_supervisor(home: &std::path::Path, exe: &std::path::Path) -> Result<()> {
@@ -271,7 +290,29 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
     if cli.kitchen.is_some() && cli.kitchen_id.is_some() {
         bail!("Refused: pass --kitchen NAME or --kitchen-id ID, not both.");
     }
-    let root = home()?;
+    if let Action::Open { name: Some(_), .. } = cli.command {
+        let flag = if cli.kitchen_id.is_some() {
+            Some("--kitchen-id")
+        } else {
+            cli.kitchen.as_ref().map(|_| "--kitchen")
+        };
+        if let Some(flag) = flag {
+            bail!("kitchen open NAME selects its own kitchen; drop {flag}");
+        }
+    }
+    let lookup = match cli.command {
+        Action::Open {
+            resume: true,
+            name: None,
+            ..
+        } => project::Lookup::Resume,
+        Action::Open { .. } => project::Lookup::Open,
+        _ => project::Lookup::Find,
+    };
+    // Only an open that may add a kitchen makes the root, before anything else runs: open NAME, or
+    // an open that names no saved kitchen. Everything else leaves no folder behind.
+    let root =
+        home(lookup == project::Lookup::Open && cli.kitchen.is_none() && cli.kitchen_id.is_none())?;
     if matches!(cli.command, Action::Ls) {
         return output(&project::list(&root)?);
     }
@@ -287,33 +328,14 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
     let (home, created) = match &cli.command {
         Action::Open {
             name: Some(name), ..
-        } => {
-            let flag = if cli.kitchen_id.is_some() {
-                Some("--kitchen-id")
-            } else {
-                cli.kitchen.as_ref().map(|_| "--kitchen")
-            };
-            if let Some(flag) = flag {
-                bail!("kitchen open NAME selects its own kitchen; drop {flag}");
-            }
-            project::open_worktree(&root, &env::current_dir()?, name)?
-        }
+        } => project::open_worktree(&root, &env::current_dir()?, name)?,
         _ if let Some(id) = &cli.kitchen_id => (project::by_id(&root, id)?, false),
         // With no kitchen here, only the built-in roles are listed.
         Action::Roles { json } if cli.kitchen.is_none() => {
             let home = project::nearest(&root, &env::current_dir()?)?;
             return output(&roles(*json, home.as_deref())?);
         }
-        command => project::resolve(
-            &root,
-            cli.kitchen.as_deref(),
-            &env::current_dir()?,
-            match command {
-                Action::Open { resume: true, .. } => project::Lookup::Resume,
-                Action::Open { .. } => project::Lookup::Open,
-                _ => project::Lookup::Find,
-            },
-        )?,
+        _ => project::resolve(&root, cli.kitchen.as_deref(), &env::current_dir()?, lookup)?,
     };
     if let Action::Roles { json } = &cli.command {
         return output(&roles(*json, Some(&home))?);
