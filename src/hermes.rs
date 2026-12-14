@@ -708,6 +708,19 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_reopened_after_a_stop_is_recovered_when_its_process_dies() {
+        let mut k = kitchen(true, "auto");
+        k.ready();
+        let agent = k.state.agents["basil"].clone();
+        k.hermes.retire(&agent);
+        k.hermes.reopen(&k.home, &k.state, &agent).unwrap();
+        let turn = k.deliver("exit");
+        k.until(|f| matches!(f, Lifecycle::TurnFinished { id, .. } if *id == turn));
+        k.until(|f| matches!(f, Lifecycle::Started { .. }));
+        assert!(k.hermes.accepts_tickets(&agent));
+    }
+
+    #[test]
     fn clocking_out_ends_the_agent_process() {
         let mut k = kitchen(true, "auto");
         k.ready();
