@@ -19,6 +19,8 @@ const SETUP: Duration = Duration::from_secs(30);
 /// How soon an agent whose process is gone is first tried again; each failure doubles it.
 const RECONNECT: Duration = Duration::from_secs(3);
 const RECONNECT_MAX: Duration = Duration::from_secs(60);
+/// How long a stopped agent's cancelled turn may take to end before its process is killed.
+const STOP_WAIT: Duration = Duration::from_secs(2);
 
 /// The turn running in a connection: kitchen's id for it and the reply so far.
 struct Turn {
@@ -217,6 +219,23 @@ impl Hermes {
             self.lost.remove(&agent.name);
             self.retired.insert(agent.execution.clone());
             if let Some(mut conn) = self.conns.remove(&agent.name) {
+                // A cancelled turn gets a moment to end, so Hermes can save the session.
+                if let Some(turn) = &conn.turn {
+                    let deadline = Instant::now() + STOP_WAIT;
+                    'wait: while Instant::now() < deadline {
+                        for event in conn.client.poll(deadline - Instant::now()) {
+                            match event {
+                                Event::Finished { prompt, .. } | Event::Failed { prompt, .. }
+                                    if prompt == turn.request =>
+                                {
+                                    break 'wait;
+                                }
+                                Event::Closed => break 'wait,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 conn.client.kill();
             }
         }

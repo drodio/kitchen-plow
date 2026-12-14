@@ -2467,6 +2467,77 @@ fn codex_recovery_cases() {
 }
 
 #[test]
+fn a_hermes_cook_takes_tickets_reports_and_ends_its_process_on_clock_out() {
+    let k = Kitchen::new();
+    // A copy of the fake ACP agent under this kitchen, so its processes can be told apart.
+    let fake = k.home.path().join("hermes_fake.py");
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/acp_agent.py"),
+        &fake,
+    )
+    .unwrap();
+    let log = k.home.path().join("acp.log");
+    let mut open = k.command();
+    open.env("KITCHEN_TEST_HERMES", &fake)
+        .env("FAKE_ACP_PROVIDER", "1")
+        .env("FAKE_ACP_LOG", &log)
+        .args(["open", "--detach"]);
+    assert!(open.output().unwrap().status.success());
+    k.wait(|s| agent(s, "sous")["ready"] == true);
+    let running = || {
+        Command::new("pgrep")
+            .args(["-f", fake.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+
+    k.call(&["hire", "worker", "--backend", "hermes"]);
+    let s = k.wait(|s| agent(s, "worker")["ready"] == true);
+    assert_eq!(agent(&s, "worker")["session"], "sess-1");
+    assert!(running());
+
+    let id = k.call(&["ticket", "worker", "hello"])["ticket"].clone();
+    let s = k.wait(|s| {
+        s["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["ticket"] == id)
+    });
+    let report = s["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["ticket"] == id)
+        .unwrap();
+    assert_eq!(report["outcome"], "completed");
+    assert_eq!(report["text"], "echo: hello");
+    let sent = fs::read_to_string(&log).unwrap();
+    assert!(
+        sent.contains(&format!("Kitchen ticket {}", id.as_str().unwrap())),
+        "{sent}"
+    );
+
+    k.call(&["ticket", "worker", "slow"]);
+    k.wait(|s| agent(s, "worker")["ticket_prompt"].is_string());
+    k.call(&["clock-out", "worker"]);
+    assert!(fs::read_to_string(&log).unwrap().contains("session/cancel"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while running() {
+        assert!(Instant::now() < deadline, "hermes acp outlived clock-out");
+        thread::sleep(Duration::from_millis(30));
+    }
+    let s = k.call(&["status", "--full"]);
+    let agents = s["agents"].as_array().unwrap();
+    assert!(
+        !agents.iter().any(|a| a["agent"]["name"] == "worker"),
+        "{s}"
+    );
+}
+
+#[test]
 fn codex_rehire_refuses_a_live_turn_after_ui_exit() {
     let k = Kitchen::new();
     let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
