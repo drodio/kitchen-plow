@@ -222,10 +222,11 @@ impl Hermes {
             self.lost.remove(&agent.name);
             self.retired.insert(agent.execution.clone());
             if let Some(mut conn) = self.conns.remove(&agent.name) {
-                // A cancelled turn gets a moment to end, so Hermes can save the session.
-                if let Some(turn) = &conn.turn {
+                // A cancelled turn gets a moment to end, so Hermes can save the session. What
+                // it says meanwhile is dropped: the stop already reports the ticket interrupted.
+                if let Some(turn) = conn.turn.as_ref().filter(|_| warnings.is_empty()) {
                     let deadline = Instant::now() + STOP_WAIT;
-                    'wait: while Instant::now() < deadline {
+                    'wait: while Instant::now() < deadline && !conn.client.closed() {
                         for event in conn.client.poll(deadline - Instant::now()) {
                             match event {
                                 Event::Finished { prompt, .. } | Event::Failed { prompt, .. }

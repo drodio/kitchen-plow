@@ -226,6 +226,11 @@ impl Client {
         events
     }
 
+    /// Whether the agent closed its stdout: nothing more will come.
+    pub fn closed(&self) -> bool {
+        self.closed
+    }
+
     /// End the agent process.
     pub fn kill(&mut self) {
         let _ = self.child.kill();
