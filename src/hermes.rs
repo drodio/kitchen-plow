@@ -7,7 +7,7 @@ use crate::session::{self, Adapter, Backend, Events, Launch, Lifecycle};
 use crate::settings::Permissions;
 use crate::state::{Agent, State, Ticket};
 use anyhow::{Context, Result, bail};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 
 /// How long `initialize` and `session/new|resume` may take before the agent counts as broken.
 const SETUP: Duration = Duration::from_secs(30);
-/// How often an agent whose process is gone is tried again.
+/// How soon an agent whose process is gone is first tried again; each failure doubles it.
 const RECONNECT: Duration = Duration::from_secs(3);
+const RECONNECT_MAX: Duration = Duration::from_secs(60);
 
 /// The turn running in a connection: kitchen's id for it and the reply so far.
 struct Turn {
@@ -31,6 +32,8 @@ struct Conn {
     execution: String,
     client: Client,
     session: String,
+    /// The session id lent to `Lifecycle::Started`, leaked once per connection.
+    started: &'static str,
     turn: Option<Turn>,
     transcript: File,
     /// The agent's pane is up and it was reported started.
@@ -41,8 +44,27 @@ pub struct Hermes {
     /// The program and arguments that speak ACP on stdio.
     command: Vec<String>,
     conns: HashMap<String, Conn>,
-    /// Agents whose process is gone, with when kitchen last tried to reach them.
-    lost: HashMap<String, Instant>,
+    /// Agents whose process is gone and when kitchen tries to reach them next.
+    lost: HashMap<String, Lost>,
+    /// Executions of agents kitchen stopped, which are never reconnected.
+    retired: HashSet<String>,
+}
+
+struct Lost {
+    next: Instant,
+    delay: Duration,
+    /// The turn the process was running when it went has been reported.
+    reported: bool,
+}
+
+impl Lost {
+    fn new() -> Self {
+        Self {
+            next: Instant::now() + RECONNECT,
+            delay: RECONNECT,
+            reported: false,
+        }
+    }
 }
 
 impl Default for Hermes {
@@ -56,6 +78,7 @@ impl Default for Hermes {
             command,
             conns: HashMap::new(),
             lost: HashMap::new(),
+            retired: HashSet::new(),
         }
     }
 }
@@ -116,6 +139,15 @@ impl Hermes {
         client: Client,
         session: String,
     ) -> Result<()> {
+        // The id names the transcript file, so it must stay one plain file name.
+        if session.is_empty()
+            || session.starts_with('.')
+            || !session
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            bail!("Hermes answered with an unusable session id {session:?}");
+        }
         let path = transcript(home, &session);
         fs::create_dir_all(path.parent().unwrap())?;
         let transcript = OpenOptions::new().create(true).append(true).open(&path)?;
@@ -125,6 +157,7 @@ impl Hermes {
             Conn {
                 execution: agent.execution.clone(),
                 client,
+                started: Box::leak(session.clone().into_boxed_str()),
                 session,
                 turn: None,
                 transcript,
@@ -173,6 +206,7 @@ impl Hermes {
         let warnings = self.interrupt(agent);
         if agent.backend == Backend::Hermes {
             self.lost.remove(&agent.name);
+            self.retired.insert(agent.execution.clone());
             if let Some(mut conn) = self.conns.remove(&agent.name) {
                 conn.client.kill();
             }
@@ -185,7 +219,7 @@ impl Hermes {
         let mut events = Vec::new();
         let mut closed = false;
         for event in conn.client.poll(Duration::ZERO) {
-            let (request, stop, failure) = match event {
+            let (request, result) = match event {
                 Event::Text { session, text } if session == conn.session => {
                     let _ = conn.transcript.write_all(text.as_bytes());
                     if let Some(turn) = &mut conn.turn {
@@ -194,8 +228,8 @@ impl Hermes {
                     continue;
                 }
                 Event::Text { .. } => continue,
-                Event::Finished { prompt, stop } => (prompt, Some(stop), None),
-                Event::Failed { prompt, message } => (prompt, None, Some(message)),
+                Event::Finished { prompt, stop } => (prompt, Ok(stop)),
+                Event::Failed { prompt, message } => (prompt, Err(message)),
                 Event::Closed => {
                     closed = true;
                     continue;
@@ -206,11 +240,10 @@ impl Hermes {
             };
             let _ = writeln!(conn.transcript);
             let reply = turn.reply.trim().to_string();
-            let (outcome, text) = match (stop, failure) {
-                (Some(Stop::Refusal), _) => ("failed", format!("Hermes refused the turn. {reply}")),
-                (Some(stop), _) => (outcome(stop), reply.clone()),
-                (None, Some(message)) => ("failed", format!("Hermes turn failed: {message}")),
-                (None, None) => unreachable!(),
+            let (outcome, text) = match result {
+                Ok(Stop::Refusal) => ("failed", format!("Hermes refused the turn. {reply}")),
+                Ok(stop) => (outcome(stop), reply.clone()),
+                Err(message) => ("failed", format!("Hermes turn failed: {message}")),
             };
             let text = if text.is_empty() {
                 "the turn ended before Hermes replied".into()
@@ -234,8 +267,9 @@ impl Hermes {
     fn recover(&mut self, home: &Path, agent: &Agent) -> Events<'static> {
         let name = agent.name.clone();
         let mut events = Vec::new();
+        let lost = self.lost.entry(name.clone()).or_insert_with(Lost::new);
         // The turn ran in the process that is gone, so it can't finish.
-        if let Some(id) = agent.prompt.clone() {
+        if let Some(id) = agent.prompt.clone().filter(|_| !lost.reported) {
             events.push((
                 name.clone(),
                 Lifecycle::TurnFinished {
@@ -246,7 +280,11 @@ impl Hermes {
                 },
             ));
         }
+        lost.reported = true;
         if let Err(error) = self.reopen_conn(home, agent) {
+            let lost = self.lost.get_mut(&name).unwrap();
+            lost.delay = (lost.delay * 2).min(RECONNECT_MAX);
+            lost.next = Instant::now() + lost.delay;
             events.push((
                 name.clone(),
                 Lifecycle::Notice {
@@ -350,7 +388,7 @@ impl Adapter for Hermes {
             if closed {
                 let mut conn = self.conns.remove(&name).unwrap();
                 conn.client.kill();
-                self.lost.insert(name.clone(), Instant::now());
+                self.lost.insert(name.clone(), Lost::new());
                 events.push((name, Lifecycle::Ready(false)));
                 continue;
             }
@@ -360,16 +398,19 @@ impl Adapter for Hermes {
                 && agent.execution == conn.execution
             {
                 conn.checked_in = true;
-                let session: &'static str = Box::leak(conn.session.clone().into_boxed_str());
+                let session = conn.started;
                 events.push((name, Lifecycle::Started { session }));
             }
         }
+        self.retired
+            .retain(|execution| state.agents.values().any(|a| a.execution == *execution));
         let lost: Vec<&Agent> = state
             .agents
             .values()
             .filter(|a| {
                 a.backend == Backend::Hermes
                     && !self.conns.contains_key(&a.name)
+                    && !self.retired.contains(&a.execution)
                     && !matches!(a.handle, session::Handle::Starting)
             })
             .collect();
@@ -377,9 +418,8 @@ impl Adapter for Hermes {
             let due = self
                 .lost
                 .get(&agent.name)
-                .is_none_or(|at| at.elapsed() >= RECONNECT);
+                .is_none_or(|lost| Instant::now() >= lost.next);
             if due {
-                self.lost.insert(agent.name.clone(), Instant::now());
                 events.extend(self.recover(home, agent));
             }
         }
@@ -426,6 +466,7 @@ mod tests {
             ],
             conns: HashMap::new(),
             lost: HashMap::new(),
+            retired: HashSet::new(),
         };
         Kitchen {
             _root: root,
@@ -538,7 +579,13 @@ mod tests {
         k.ready();
         let turn = k.deliver("slow");
         // The fake says "working" before it waits for the cancel.
-        std::thread::sleep(Duration::from_millis(200));
+        let pane = transcript(&k.home, "sess-1");
+        let deadline = Instant::now() + WAIT;
+        while !fs::read_to_string(&pane).unwrap().ends_with("working") {
+            assert!(Instant::now() < deadline, "the turn never started");
+            k.hermes.poll(&k.home, &k.state).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let agent = k.state.agents["basil"].clone();
         assert_eq!(k.hermes.interrupt(&agent), Vec::<String>::new());
         assert_eq!(
@@ -634,6 +681,11 @@ mod tests {
         k.ready();
         let agent = k.state.agents["basil"].clone();
         assert!(k.hermes.retire(&agent).is_empty());
+        assert!(!k.hermes.accepts_tickets(&agent));
+        // The supervisor drains events before it forgets the agent: nothing reconnects it.
+        for _ in 0..5 {
+            assert!(k.hermes.poll(&k.home, &k.state).unwrap().is_empty());
+        }
         assert!(!k.hermes.accepts_tickets(&agent));
         k.state.agents.clear();
         assert!(k.hermes.poll(&k.home, &k.state).unwrap().is_empty());
