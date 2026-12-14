@@ -122,7 +122,16 @@ impl Hermes {
             Stdio::from(stderr),
             permission(agent),
         )
-        .context("Hermes isn't installed: no `hermes` on PATH. Install hermes-agent, run `hermes setup`, then hire again")?;
+        .map_err(|error| {
+            let missing = error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            if missing {
+                error.context("Hermes isn't installed: no `hermes` on PATH. Install hermes-agent, run `hermes setup`, then hire again")
+            } else {
+                error
+            }
+        })?;
         let info = client
             .initialize(SETUP)
             .context("`hermes acp` didn't start; run `hermes acp --check` to see why")?;
