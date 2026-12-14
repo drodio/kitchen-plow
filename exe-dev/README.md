@@ -19,8 +19,8 @@ answers the owner's texts.
 At every boot `start.sh` (as the `kitchen` user) runs `plow install claude --scope local` in `~/work`, so plow's
 plugin, which declares plow's MCP server (`plugin:plow:plow`), loads only for sessions there; the install also
 removes a `plow` server an older plow registered separately. It then starts `login-watch.py` (log:
-`~/login-watch.log`). Once Claude is logged in, it opens the kitchen in `~/work` (`kitchen open --resume` after a
-reboot). The sous, the first session in `~/work`, receives each of the agent's chat messages as a `<plow-message>`
+`~/login-watch.log`). Once Claude is logged in, it opens the kitchen in `~/work` (`kitchen open --resume` once a
+kitchen is saved there). The sous, the first session in `~/work`, receives each of the agent's chat messages as a `<plow-message>`
 prompt; `~/work/CLAUDE.md` tells it to answer with plow's `send_message`.
 
 If `~/work/.kitchen.json` doesn't exist, `start.sh` copies the image's `kitchen.json` there; an existing file is

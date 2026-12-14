@@ -20,6 +20,7 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 exe-dev/test_login_watch.py
+      - run: python3 exe-dev/test_start.py
       - run: docker build -f exe-dev/Dockerfile -t image .
       # A fork's PR gets a read-only token: it builds, and only this repo's PRs and main publish.
       - if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository

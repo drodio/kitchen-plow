@@ -20,11 +20,14 @@ plow install claude --scope local >/dev/null
 python3 /opt/kitchen-exe/login-watch.py >>"$HOME/login-watch.log" 2>&1 &
 watch=$!
 
-# Once Claude is logged in, open the kitchen. A reboot resumes the saved sous and cooks; only the first boot
-# starts a new kitchen.
+# Once Claude is logged in, open the kitchen. A reboot resumes the sous and cooks saved for ~/work; only a boot
+# with no kitchen saved for it starts a new one. A failed list or resume ends this script with kitchen's error.
 until claude auth status 2>/dev/null | grep -q '"loggedIn": true'; do
   kill -0 "$watch" 2>/dev/null || { wait "$watch"; exit; }
   sleep 5
 done
-if [ -d "$HOME/.kitchen/kitchens" ]; then kitchen open --resume --detach; else kitchen open --detach; fi
+kitchens=$(kitchen ls)
+saved=$(printf %s "$kitchens" | python3 -c 'import json, os, sys
+print(any(k["cwd"] == os.getcwd() for k in json.load(sys.stdin)["kitchens"]))')
+if [ "$saved" = True ]; then kitchen open --resume --detach; else kitchen open --detach; fi
 wait "$watch"
