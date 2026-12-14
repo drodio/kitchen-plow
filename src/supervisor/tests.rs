@@ -450,7 +450,10 @@ fn report_prefixes_are_unambiguous_and_ids_remain_full() {
     assert!(!s.state.reports[0].acknowledged);
     assert!(s.state.reports[1].acknowledged);
 }
-struct CountingHost(std::rc::Rc<std::cell::Cell<usize>>, bool);
+/// Counts liveness questions about one agent. `.1` answers them, and answers a reading of all
+/// agents too unless `.2` sets that apart: its count of readings, and their answer or failure.
+struct CountingHost(Count, bool, Option<(Count, Option<bool>, bool)>);
+type Count = std::rc::Rc<std::cell::Cell<usize>>;
 impl Host for CountingHost {
     fn start(&mut self, _: &crate::session::Launch) -> Result<String> {
         unreachable!()
@@ -458,6 +461,20 @@ impl Host for CountingHost {
     fn alive(&mut self, _: &str) -> bool {
         self.0.set(self.0.get() + 1);
         self.1
+    }
+    fn refresh(&mut self) {
+        if let Some((_, _, fresh)) = &mut self.2 {
+            *fresh = false;
+        }
+    }
+    fn seen(&mut self, handle: &str) -> Result<bool> {
+        let Some((readings, answer, fresh)) = &mut self.2 else {
+            return Ok(self.alive(handle));
+        };
+        if !std::mem::replace(fresh, true) {
+            readings.set(readings.get() + 1);
+        }
+        answer.context("tmux did not answer")
     }
     fn stop(&mut self, _: &str) -> Result<()> {
         Ok(())
@@ -470,18 +487,49 @@ impl Host for CountingHost {
     }
 }
 #[test]
-fn liveness_checks_run_on_slow_beat() {
+fn a_pass_reads_every_agents_liveness_once_and_status_reuses_it() {
     let (_home, mut s) = active();
-    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-    s.host = Box::new(CountingHost(calls.clone(), true));
-    s.state.agents.get_mut("eng").unwrap().handle = Handle::Hosted("live".into());
+    let (one, all) = (Count::default(), Count::default());
+    let apart = |seen| Some((all.clone(), seen, false));
+    let host = |seen| Box::new(CountingHost(one.clone(), false, apart(seen)));
+    s.host = host(Some(true));
+    let mut cook = s.state.agents["eng"].clone();
+    for name in ["eng", "basil"] {
+        (cook.name, cook.handle) = (name.into(), Handle::Hosted(name.into()));
+        s.state.agents.insert(name.into(), cook.clone());
+    }
     for _ in 0..20 {
         s.tick().unwrap();
     }
-    assert_eq!(calls.get(), 1);
+    let status = |s: &mut Supervisor, op: Value| s.command(&request(op));
+    let ops = [json!({"op":"status"}), json!({"op":"status","full":true})];
+    for op in ops.iter().chain([&json!({"op":"status-metadata"})]) {
+        status(&mut s, op.clone()).unwrap();
+    }
+    assert_eq!((one.get(), all.get()), (0, 1), "one reading, shared");
+
+    // A reading that fails decides nothing, and status says so instead of guessing.
+    s.host = host(None);
     s.last_liveness = Some(std::time::Instant::now() - Duration::from_secs(4));
     s.tick().unwrap();
-    assert_eq!(calls.get(), 2);
+    let a = &s.state.agents["eng"];
+    assert!(a.ready && a.busy && s.state.reports.is_empty());
+    assert!(claude::mailbox(&s.home, a).exists());
+    let failed = status(&mut s, ops[0].clone()).unwrap_err();
+    assert!(format!("{failed:#}").contains("tmux did not answer"));
+
+    // Status keeps the last reading; acting on one agent asks about that agent now.
+    s.host = host(Some(true));
+    let shown = status(&mut s, ops[1].clone()).unwrap();
+    assert_eq!(shown["agents"][0]["alive"], true);
+    let peek = status(&mut s, json!({"op":"peek","name":"basil"})).unwrap();
+    assert_eq!(json!([peek["state"], peek["lines"]]), json!(["exited", []]));
+    assert_eq!((one.get(), all.get()), (1, 3));
+
+    s.host = host(Some(false));
+    s.last_liveness = None;
+    s.tick().unwrap();
+    assert!(!s.state.agents["eng"].ready && !s.state.reports.is_empty());
 }
 #[test]
 fn manual_turn_reports_without_discarding_ticket() {
@@ -516,7 +564,7 @@ fn session_switch_preserves_queued_work() {
 fn failed_send_frees_cook_for_later_work() {
     let (_home, mut s) = active();
     let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-    s.host = Box::new(CountingHost(calls, true));
+    s.host = Box::new(CountingHost(calls, true, None));
     let a = s.state.agents.get_mut("eng").unwrap();
     a.handle = Handle::Hosted("live".into());
     a.busy = false;
@@ -1305,7 +1353,7 @@ fn a_claude_ticket_returns_to_the_queue_only_while_unclaimed() {
         fs::write(mailbox.join("ready"), "").unwrap();
         let a = s.state.agents.get_mut("eng").unwrap();
         (a.ready, a.handle) = (true, Handle::Hosted("pane".into()));
-        s.host = Box::new(CountingHost(Default::default(), true));
+        s.host = Box::new(CountingHost(Default::default(), true, None));
         (s.last_liveness, s.state.tickets[0].status) = (None, "queued".into());
         s.tick().unwrap();
         let posted = fs::read_to_string(mailbox.join("t1.json")).unwrap();
@@ -1313,7 +1361,7 @@ fn a_claude_ticket_returns_to_the_queue_only_while_unclaimed() {
         if claimed {
             fs::create_dir(mailbox.join("t1.claimed")).unwrap();
         }
-        s.host = Box::new(CountingHost(Default::default(), false));
+        s.host = Box::new(CountingHost(Default::default(), false, None));
         s.last_liveness = None;
         s.tick().unwrap();
         assert!(!mailbox.exists());

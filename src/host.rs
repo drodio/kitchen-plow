@@ -33,13 +33,21 @@ const SETTINGS: &[&[&str]] = &[
     &["-g", "window-status-current-format", "#[bold,fg=cyan] #W "],
 ];
 
+/// A pane's handle, then whether its program has ended.
+const PANE: &str = "#{pane_id}:#{pane_pid}:#{pane_dead}";
+
+type Panes = std::collections::HashSet<String>;
 pub struct Multiplexer {
     socket: PathBuf,
+    /// The handles of the panes that were running when `seen` last asked tmux, or why it
+    /// couldn't tell. A start, a stop and a close drop it.
+    seen: Option<Result<Panes, String>>,
 }
 impl Multiplexer {
     pub fn new(home: &Path) -> Result<Self> {
         Ok(Self {
             socket: crate::runtime::socket_path(home, "host.sock")?,
+            seen: None,
         })
     }
     fn attach_args(&self, h: &str) -> Vec<String> {
@@ -61,14 +69,7 @@ impl Multiplexer {
     }
     fn target(&self, handle: &str) -> Result<String> {
         let pane = handle.split(':').next().unwrap_or(handle);
-        if self.run(&[
-            "display-message",
-            "-p",
-            "-t",
-            pane,
-            "#{pane_id}:#{pane_pid}:#{pane_dead}",
-        ])? != format!("{handle}:0")
-        {
+        if self.run(&["display-message", "-p", "-t", pane, PANE])? != format!("{handle}:0") {
             bail!("stale session handle");
         }
         Ok(pane.to_owned())
@@ -78,6 +79,25 @@ impl Multiplexer {
         let mut command = Command::new(crate::platform::program("tmux")?);
         command.arg("-S").arg(&self.socket);
         Ok(command)
+    }
+    /// The handles of the running panes in a list-panes reply. Only a server that is gone means
+    /// every pane is; any other failure, the socket's or one odd row included, gives no reading.
+    fn running(socket: &Path, panes: Result<String>) -> Result<Panes> {
+        let panes = match panes {
+            Err(_) if !socket.try_exists()? => String::new(),
+            Err(e) if e.to_string().starts_with("tmux: no server running") => String::new(),
+            panes => panes.context("can't tell which agents are running")?,
+        };
+        let number = |s: &str| s.parse::<u32>().is_ok();
+        let row = |row: &str| match row.split(':').collect::<Vec<_>>()[..] {
+            [id, pid, dead @ ("0" | "1")]
+                if id.strip_prefix('%').is_some_and(number) && number(pid) =>
+            {
+                Ok((dead == "0").then(|| format!("{id}:{pid}")))
+            }
+            _ => bail!("can't tell which agents are running: tmux listed a pane as {row:?}"),
+        };
+        panes.lines().filter_map(|r| row(r).transpose()).collect()
     }
     fn run(&self, args: &[&str]) -> Result<String> {
         let output = self.tmux()?.args(args).output()?;
@@ -183,10 +203,24 @@ impl Host for Multiplexer {
             );
         }
         self.run(&["set-window-option", "-t", pane, "automatic-rename", "off"])?;
+        self.seen = None;
         Ok(result)
     }
     fn alive(&mut self, h: &str) -> bool {
         self.target(h).is_ok()
+    }
+    fn refresh(&mut self) {
+        self.seen = None;
+    }
+    fn seen(&mut self, h: &str) -> Result<bool> {
+        if self.seen.is_none() {
+            // One call for every pane. A failure is kept too, so asking again doesn't call again.
+            let panes = self.run(&["list-panes", "-a", "-F", PANE]);
+            self.seen = Some(Self::running(&self.socket, panes).map_err(|e| format!("{e:#}")));
+        }
+        let seen = self.seen.as_ref().unwrap().as_ref();
+        seen.map(|seen| seen.contains(h))
+            .map_err(|e| anyhow::Error::msg(e.clone()))
     }
     fn owns_hook(&self, h: &str, parent: u32) -> bool {
         h.split_once(':')
@@ -197,6 +231,7 @@ impl Host for Multiplexer {
         if let Ok(pane) = self.target(h) {
             self.run(&["kill-pane", "-t", &pane])?;
         }
+        self.seen = None;
         Ok(())
     }
     fn view(&self, h: &str) -> String {
@@ -270,6 +305,7 @@ impl Host for Multiplexer {
         Ok(())
     }
     fn close(&mut self) -> Result<()> {
+        self.seen = None;
         if self.run(&["has-session", "-t", "=kitchen"]).is_ok() {
             self.run(&["kill-server"])?;
         }
@@ -312,6 +348,33 @@ mod tests {
                 assert!(error.starts_with("tmux not found in PATH"), "{error}");
             }
         }
+    }
+    #[test]
+    fn only_a_missing_server_reads_as_no_panes() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("file"), "").unwrap();
+        let read = |socket: &str, panes: Result<&str, &str>| {
+            let panes = panes.map(String::from);
+            let panes = panes.map_err(|e| anyhow::anyhow!("tmux: {e}"));
+            Multiplexer::running(&dir.path().join(socket), panes).map(|r| r.len())
+        };
+        // A reply is used whatever the socket path looks like, unless any row of it is odd.
+        assert_eq!(read("file/below", Ok("%1:5:0\n%2:6:1")).unwrap(), 1);
+        for odd in ["%1:5:0\n%2:6", "%1:5:2", "1:5:0", "%1:x:0"] {
+            assert!(read("", Ok(odd)).is_err(), "{odd}");
+        }
+        assert_eq!(read("missing", Err("lost")).unwrap(), 0);
+        assert_eq!(read("", Err("no server running on /a")).unwrap(), 0);
+        // Neither another failure nor a socket path that can't be checked is a missing server.
+        assert!(read("", Err("lost")).is_err() && read("file/below", Err("lost")).is_err());
+        // A failed reading is kept until the next pass.
+        let (socket, seen) = (dir.path().join("file/below"), None);
+        let mut host = Multiplexer { socket, seen };
+        assert!(host.seen("%1:5").is_err());
+        host.socket = dir.path().join("missing");
+        assert!(host.seen("%1:5").is_err());
+        host.refresh();
+        assert!(!host.seen("%1:5").unwrap());
     }
     #[test]
     #[ignore = "live host check: requires the installed session host"]
@@ -368,8 +431,13 @@ mod tests {
         let active = host
             .run(&["display-message", "-p", "#{window_id}"])
             .unwrap();
+        // One reading covers every pane, and a start or stop takes a new one.
+        let seen = |host: &mut Multiplexer, h: &str| host.seen(h).unwrap();
+        assert!(seen(&mut host, &first) && !seen(&mut host, "%99:1"));
         let second = host.start(&launch).unwrap();
         assert_ne!(first, second);
+        assert!(seen(&mut host, &second));
+        assert!(seen(&mut host, &first));
         // A tmux.conf that hides the status line and styles it.
         host.run(&["set-option", "-g", "status", "off"]).unwrap();
         host.run(&["set-option", "-g", "window-status-format", " #W "])
@@ -402,7 +470,9 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(100));
         let next = host.start(&launch).unwrap();
         let old_alive = host.alive(&first);
+        assert!(!seen(&mut host, &first) && seen(&mut host, &next));
         host.stop(&next).unwrap();
+        assert!(!seen(&mut host, &next));
         host.close().unwrap();
         assert!(full_screen.contains("line-0\n"));
         assert!(!short_screen.contains("line-0\n"));
