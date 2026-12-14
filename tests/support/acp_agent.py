@@ -5,9 +5,12 @@ One JSON-RPC message per line. Prompts decide what the agent does:
   "edit"    asks session/request_permission and says which option was picked
   "refuse"  ends the turn with stopReason "refusal"
   "exit"    closes stdout mid-turn
+  "error"   answers the prompt with a JSON-RPC error
+  "junk"    writes a non-JSON line and a non-UTF-8 line, then echoes
   anything else is echoed back as one agent_message_chunk, then "end_turn"
 
 FAKE_ACP_PROVIDER=1 advertises a provider auth method next to the terminal setup one.
+FAKE_ACP_ASK=1 makes session/new first ask the client to read a file, and wait for the answer.
 FAKE_ACP_LOG names a file that gets every message received, one per line.
 """
 
@@ -17,6 +20,7 @@ import sys
 
 log = open(os.environ["FAKE_ACP_LOG"], "a") if os.environ.get("FAKE_ACP_LOG") else None
 pending = []
+NO_REPLY = object()
 
 
 def send(message):
@@ -79,6 +83,14 @@ def prompt(rid, params):
         return {"stopReason": "refusal"}
     if text == "exit":
         sys.exit(0)
+    if text == "error":
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "boom"}})
+        return NO_REPLY
+    if text == "junk":
+        sys.stdout.write("not json\n")
+        sys.stdout.flush()
+        sys.stdout.buffer.write(b"\xff\xfe\n")
+        sys.stdout.buffer.flush()
     say(session, "echo: " + text)
     return {"stopReason": "end_turn"}
 
@@ -94,6 +106,10 @@ def handle(message):
                 "version": "1.0.3"}, "agentCapabilities": {"loadSession": True,
                 "sessionCapabilities": {"resume": {}}}}
     if method == "session/new":
+        if os.environ.get("FAKE_ACP_ASK") == "1":
+            send({"jsonrpc": "2.0", "id": "ask-1", "method": "fs/read_text_file",
+                  "params": {"sessionId": "sess-1", "path": "notes.md"}})
+            wait_for(lambda m: m.get("id") == "ask-1" and "method" not in m)
         return {"sessionId": "sess-1"}
     if method == "session/resume":
         say(params["sessionId"], "earlier reply")
@@ -113,5 +129,5 @@ while True:
         if "id" in message:
             send({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32601, "message": "Method not found"}})
         continue
-    if "id" in message and "method" in message:
+    if "id" in message and "method" in message and result is not NO_REPLY:
         send({"jsonrpc": "2.0", "id": message["id"], "result": result})

@@ -88,10 +88,16 @@ impl Client {
         let stdout = child.stdout.take().context("agent stdout")?;
         let (tx, incoming) = mpsc::channel();
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                // Anything that isn't JSON-RPC on stdout is the agent's bug, not a message.
-                if let Ok(message) = serde_json::from_str::<Value>(&line)
+            let mut stdout = BufReader::new(stdout);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match stdout.read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                // A line that isn't JSON-RPC (or isn't UTF-8) is the agent's bug, not a message.
+                if let Ok(message) = serde_json::from_slice::<Value>(&line)
                     && tx.send(message).is_err()
                 {
                     break;
@@ -138,6 +144,7 @@ impl Client {
     }
 
     pub fn new_session(&mut self, cwd: &Path, wait: Duration) -> Result<String> {
+        let cwd = cwd.to_str().context("the working folder isn't UTF-8")?;
         let result = self.request("session/new", json!({"cwd": cwd, "mcpServers": []}), wait)?;
         result["sessionId"]
             .as_str()
@@ -145,9 +152,12 @@ impl Client {
             .context("session/new answered without a sessionId")
     }
 
-    /// Reattach to `session`. The history the agent replays first is dropped: it was
+    /// Reattach to `session`. ACP has the agent replay the session's history as updates before
+    /// it answers, and no turn runs meanwhile, so every update for `session` that arrives
+    /// before the answer is history. It is dropped: it was
     /// reported when it happened.
     pub fn resume_session(&mut self, session: &str, cwd: &Path, wait: Duration) -> Result<()> {
+        let cwd = cwd.to_str().context("the working folder isn't UTF-8")?;
         let before = self.held.len();
         self.request(
             "session/resume",
@@ -164,6 +174,9 @@ impl Client {
 
     /// Start a turn; its end arrives from `poll` as `Finished` or `Failed` with this id.
     pub fn prompt(&mut self, session: &str, text: &str) -> Result<u64> {
+        if self.closed {
+            bail!("the agent has closed the connection");
+        }
         let id = self.send_request(
             "session/prompt",
             json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]}),
@@ -181,7 +194,8 @@ impl Client {
         }))
     }
 
-    /// Events since the last call, waiting up to `wait` for the first one.
+    /// Events since the last call, waiting up to `wait` for the first one. After `Closed` it
+    /// returns nothing, at once.
     pub fn poll(&mut self, wait: Duration) -> Vec<Event> {
         let mut events = Vec::new();
         while let Some(message) = self.held.pop_front() {
@@ -309,11 +323,13 @@ impl Client {
             };
             if message["method"].is_null() && message["id"].as_u64() == Some(id) {
                 if let Some(error) = message.get("error") {
-                    bail!("{method} failed: {}", error["message"]);
+                    let message = error["message"].as_str().unwrap_or("error");
+                    bail!("{method} failed: {message}");
                 }
                 return Ok(message["result"].clone());
             }
-            if message["method"] == "session/request_permission" {
+            // The agent may wait on its own request before answering: answer those now.
+            if message["method"].is_string() && !message["id"].is_null() {
                 self.handle(message);
             } else {
                 self.held.push_back(message);
@@ -381,6 +397,10 @@ mod tests {
     }
 
     fn fake(provider: bool, permission: Permission) -> Fake {
+        fake_with(provider, permission, false)
+    }
+
+    fn fake_with(provider: bool, permission: Permission, ask: bool) -> Fake {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("received.jsonl");
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/acp_agent.py");
@@ -392,6 +412,7 @@ mod tests {
             &[
                 ("FAKE_ACP_LOG", log_str.as_str()),
                 ("FAKE_ACP_PROVIDER", if provider { "1" } else { "0" }),
+                ("FAKE_ACP_ASK", if ask { "1" } else { "0" }),
             ],
             Stdio::inherit(),
             permission,
@@ -543,6 +564,54 @@ mod tests {
             ]
         );
         assert!(f.client.poll(Duration::from_millis(50)).is_empty());
+        assert!(f.client.prompt(&session, "more").is_err());
+    }
+
+    #[test]
+    fn an_error_answer_fails_the_prompt_and_stray_output_is_skipped() {
+        let mut f = fake(true, Permission::AllowOnce);
+        f.client.initialize(WAIT).unwrap();
+        let session = f.client.new_session(f._dir.path(), WAIT).unwrap();
+        let failed = f.client.prompt(&session, "error").unwrap();
+        let events = until(&mut f.client, |e| matches!(e, Event::Failed { .. }));
+        assert_eq!(
+            events,
+            [Event::Failed {
+                prompt: failed,
+                message: "boom".into()
+            }]
+        );
+        let id = f.client.prompt(&session, "junk").unwrap();
+        let events = until(&mut f.client, |e| matches!(e, Event::Finished { .. }));
+        assert_eq!(
+            events,
+            [
+                text("sess-1", "echo: junk"),
+                Event::Finished {
+                    prompt: id,
+                    stop: Stop::EndTurn
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_request_the_client_lacks_is_refused_so_setup_still_finishes() {
+        let mut f = fake_with(true, Permission::AllowOnce, true);
+        f.client.initialize(WAIT).unwrap();
+        assert_eq!(f.client.new_session(f._dir.path(), WAIT).unwrap(), "sess-1");
+        let refusal = received(&f.log)
+            .into_iter()
+            .find(|m| m["id"] == "ask-1")
+            .unwrap();
+        assert_eq!(refusal["error"]["code"], -32601);
+        assert_eq!(
+            permission_outcome(
+                Permission::Reject,
+                &json!([{"optionId": "never", "kind": "reject_always"}])
+            ),
+            json!({"outcome": "selected", "optionId": "never"})
+        );
     }
 
     #[test]
