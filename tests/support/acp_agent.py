@@ -1,0 +1,117 @@
+"""A fake ACP agent over stdio, shaped after hermes-agent v1.0.3's `hermes acp`.
+
+One JSON-RPC message per line. Prompts decide what the agent does:
+  "slow"    waits for session/cancel, then ends the turn with stopReason "cancelled"
+  "edit"    asks session/request_permission and says which option was picked
+  "refuse"  ends the turn with stopReason "refusal"
+  "exit"    closes stdout mid-turn
+  anything else is echoed back as one agent_message_chunk, then "end_turn"
+
+FAKE_ACP_PROVIDER=1 advertises a provider auth method next to the terminal setup one.
+FAKE_ACP_LOG names a file that gets every message received, one per line.
+"""
+
+import json
+import os
+import sys
+
+log = open(os.environ["FAKE_ACP_LOG"], "a") if os.environ.get("FAKE_ACP_LOG") else None
+pending = []
+
+
+def send(message):
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+
+
+def receive():
+    if pending:
+        return pending.pop(0)
+    line = sys.stdin.readline()
+    if not line:
+        sys.exit(0)
+    message = json.loads(line)
+    if log:
+        log.write(line)
+        log.flush()
+    return message
+
+
+def wait_for(match):
+    """The next message `match` accepts; anything else waits its turn."""
+    held = []
+    while True:
+        message = receive()
+        if match(message):
+            pending[:0] = held
+            return message
+        held.append(message)
+
+
+def say(session, text):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": session,
+        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}},
+    }})
+
+
+def prompt(rid, params):
+    session = params["sessionId"]
+    text = "".join(b.get("text", "") for b in params["prompt"])
+    if text == "slow":
+        say(session, "working")
+        wait_for(lambda m: m.get("method") == "session/cancel" and m["params"]["sessionId"] == session)
+        return {"stopReason": "cancelled"}
+    if text == "edit":
+        send({"jsonrpc": "2.0", "id": "perm-1", "method": "session/request_permission", "params": {
+            "sessionId": session,
+            "toolCall": {"toolCallId": "call-1", "title": "Edit notes.md"},
+            "options": [
+                {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
+            ],
+        }})
+        answer = wait_for(lambda m: m.get("id") == "perm-1" and "method" not in m)
+        outcome = answer["result"]["outcome"]
+        say(session, "picked " + outcome.get("optionId", outcome["outcome"]))
+        return {"stopReason": "end_turn"}
+    if text == "refuse":
+        return {"stopReason": "refusal"}
+    if text == "exit":
+        sys.exit(0)
+    say(session, "echo: " + text)
+    return {"stopReason": "end_turn"}
+
+
+def handle(message):
+    method, rid, params = message.get("method"), message.get("id"), message.get("params") or {}
+    if method == "initialize":
+        methods = [{"id": "terminal-setup", "name": "Configure Hermes provider", "type": "terminal",
+                    "args": ["--setup"]}]
+        if os.environ.get("FAKE_ACP_PROVIDER") == "1":
+            methods.insert(0, {"id": "openrouter", "name": "openrouter runtime credentials"})
+        return {"protocolVersion": 1, "authMethods": methods, "agentInfo": {"name": "hermes-agent",
+                "version": "1.0.3"}, "agentCapabilities": {"loadSession": True,
+                "sessionCapabilities": {"resume": {}}}}
+    if method == "session/new":
+        return {"sessionId": "sess-1"}
+    if method == "session/resume":
+        say(params["sessionId"], "earlier reply")
+        return {}
+    if method == "session/prompt":
+        return prompt(rid, params)
+    if method == "session/cancel":
+        return None
+    raise KeyError(method)
+
+
+while True:
+    message = receive()
+    try:
+        result = handle(message)
+    except KeyError:
+        if "id" in message:
+            send({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32601, "message": "Method not found"}})
+        continue
+    if "id" in message and "method" in message:
+        send({"jsonrpc": "2.0", "id": message["id"], "result": result})
