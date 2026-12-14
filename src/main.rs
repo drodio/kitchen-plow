@@ -545,7 +545,6 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
     if wait_for_check_in
         && response["launch"].is_null()
         && response.get("attach").is_none()
-        && response["already_running"] != true
         && let Some(name) = response["agent"].as_str()
     {
         wait_for_delivery(&home, name)?;
