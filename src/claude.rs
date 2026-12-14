@@ -993,6 +993,14 @@ pub fn catalog(home: Option<&Path>) -> Result<Value> {
     Ok(json!({"specVersion":"0.9","entries":entries,"errors":roles.errors()}))
 }
 
+/// The config folder a cook on the user's own login reads: the supervisor's `CLAUDE_CONFIG_DIR`,
+/// else `~/.claude`.
+pub fn own_config_dir() -> PathBuf {
+    env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".claude"))
+}
+
 pub fn can_resume(agent: &crate::state::Agent) -> bool {
     agent.session.is_some() && agent.transcript.as_ref().is_some_and(|path| path.is_file())
 }

@@ -64,6 +64,7 @@ You rarely need these. Each prints indented JSON (`--pretty` is still accepted a
 | `kitchen hire eng` | Adds a cook named eng. `kitchen roles` lists the roles it can take. |
 | `kitchen hire reviewer --backend codex` | Adds a Codex cook. |
 | `kitchen hire eng --account work` | Adds a Claude cook that runs under the account `work` from `kitchen.json`'s `accounts` (see [Accounts](#accounts)). |
+| `kitchen move eng --account work` | Moves a Claude cook to another account, keeping its conversation; without `--account`, back to your own login (see [Accounts](#accounts)). |
 | `kitchen hire gem --backend agy` | Adds an `agy` (Google Antigravity) cook. Needs `agy` installed and signed in; pass `--model` to pick from `agy models`. |
 | `kitchen ticket eng "Write hello.txt"` | Gives eng a task; it waits until eng is free. |
 | `kitchen schedule add standup --at 09:00 --days mon-fri "Summarize yesterday's merged PRs."` | Sends a ticket on a recurring timer (`--every` or `--at`). Tickets the sous by default; pass `--to NAME` for a cook. With `--run CMD` it runs a command instead, ticketing only its failures; the command runs as an outside caller, so it can `kitchen ticket sous` itself. `ls`, `rm` and `resume` manage schedules. |
@@ -284,6 +285,12 @@ stays running as Claude's parent loses the cook's reports. `kitchen hire eng --a
 `work`; the cook keeps its account when it is resumed or restarted, and `kitchen status` shows it. A launcher runs a
 command, so only the global `kitchen.json` may name accounts, and a folder's `.kitchen.json` that names any is refused.
 Accounts are for Claude cooks; a hire with `--account` and another backend is refused.
+
+`kitchen move eng --account work` moves a running Claude cook to another account, for example when its account reaches
+a plan limit. Kitchen copies the cook's conversation into the new account's configuration folder and relaunches the cook
+there with `--resume` once its current turn ends; a cook paused on a limit moves at once and its pause is cleared.
+Without `--account` the cook moves back to your own login. A launcher that points `CLAUDE_CONFIG_DIR` somewhere else
+keeps the copy out of Claude's sight, so moving a cook to that account can't resume its conversation. Codex cooks can't move; clock one out and hire it again.
 
 ## Code review
 

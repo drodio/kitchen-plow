@@ -103,6 +103,14 @@ enum Action {
     },
     /// Stop a cook and mark its outstanding work interrupted.
     ClockOut { name: String },
+    /// Move a Claude cook to another kitchen.json account, keeping its conversation: it relaunches
+    /// there once its current turn ends (a paused cook moves at once). Without --account it moves
+    /// back to your own login.
+    Move {
+        name: String,
+        #[arg(long)]
+        account: Option<String>,
+    },
     /// Queue a task for a cook or another kitchen’s sous.
     Ticket {
         name: String,
@@ -425,6 +433,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             }
         }
         Action::ClockOut { name } => Request::ClockOut { name },
+        Action::Move { name, account } => Request::Move { name, account },
         Action::Ticket {
             name,
             text,

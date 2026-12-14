@@ -55,6 +55,9 @@ pub struct Agent {
     /// The kitchen.json account a Claude cook was hired under, kept for every relaunch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// `kitchen move` changed `account`; the session relaunches on it once its turn has ended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moving: bool,
 }
 impl Agent {
     /// The lifecycle label shown by `status` and `peek`; `alive` is the host's

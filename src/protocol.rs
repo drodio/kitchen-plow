@@ -71,6 +71,13 @@ pub enum Request {
     ClockOut {
         name: String,
     },
+    /// Relaunch a Claude cook under another kitchen.json account (none: the user's own login),
+    /// resuming its conversation once its current turn has ended.
+    Move {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+    },
     Ticket {
         name: String,
         text: String,

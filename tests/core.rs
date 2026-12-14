@@ -990,6 +990,91 @@ fn a_cook_under_an_account_does_not_inherit_the_default_accounts_login() {
 }
 
 #[test]
+fn a_moved_cook_resumes_its_conversation_through_the_new_accounts_launcher() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"]}}})
+            .to_string(),
+    );
+    k.open();
+    k.call(&["hire", "eng"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true);
+    let (first, session) = (
+        agent(&ready, "eng")["execution"].clone(),
+        agent(&ready, "eng")["session"].as_str().unwrap().to_owned(),
+    );
+    let transcript = PathBuf::from(agent(&ready, "eng")["transcript"].as_str().unwrap());
+    fs::write(&transcript, "{\"turn\":1}\n").unwrap();
+    let launch_env = |s: &Value| -> Value {
+        let execution = agent(s, "eng")["execution"].as_str().unwrap().to_owned();
+        let path = k
+            .instance()
+            .join(format!("agents/{execution}/launch-env.json"));
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+
+    let moved = k.call(&["move", "eng", "--account", "work"]);
+    assert_eq!(moved["to"], "work");
+    assert!(moved["from"].is_null());
+    let after =
+        k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != first);
+    assert_eq!(launch_env(&after)["PROFILE_SENTINEL"], "work");
+    let args = launch_args(&k, agent(&after, "eng"));
+    let at = args.iter().position(|a| a == "--resume").expect("resumed");
+    assert_eq!(args[at + 1], session);
+    // Its conversation was copied to where the work account's Claude looks for it.
+    let copy = fs::canonicalize(k.instance())
+        .unwrap()
+        .join("accounts/work/projects")
+        .join(transcript.parent().unwrap().file_name().unwrap())
+        .join(transcript.file_name().unwrap());
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "{\"turn\":1}\n");
+    let row = k.call(&["status"])["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "eng")
+        .unwrap()
+        .clone();
+    assert_eq!(row["account"], "work");
+
+    // Without --account it moves back to the user's own login.
+    let second = agent(&after, "eng")["execution"].clone();
+    k.call(&["move", "eng"]);
+    let back =
+        k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != second);
+    assert!(launch_env(&back)["PROFILE_SENTINEL"].is_null());
+    assert!(agent(&back, "eng")["agent"].get("account").is_none());
+}
+
+#[test]
+fn a_move_to_an_unknown_or_the_same_account_is_refused() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env"]}}}).to_string(),
+    );
+    k.open();
+    k.call(&["hire", "eng", "--account", "work"]);
+    k.wait(|s| agent(s, "eng")["ready"] == true);
+    let refused = |args: &[&str]| {
+        let out = k.command().args(args).output().unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let error = refused(&["move", "eng", "--account", "home"]);
+    assert!(error.contains("no account home in kitchen.json"), "{error}");
+    let error = refused(&["move", "eng", "--account", "work"]);
+    assert!(
+        error.contains("eng already runs on that account"),
+        "{error}"
+    );
+    let error = refused(&["move", "nobody", "--account", "work"]);
+    assert!(error.contains("nobody"), "{error}");
+}
+
+#[test]
 fn a_hire_under_an_unknown_account_or_a_non_claude_backend_is_refused() {
     let k = Kitchen::new();
     write_global(
