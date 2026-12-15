@@ -18,6 +18,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from plow_api import call, status_of
+
 CREDS = Path.home() / ".claude" / ".credentials.json"
 PROFILE = "https://api.anthropic.com/api/oauth/profile"
 EVERY = 15
@@ -35,16 +37,6 @@ def log(msg):
 
 class PlowRefused(Exception):
     """Plow refused a setup report or notice in a way trying again can't fix: the watcher stops, loudly."""
-
-
-def call(path, method, body):
-    """Plow's open answer to a JSON `body`, or none; the VM's proxy at PLOW_API_BASE adds the agent's credential.
-    A 4xx or 5xx raises urllib.error.HTTPError, an OSError."""
-    return urllib.request.urlopen(urllib.request.Request(
-        os.environ["PLOW_API_BASE"].rstrip("/") + path, method=method,
-        data=None if body is None else json.dumps(body).encode(),
-        headers={"Authorization": "Bearer proxied", "Accept": "application/json", "Content-Type": "application/json"}),
-        timeout=30)
 
 
 def api(path, method, body):
@@ -66,15 +58,6 @@ def fetch_secret(code):
             return GONE
         raise OSError(f"secret fetch failed: HTTP {e.code}") from None
     return body["secret"] if status == 200 else None
-
-
-def status_of(path, method, body):
-    """Plow's HTTP status for a call, its answer unread; an OSError when it can't reach Plow."""
-    try:
-        with call(path, method, body) as r:
-            return r.status
-    except urllib.error.HTTPError as e:
-        return e.code
 
 
 def report(state, login_url=None, secret_code=None):
