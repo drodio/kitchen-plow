@@ -1,6 +1,11 @@
-#!/bin/sh
-# Asks Plow to text the owner a signed link to this agent's SSH page and prints Plow's HTTP status: 204 sent,
-# 429 sent in the last 10 minutes. The VM's proxy at PLOW_API_BASE adds the agent's credential.
-: "${PLOW_API_BASE:?missing}"
-exec curl -sS -o /dev/null -w '%{http_code}\n' -X POST -H 'Authorization: Bearer proxied' \
-  "${PLOW_API_BASE%/}/v1/agents/me/ssh/notify"
+#!/usr/bin/env python3
+"""Asks Plow to text the owner a signed link to this agent's SSH page and prints Plow's HTTP status: 204 sent,
+429 sent in the last 10 minutes."""
+import sys
+
+from plow_api import status_of
+
+try:
+    print(status_of("/v1/agents/me/ssh/notify", "POST", None))
+except OSError as e:
+    sys.exit(f"plow-ssh-link: can't reach Plow: {e}")

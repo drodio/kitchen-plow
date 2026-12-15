@@ -51,6 +51,15 @@ class LoginWatch(unittest.TestCase):
         with self.status("not json"):
             self.assertIsNone(w.problem(w.logged_in()))  # cannot tell: no sign-in on a guess
 
+    def test_plow_ssh_link_asks_plow_once_and_prints_only_its_status(self):
+        for answer, printed in [(204, "204"), (429, "429"), ((502, b'{"detail": "send failed"}'), "502")]:
+            with self.subTest(answer=answer):
+                calls = self.plow(**{"POST /v1/agents/me/ssh/notify": [answer]})
+                run = subprocess.run([Path(__file__).with_name("plow-ssh-link")], capture_output=True, text=True,
+                                     timeout=30)
+                self.assertEqual((run.returncode, run.stdout, run.stderr), (0, printed + "\n", ""))
+                self.assertEqual([("POST", "/v1/agents/me/ssh/notify", None, "Bearer proxied")], calls)
+
     def plow(self, **answers):
         """A fake Plow at PLOW_API_BASE. `answers` maps "METHOD /path" to the statuses it gives in turn, None for a
         dropped connection, (status, raw body), or a function of the requests so far that the request waits on for

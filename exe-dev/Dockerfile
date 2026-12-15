@@ -7,9 +7,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -s /bin/bash kitchen \
     && install -d -o kitchen -g kitchen /home/kitchen/work
-COPY exe-dev/start.sh exe-dev/login-watch.py exe-dev/kitchen.json /opt/kitchen-exe/
-# The sous runs it when the owner asks for SSH access; kitchen.json lets it do so without approval.
-COPY --chmod=755 exe-dev/plow-ssh-link /usr/local/bin/
+COPY exe-dev/start.sh exe-dev/login-watch.py exe-dev/plow_api.py exe-dev/plow-ssh-link exe-dev/kitchen.json \
+    /opt/kitchen-exe/
 COPY --chown=kitchen:kitchen exe-dev/CLAUDE.md /home/kitchen/work/CLAUDE.md
 USER kitchen
 ENV PATH=/home/kitchen/.local/bin:$PATH
@@ -33,10 +32,11 @@ RUN curl -fsSL https://claude.ai/install.sh | bash \
 d = json.loads(p.read_text()) if p.exists() else {}; d['hasCompletedOnboarding'] = True; \
 d.setdefault('projects', {})['/home/kitchen/work'] = {'hasTrustDialogAccepted': True}; p.write_text(json.dumps(d))"
 # exe.dev runs the command as root and logs ssh in as kitchen. The links put claude, kitchen, plow and latch on
-# the PATH of a plain `ssh NAME.exe.xyz COMMAND` too.
+# the PATH of a plain `ssh NAME.exe.xyz COMMAND` too, and plow-ssh-link, which the sous runs when the owner asks for
+# SSH access (kitchen.json lets it do so without approval), on every PATH.
 USER root
 RUN ln -s /home/kitchen/.local/bin/claude /home/kitchen/.local/bin/kitchen /home/kitchen/.local/bin/plow \
-    /home/kitchen/.local/bin/latch /usr/local/bin/
+    /home/kitchen/.local/bin/latch /opt/kitchen-exe/plow-ssh-link /usr/local/bin/
 LABEL exe.dev/login-user=kitchen \
       org.opencontainers.image.source=https://github.com/plow-pbc/kitchen
 CMD ["/opt/kitchen-exe/start.sh"]
