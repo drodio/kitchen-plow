@@ -16,13 +16,13 @@ answers the owner's texts.
 
 ## What runs on the box
 
-At every boot `start.sh` (as the `kitchen` user) runs `plow install claude --scope local` in `~/work`, so plow's
-plugin, which declares plow's MCP server (`plugin:plow:plow`), loads only for sessions there; the install also
-removes a `plow` server an older plow registered separately. It then starts `login-watch.py` (log:
-`~/login-watch.log`). Once Claude is logged in, it opens the kitchen in `~/work` (`kitchen open --resume` once a
-kitchen is saved there). A failed open is logged and tried again, after 5 s and then twice as long each time, up
-to every 5 min, until a kitchen is up. Everything `start.sh` prints goes to the exe.dev console and to
-`~/start.log`. The sous, the first session in `~/work`, receives each of the agent's chat messages as a `<plow-message>`
+At every boot `start.sh` (as the `kitchen` user) starts `login-watch.py` (log: `~/login-watch.log`), then runs
+`plow install claude --scope local` in `~/work`, so plow's plugin, which declares plow's MCP server
+(`plugin:plow:plow`), loads only for sessions there; the install also removes a `plow` server an older plow
+registered separately. Once Claude is logged in, it opens the kitchen in `~/work` (`kitchen open --resume` once a
+kitchen is saved there). A failed install or open is logged and tried again, after 5 s and then twice as long each
+time, up to every 5 min. Everything `start.sh` prints goes to `~/start.log`, ending with the status it exited
+with; a missing `PLOW_API_BASE` ends it at once. The sous, the first session in `~/work`, receives each of the agent's chat messages as a `<plow-message>`
 prompt; `~/work/CLAUDE.md` tells it to answer with plow's `send_message`.
 
 If `~/work/.kitchen.json` doesn't exist, `start.sh` copies the image's `kitchen.json` there; an existing file is

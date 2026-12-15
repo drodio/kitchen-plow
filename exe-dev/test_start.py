@@ -11,9 +11,9 @@ START = Path(__file__).with_name("start.sh")
 
 
 class Start(unittest.TestCase):
-    def boot(self, saved, ls_fails=0, open_fails=0, watcher_exit=0):
+    def boot(self, saved, ls_fails=0, open_fails=0, watcher_exit=0, plow_fails=0, plow_api_base="http://plow.invalid"):
         """Runs start.sh with a logged-in Claude and a kitchen whose `ls` lists kitchens in `saved` (folders under
-        HOME), and whose first `ls_fails` lists and `open_fails` opens fail. The watcher runs until the kitchen opens,
+        HOME), and whose first `ls_fails` lists and `open_fails` opens fail, as do the first `plow_fails` plow installs. The watcher runs until the kitchen opens,
         or with `watcher_exit` it exits with that status after the first failed open. Returns start.sh's exit status,
         the kitchen commands it ran, the waits it slept after sign-in and its ~/start.log."""
         td = tempfile.TemporaryDirectory()
@@ -31,7 +31,8 @@ class Start(unittest.TestCase):
         fail = 'echo "no kitchen for you" >&2; exit 7'
         until = f"[ $(grep -c ^open {log}) -gt {1 if watcher_exit else open_fails} ]"
         stubs = {
-            "plow": "exit 0",
+            "plow": f"""echo plow >>{log}
+[ $(grep -c ^plow {log}) -gt {plow_fails} ] || {{ {fail}; }}""",
             "claude": """echo '{"loggedIn": true}'""",
             "sleep": f'echo "$1" >>{sleeps}',
             # The watcher's path in the image; any other script runs on the real python3.
@@ -50,12 +51,15 @@ esac""",
         for name, body in stubs.items():
             (bin_ / name).write_text(f"#!/bin/sh\n{body}\n")
             (bin_ / name).chmod(0o755)
-        env = {"PATH": f"{bin_}:/usr/bin:/bin", "HOME": str(home), "PLOW_API_BASE": "http://plow.invalid"}
+        env = {"PATH": f"{bin_}:/usr/bin:/bin", "HOME": str(home)}
+        if plow_api_base:
+            env["PLOW_API_BASE"] = plow_api_base
         run = subprocess.run(["bash", START], env=env, capture_output=True, timeout=30)
         start_log = (home / "start.log").read_text()
-        self.assertEqual(run.stdout.decode(), start_log)
+        self.assertEqual(run.stdout, b"")
         lines = lambda p: p.read_text().splitlines() if p.exists() else []
-        return run.returncode, lines(log), [int(s) for s in lines(sleeps)], start_log
+        ran = [line for line in lines(log) if line != "plow"]
+        return run.returncode, ran, [int(s) for s in lines(sleeps)], start_log
 
     def test_boot_resumes_only_the_kitchen_saved_for_work(self):
         for saved, opened in [([], "open --detach"), (["elsewhere"], "open --detach"),
@@ -75,6 +79,18 @@ esac""",
 
     def test_retries_end_with_the_watchers_status_when_it_exits(self):
         self.assertEqual(self.boot(saved=["work"], open_fails=1000, watcher_exit=5)[0], 5)
+
+    def test_a_failed_plow_install_is_logged_and_tried_again(self):
+        status, ran, sleeps, log = self.boot(saved=["work"], plow_fails=2)
+        self.assertEqual((status, ran, sleeps), (0, ["ls", "open --resume --detach"], [5, 10]))
+        self.assertEqual(log.count("(exit 7)"), 2)
+
+    def test_a_missing_plow_api_base_ends_the_script_in_the_log(self):
+        status, ran, _, log = self.boot(saved=["work"], plow_api_base=None)
+        self.assertNotEqual(status, 0)
+        self.assertEqual(ran, [])
+        self.assertIn("PLOW_API_BASE", log)
+        self.assertIn(f"exited with status {status}", log)
 
 
 if __name__ == "__main__":
