@@ -1,11 +1,13 @@
 #!/bin/sh
-# sh exe-dev/test_boot.sh IMAGE: starts IMAGE's start.sh as the exe.dev VM does, as root, under a /dev with no
-# /dev/fd (the VM's devtmpfs has none) and with its output on a pipe nobody reads. Without PLOW_API_BASE it stops
+# sh exe-dev/test_boot.sh IMAGE: boots IMAGE's Cmd as the exe.dev VM does, as root under a /dev with no /dev/fd
+# entries (the VM's devtmpfs has none; an empty tmpfs stands in for it here). Without PLOW_API_BASE start.sh stops
 # right after logging; this passes when ~/start.log shows the boot and the missing variable.
 set -eu
 image=$1
-log=$(docker run --rm --user root --entrypoint /bin/bash "$image" -c \
-  'rm /dev/fd; /opt/kitchen-exe/start.sh | true; cat /home/kitchen/start.log')
+box=$(docker create --user root --mount type=tmpfs,dst=/dev/fd "$image")
+docker start -a "$box" || true
+log=$(docker cp "$box:/home/kitchen/start.log" - | tar -xO)
+docker rm "$box" >/dev/null
 printf '%s\n' "$log"
 case $log in
   *"start.sh: boot"*PLOW_API_BASE*) echo "OK: start.sh logged its boot to ~/start.log" ;;
