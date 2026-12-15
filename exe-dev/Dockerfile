@@ -8,6 +8,8 @@ RUN apt-get update \
     && useradd -m -s /bin/bash kitchen \
     && install -d -o kitchen -g kitchen /home/kitchen/work
 COPY exe-dev/start.sh exe-dev/login-watch.py exe-dev/kitchen.json /opt/kitchen-exe/
+# The sous runs it when the owner asks for SSH access; kitchen.json lets it do so without approval.
+COPY --chmod=755 exe-dev/plow-ssh-link /usr/local/bin/
 COPY --chown=kitchen:kitchen exe-dev/CLAUDE.md /home/kitchen/work/CLAUDE.md
 USER kitchen
 ENV PATH=/home/kitchen/.local/bin:$PATH

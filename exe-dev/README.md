@@ -28,7 +28,9 @@ prompt; `~/work/CLAUDE.md` tells it to answer with plow's `send_message`.
 If `~/work/.kitchen.json` doesn't exist, `start.sh` copies the image's `kitchen.json` there; an existing file is
 never overwritten and takes precedence. Kitchen 28 and later apply it at each Claude launch: it turns the plow,
 switchboard and you-should-know plugins off for Claude cooks and denies plow's MCP server by both its plugin name
-and the name `plow` an older plow registered it under, so only the sous receives chats.
+and the name `plow` an older plow registered it under, so only the sous receives chats. It also lets the sous run
+`plow-ssh-link` without stopping for approval: when the owner asks for SSH access, that script asks Plow
+(`POST $PLOW_API_BASE/v1/agents/me/ssh/notify`) to text the owner a link to add their SSH key.
 
 `login-watch.py` checks every 15 s with no model call, so no tokens: `claude auth status`, and Anthropic's profile
 call with the saved token. On a logout or a 401 it reports each sign-in step to the setup page by

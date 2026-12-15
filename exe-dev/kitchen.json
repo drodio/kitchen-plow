@@ -1,4 +1,11 @@
 {
+  "sous": {
+    "claude": {
+      "settings": {
+        "permissions": {"allow": ["Bash(plow-ssh-link)"]}
+      }
+    }
+  },
   "cooks": {
     "claude": {
       "settings": {
