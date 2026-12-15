@@ -1,6 +1,7 @@
 """python3 exe-dev/test_start.py: start.sh resumes the kitchen saved for ~/work and starts one only when none is,
 retries a failed open with a growing wait while the watcher runs, and logs to ~/start.log."""
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -13,9 +14,10 @@ START = Path(__file__).with_name("start.sh")
 class Start(unittest.TestCase):
     def boot(self, saved, ls_fails=0, open_fails=0, watcher_exit=0, plow_fails=0, plow_api_base="http://plow.invalid"):
         """Runs start.sh with a logged-in Claude and a kitchen whose `ls` lists kitchens in `saved` (folders under
-        HOME), and whose first `ls_fails` lists and `open_fails` opens fail, as do the first `plow_fails` plow installs. The watcher runs until the kitchen opens,
-        or with `watcher_exit` it exits with that status after the first failed open. Returns start.sh's exit status,
-        the kitchen commands it ran, the waits it slept after sign-in and its ~/start.log."""
+        HOME), and whose first `ls_fails` lists and `open_fails` opens fail, as do the first `plow_fails` plow
+        installs. The watcher runs until the kitchen opens, or with `watcher_exit` it exits with that status after the first failed open. As on the VM, start.sh's output
+        goes to a pipe nobody reads. Returns start.sh's exit status, the kitchen commands it ran, the waits it slept
+        after sign-in and its ~/start.log."""
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
         root = Path(td.name).resolve()
@@ -37,6 +39,7 @@ class Start(unittest.TestCase):
             "sleep": f'echo "$1" >>{sleeps}',
             # The watcher's path in the image; any other script runs on the real python3.
             "python3": f"""if [ "$1" = /opt/kitchen-exe/login-watch.py ]; then
+  echo watcher >>{log}
   until {until}; do /bin/sleep 0.02; done; exit {watcher_exit}
 fi
 exec {sys.executable} "$@\"""",
@@ -54,12 +57,23 @@ esac""",
         env = {"PATH": f"{bin_}:/usr/bin:/bin", "HOME": str(home)}
         if plow_api_base:
             env["PLOW_API_BASE"] = plow_api_base
-        run = subprocess.run(["bash", START], env=env, capture_output=True, timeout=30)
+        unread, console = os.pipe()
+        os.close(unread)
+        try:
+            run = subprocess.run(["bash", START], env=env, stdout=console, stderr=console, timeout=30)
+        finally:
+            os.close(console)
         start_log = (home / "start.log").read_text()
-        self.assertEqual(run.stdout, b"")
         lines = lambda p: p.read_text().splitlines() if p.exists() else []
-        ran = [line for line in lines(log) if line != "plow"]
+        self.watcher_started = "watcher" in lines(log)
+        ran = [line for line in lines(log) if line not in ("plow", "watcher")]
         return run.returncode, ran, [int(s) for s in lines(sleeps)], start_log
+
+    def test_a_console_nobody_reads_still_gets_the_box_up(self):
+        status, ran, _, log = self.boot(saved=["work"])
+        self.assertEqual((status, ran), (0, ["ls", "open --resume --detach"]))
+        self.assertTrue(self.watcher_started)
+        self.assertIn("start.sh: boot", log)
 
     def test_boot_resumes_only_the_kitchen_saved_for_work(self):
         for saved, opened in [([], "open --detach"), (["elsewhere"], "open --detach"),
