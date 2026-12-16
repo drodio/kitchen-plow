@@ -180,6 +180,7 @@ pub fn environment(home: &Path, name: &str, execution: &str) -> Result<BTreeMap<
     vars.insert("KITCHEN_NOTES".into(), notes.display().to_string());
     vars.insert("KITCHEN_EXECUTION".into(), execution.into());
     vars.insert("KITCHEN_AGENT".into(), name.into());
+    vars.insert("BEADS_ACTOR".into(), name.into());
     Ok(vars)
 }
 
@@ -231,6 +232,7 @@ impl Backend {
 /// it ran as. Every agent is given its own, so supervisors and Codex's shared daemon drop them.
 pub fn inherited_vars() -> Vec<std::ffi::OsString> {
     const AGENT: &[&str] = &[
+        "BEADS_ACTOR",
         "KITCHEN_AGENT",
         "KITCHEN_EXECUTION",
         "KITCHEN_NAME",

@@ -1437,6 +1437,7 @@ fn the_codex_daemon_does_not_inherit_the_opening_agents_identity() {
         for var in ["AGENT", "EXECUTION", "NAME", "WIKI", "NOTES"] {
             command.env(format!("KITCHEN_{var}"), "the-opening-sous");
         }
+        command.env("BEADS_ACTOR", "the-opening-sous");
         command.env("PATH", &path).env(
             "KITCHEN_TEST_CODEX_SOCKET",
             k.home.path().join("codex.sock"),
@@ -1452,7 +1453,10 @@ fn the_codex_daemon_does_not_inherit_the_opening_agents_identity() {
         let env = fs::read_to_string(bin.join("codex.env")).unwrap();
         let mut names: Vec<_> = env
             .lines()
-            .filter(|line| line.starts_with("KITCHEN_") && !line.starts_with("KITCHEN_TEST_"))
+            .filter(|line| {
+                line.starts_with("BEADS_ACTOR=")
+                    || (line.starts_with("KITCHEN_") && !line.starts_with("KITCHEN_TEST_"))
+            })
             .map(|line| line.split('=').next().unwrap().to_owned())
             .collect();
         names.sort();
@@ -2676,6 +2680,10 @@ fn codex_model_tiers_follow_the_newest_listed_version_across_resumes() {
     let exclude = &start["shell_environment_policy.exclude"];
     assert_eq!(*exclude, json!(["REX_*", "OSC7577_*", "TERM_PROGRAM*"]));
     assert_eq!(start["mcp_servers.s"]["http_headers"]["A"], "b");
+    assert_eq!(
+        start["shell_environment_policy.set"]["BEADS_ACTOR"],
+        "worker"
+    );
     assert_eq!(start["shell_environment_policy.set"]["FOO"], "1");
     assert_eq!(start["shell_environment_policy.set"]["WIDE"], "w");
     // The folder's raw server replaces the global one under either spelling, headers and all.
@@ -2699,6 +2707,10 @@ fn codex_model_tiers_follow_the_newest_listed_version_across_resumes() {
     resume();
     let resumed = config("thread/resume");
     assert_eq!(resumed[0]["shell_environment_policy.set"]["FOO"], "1");
+    assert_eq!(
+        resumed[0]["shell_environment_policy.set"]["BEADS_ACTOR"],
+        "worker"
+    );
     assert_eq!(resumed[0]["mcp_servers.s"], start["mcp_servers.s"]);
     assert!(
         resumed
