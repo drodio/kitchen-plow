@@ -269,6 +269,28 @@ fn status_since_and_tickets_narrow_a_full_status() {
 }
 
 #[test]
+fn a_state_save_that_fails_stops_the_supervisor_instead_of_serving_unsaved_changes() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "flash"]);
+    let state = k.instance().join("state.json");
+    let saved = fs::read(&state).unwrap();
+    // A directory in its place makes the rename that saves state fail.
+    fs::remove_file(&state).unwrap();
+    fs::create_dir_all(state.join("in-the-way")).unwrap();
+    let out = k.command().args(["clock-out", "flash"]).output().unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("could not save the kitchen's state"),
+        "{stderr}"
+    );
+    k.wait_for_supervisor_exit();
+    fs::remove_dir_all(&state).unwrap();
+    fs::write(&state, saved).unwrap();
+}
+
+#[test]
 fn plain_process_roundtrip_queue_replay_and_nested_hooks() {
     let k = Kitchen::new();
     k.open();

@@ -192,6 +192,7 @@ impl Supervisor {
             &self.home.join("state.json"),
             &serde_json::to_vec_pretty(&protocol::stamp_state(&self.state)?)?,
         )
+        .context(StateNotSaved)
     }
     fn attach_command(&mut self) -> Option<String> {
         self.host.attach_kitchen().ok().map(|args| {
@@ -2056,12 +2057,20 @@ impl Supervisor {
                         BufReader::new(&stream).read_line(&mut line)?;
                         self.command(&protocol::decode_request(&line, &kitchen)?)
                     })();
-                    let response = match result {
-                        Ok(v) => v,
-                        Err(e) => json!({"error":format!("{e:#}")}),
+                    let (response, unsaved) = match result {
+                        Ok(v) => (v, None),
+                        Err(e) => (
+                            json!({"error":format!("{e:#}")}),
+                            e.downcast_ref::<StateNotSaved>().is_some().then_some(e),
+                        ),
                     };
                     let response = protocol::stamp(&response)?;
                     let _ = reply(&mut stream, &response);
+                    // Memory now holds changes the disk doesn't, so serving more would hand out
+                    // state a restart loses.
+                    if let Some(e) = unsaved {
+                        return Err(e);
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(50))
@@ -2073,6 +2082,14 @@ impl Supervisor {
             }
         }
         Ok(())
+    }
+}
+/// Marks an error from writing state.json.
+#[derive(Debug)]
+struct StateNotSaved;
+impl std::fmt::Display for StateNotSaved {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("could not save the kitchen's state")
     }
 }
 /// A schedule's last cook ticket once it has ended, if its result isn't counted yet. A sous's
