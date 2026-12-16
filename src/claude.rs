@@ -102,13 +102,18 @@ pub fn signals<'a>(state: &State, event: &'a Value, key: &'a str) -> Events<'a> 
     let Some(a) = state.agents.values().find(|a| a.execution == e.execution) else {
         return vec![];
     };
+    if a.cutover.as_ref().is_some_and(|p| p.failed_replacement) {
+        return vec![];
+    }
     let started = matches!(e.kind, Lifecycle::Started { .. });
     let current = a.session.as_deref().unwrap_or(e.execution);
     if e.session != current && !(started && e.owned) {
         return vec![];
     }
     let mut facts = Vec::new();
-    if let Some(path) = e.transcript {
+    if let Some(path) = e.transcript.filter(|_| {
+        !a.cutover.as_ref().is_some_and(|p| p.checking_replacement()) || e.session == current
+    }) {
         facts.push((a.name.clone(), Lifecycle::Transcript(path)));
     }
     facts.push((a.name.clone(), e.kind));
@@ -492,9 +497,7 @@ pub fn launch(home: &Path, agent: &crate::state::Agent, resume: Option<&str>) ->
         launch.unset = ACCOUNT_VARS.iter().map(|v| v.to_string()).collect();
         // Without a config folder Claude would read ~/.claude, the default account's settings and
         // credentials; this one is the account's own unless its launcher names another.
-        let config = home.join("accounts").join(account);
-        fs::create_dir_all(&config)?;
-        fs::set_permissions(&config, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        let config = file.account_config_dir(home, account)?;
         launch
             .env
             .insert("CLAUDE_CONFIG_DIR".into(), config.display().to_string());

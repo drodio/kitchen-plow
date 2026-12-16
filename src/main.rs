@@ -110,6 +110,9 @@ enum Action {
         name: String,
         #[arg(long)]
         account: Option<String>,
+        /// Resume the sous on the new account now, interrupting any active turn.
+        #[arg(long)]
+        cutover: bool,
     },
     /// Queue a task for a cook or another kitchen’s sous.
     Ticket {
@@ -433,7 +436,17 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             }
         }
         Action::ClockOut { name } => Request::ClockOut { name },
-        Action::Move { name, account } => Request::Move { name, account },
+        Action::Move {
+            name,
+            account,
+            cutover,
+        } => {
+            if cutover {
+                Request::Cutover { name, account }
+            } else {
+                Request::Move { name, account }
+            }
+        }
         Action::Ticket {
             name,
             text,

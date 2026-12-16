@@ -24,6 +24,8 @@ execution = os.environ['KITCHEN_EXECUTION']
 session = sys.argv[sys.argv.index("--resume") + 1] if "--resume" in sys.argv else execution
 if "--resume" in sys.argv and (home / "exit-resume").exists():
     sys.exit(1)
+if "--resume" in sys.argv and os.environ.get("PROFILE_SENTINEL") == "wrong-session":
+    session = "wrong-session"
 if session == "missing-session":
     sys.exit(1)
 name = os.environ['KITCHEN_AGENT']
@@ -102,6 +104,9 @@ for key, delivery in deliveries():
         (mailbox / (key + '.refused')).write_text('a prompt hook dropped it: vetoed')
         continue
     (mailbox / (key + '.accepted')).touch()
+    if name == 'sous' and text.endswith('\nHOLD_SOUS_TURN'):
+        while (fixture / 'hold-sous-turn').exists():
+            time.sleep(0.05)
     if 'CHECK_PERMISSION' in text:
         for _ in range(2):
             hook('PermissionRequest', prompt_id=prompt)

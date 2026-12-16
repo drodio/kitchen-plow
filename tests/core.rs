@@ -456,7 +456,8 @@ fn hook_ignores_state_from_a_newer_kitchen() {
         (7, true),
         (8, true),
         (9, true),
-        (10, false),
+        (10, true),
+        (11, false),
         (0, false),
     ] {
         let home = k.home.path().join(format!("kitchens/v{version}"));
@@ -1086,6 +1087,250 @@ fn a_cook_moved_mid_turn_carries_the_rest_of_that_turn_to_the_new_account() {
 }
 
 #[test]
+fn a_busy_sous_cuts_over_with_its_conversation_and_queued_work() {
+    let k = Kitchen::new();
+    let account_config = k.home.path().join("work-account");
+    fs::create_dir(&account_config).unwrap();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {
+            "launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"],
+            "config_dir": account_config,
+        }}})
+        .to_string(),
+    );
+    k.open();
+    let instance = k.instance();
+    let lead_id = instance.file_name().unwrap().to_str().unwrap();
+    k.call(&["hire", "worker"]);
+    let ready = k.wait(|s| agent(s, "worker")["ready"] == true);
+    let worker = agent(&ready, "worker");
+    let old = agent(&ready, "sous");
+    let session = old["session"].as_str().unwrap();
+    let transcript = Path::new(old["transcript"].as_str().unwrap());
+    let transcript_text =
+        "{\"type\":\"user\",\"message\":{\"content\":\"Continue the saved work\"}}\n";
+    fs::write(transcript, transcript_text).unwrap();
+
+    let peer = k.home.path().join("peer");
+    fs::create_dir(&peer).unwrap();
+    let out = k
+        .command()
+        .current_dir(&peer)
+        .args(["open", "--detach"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let question = k.call(&["ticket", "sous", "Question for peer", "--kitchen", "peer"]);
+    let question_id = question["ticket"].as_str().unwrap();
+    let from_peer = |work, options: &[&str]| {
+        let out = k
+            .command()
+            .current_dir(&peer)
+            .args(["--kitchen-id", lead_id, "ticket", "sous", work])
+            .args(options)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+        response["ticket"].as_str().unwrap().to_owned()
+    };
+
+    // Hold the accepted turn until its process exits, independent of machine speed.
+    fs::write(k.home.path().join("hold-sous-turn"), "").unwrap();
+    let active = k.call(&["ticket", "sous", "HOLD_SOUS_TURN"])["ticket"].clone();
+    k.wait(|s| {
+        agent(s, "sous")["busy"] == true
+            && s["tickets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["full_id"] == active && t["status"] == "completed")
+    });
+    let reply = from_peer("QUEUED_PEER_ANSWER", &["--reply-to", question_id]);
+    let followup = from_peer("QUEUED_PEER_QUESTION", &[]);
+    let worker_ticket = k.call(&["ticket", "worker", "PRESERVE_UNREAD_REPORT"])["ticket"].clone();
+    let before = k.wait(|s| {
+        s["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["ticket"] == worker_ticket)
+    });
+    let report = before["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["ticket"] == worker_ticket)
+        .unwrap();
+    assert!(report["sent_to"].is_null());
+    assert_eq!(report["acknowledged"], false);
+
+    k.call(&["move", "--cutover", "--account", "work", "--", "sous"]);
+    let after = k.wait(|s| {
+        agent(s, "sous")["execution"] != old["execution"]
+            && s["tickets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["full_id"] == followup && t["status"] == "completed")
+            && s["reports"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["full_id"] == report["full_id"] && r["sent_to"] == session)
+    });
+    let sous = agent(&after, "sous");
+    assert_eq!(sous["session"], session);
+    assert_eq!(sous["account"], "work");
+    assert_eq!(agent(&after, "worker")["execution"], worker["execution"]);
+    assert_eq!(agent(&after, "worker")["handle"], worker["handle"]);
+    assert!(
+        after["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["full_id"] == report["full_id"] && r["acknowledged"] == false)
+    );
+
+    let dir = instance
+        .join("agents")
+        .join(sous["execution"].as_str().unwrap());
+    let args: Vec<String> =
+        serde_json::from_slice(&fs::read(dir.join("launch-args.json")).unwrap()).unwrap();
+    assert!(
+        args.windows(2)
+            .any(|pair| pair[0] == "--resume" && pair[1] == session)
+    );
+    let env: Value =
+        serde_json::from_slice(&fs::read(dir.join("launch-env.json")).unwrap()).unwrap();
+    assert_eq!(env["PROFILE_SENTINEL"], "work");
+    let launched_config = Path::new(env["CLAUDE_CONFIG_DIR"].as_str().unwrap());
+    assert_eq!(
+        fs::canonicalize(launched_config).unwrap(),
+        fs::canonicalize(account_config).unwrap()
+    );
+    let copied = launched_config
+        .join("projects")
+        .join(transcript.parent().unwrap().file_name().unwrap())
+        .join(transcript.file_name().unwrap());
+    assert_eq!(fs::read_to_string(copied).unwrap(), transcript_text);
+
+    let tickets = after["tickets"].as_array().unwrap();
+    let accepted = tickets.iter().find(|t| t["full_id"] == active).unwrap();
+    assert_eq!(accepted["status"], "completed");
+    let answered = tickets.iter().find(|t| t["full_id"] == reply).unwrap();
+    assert_eq!(answered["status"], "completed");
+    assert_eq!(answered["reply_to"], question_id);
+    let queried = tickets.iter().find(|t| t["full_id"] == followup).unwrap();
+    assert_eq!(queried["origin"], answered["origin"]);
+    let received = fs::read_to_string(dir.join("received.jsonl")).unwrap();
+    assert!(!received.contains("HOLD_SOUS_TURN"), "{received}");
+    assert!(
+        received.contains("Continue the interrupted work from this conversation."),
+        "{received}"
+    );
+    assert!(received.contains("PRESERVE_UNREAD_REPORT"), "{received}");
+    let answer = received.find("QUEUED_PEER_ANSWER").unwrap();
+    let question = received.find("QUEUED_PEER_QUESTION").unwrap();
+    assert!(answer < question, "{received}");
+    assert!(
+        received.contains(&format!("Answer to your ticket {question_id}")),
+        "{received}"
+    );
+    assert!(
+        received.contains(&format!("--reply-to {followup}")),
+        "{received}"
+    );
+}
+
+#[test]
+fn a_wrong_session_cutover_stops_the_replacement_and_can_recover_on_the_original_account() {
+    recover_from_wrong_session_cutover(&["move", "--cutover", "--", "sous"]);
+}
+
+#[test]
+fn open_resume_restores_the_original_account_after_a_wrong_session_cutover() {
+    recover_from_wrong_session_cutover(&["open", "--resume", "--detach"]);
+}
+
+fn recover_from_wrong_session_cutover(retry: &[&str]) {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {
+            "work": {"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=wrong-session"]}
+        }})
+        .to_string(),
+    );
+    k.open();
+    let before = k.call(&["status", "--full"]);
+    let lead = agent(&before, "sous");
+    let session = lead["session"].as_str().unwrap();
+    let original = "Saved conversation before the account change\n";
+    fs::write(lead["transcript"].as_str().unwrap(), original).unwrap();
+    fs::write(k.home.path().join("hold-sous-turn"), "").unwrap();
+    let active = k.call(&["ticket", "sous", "HOLD_SOUS_TURN"])["ticket"].clone();
+    k.wait(|s| {
+        agent(s, "sous")["busy"] == true
+            && s["tickets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["full_id"] == active && t["status"] == "completed")
+    });
+    let queued = k.call(&["ticket", "sous", "WORK_AFTER_RECOVERY"])["ticket"].clone();
+
+    k.call(&["move", "--cutover", "--account", "work", "--", "sous"]);
+    let failed = k.wait(|s| agent(s, "sous")["cutover"]["phase"] == "failed");
+    let replacement = agent(&failed, "sous");
+    assert_eq!(replacement["session"], session);
+    assert!(replacement["account"].is_null());
+    assert_ne!(replacement["execution"], lead["execution"]);
+    assert_eq!(
+        fs::read_to_string(replacement["transcript"].as_str().unwrap()).unwrap(),
+        original
+    );
+    assert!(
+        failed["tickets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| { t["full_id"] == queued && t["status"] == "queued" })
+    );
+    k.wait(|s| {
+        s["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["agent"]["name"] == "sous" && a["alive"] == false)
+    });
+
+    k.call(retry);
+    let resumed = k.wait(|s| {
+        agent(s, "sous")["ready"] == true
+            && s["tickets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["full_id"] == queued && t["status"] == "completed")
+    });
+    let recovered = agent(&resumed, "sous");
+    assert_eq!(recovered["session"], session);
+    assert!(recovered["account"].is_null());
+    assert!(recovered["cutover"].is_null());
+    assert_ne!(recovered["execution"], replacement["execution"]);
+}
+
+#[test]
 fn a_move_applied_by_another_restart_does_not_relaunch_the_cook_again() {
     let k = Kitchen::new();
     write_global(
@@ -1575,7 +1820,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     assert_eq!(k.call(&["status"])["version"], 8);
     let state_path = k.instance().join("state.json");
     let state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(state["version"], 9);
+    assert_eq!(state["version"], 10);
     let send = |line: &str| {
         let mut stream =
             UnixStream::connect(runtime::socket_path(&k.instance(), "control.sock").unwrap())
@@ -1657,13 +1902,13 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     let saved = fs::read(&state_path).unwrap();
     close_keeping_record(&k);
     let mut state: Value = serde_json::from_slice(&saved).unwrap();
-    state["version"] = json!(10);
+    state["version"] = json!(11);
     fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
     let out = k.command().args(["open", "--detach"]).output().unwrap();
     assert!(!out.status.success());
     let log = fs::read_to_string(k.instance().join("supervisor.log")).unwrap();
     assert!(
-        log.contains("UNSUPPORTED: state file") && log.contains("uses kitchen format version 10"),
+        log.contains("UNSUPPORTED: state file") && log.contains("uses kitchen format version 11"),
         "{log}"
     );
 }
@@ -6315,7 +6560,7 @@ fn release_state_from_version_1_resumes_its_agents_as_auto() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 9);
+    assert_eq!(saved["version"], 10);
 }
 
 fn wait_for_exit(pid: i64) {
@@ -6470,7 +6715,7 @@ fn release_state_from_version_2_resumes_its_agents() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 9);
+    assert_eq!(saved["version"], 10);
 }
 
 #[test]

@@ -4,7 +4,7 @@ use crate::{
     schedule::{self, Schedule},
     session::{Adapter, Backend, Handle, Host, Lifecycle},
     settings::{self, Permissions},
-    state::{Agent, State, Ticket, short},
+    state::{Agent, CutoverPhase, LeadCutover, State, Ticket, short},
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -15,6 +15,8 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+
+const CUTOVER_NOTICE_SENDER: &str = "kitchen-supervisor";
 
 /// Seconds since kitchen posted the agent's Claude ticket, once it has waited unclaimed longer
 /// than `claude::UNCONFIRMED`.
@@ -318,6 +320,7 @@ impl Supervisor {
         if !self.state.agents.get(&r.name).is_some_and(current) {
             return Ok(());
         }
+        let cutover = self.state.agents[&r.name].cutover.is_some();
         let why = if let Some(login) = r.login.take() {
             if !login.is_finished() {
                 r.login = Some(login);
@@ -332,10 +335,36 @@ impl Supervisor {
             self.drain_events()?;
             let a = &self.state.agents[&r.name];
             // A folder deleted during the check is blocked on the next tick, before anything stops.
-            if ready.is_ok() && (a.busy || a.released.is_some() || !a.cwd.is_dir()) {
+            if !cutover && ready.is_ok() && (a.busy || a.released.is_some() || !a.cwd.is_dir()) {
                 return Ok(());
             }
-            fs::create_dir_all(claude::mailbox(&self.home, a))?;
+            let ready = ready.and_then(|()| {
+                if cutover {
+                    let a = &self.state.agents[&r.name];
+                    if !a.cwd.is_dir() {
+                        bail!("its project folder no longer exists");
+                    }
+                    if !claude::can_resume(a) {
+                        bail!("its saved transcript is missing");
+                    }
+                    if let Some(account) = a.cutover.as_ref().and_then(|p| p.account.as_deref()) {
+                        crate::kitchen_json::read(&self.home)?
+                            .account_config_dir(&self.home, account)?;
+                    }
+                }
+                Ok(())
+            });
+            let mailbox =
+                fs::create_dir_all(claude::mailbox(&self.home, &self.state.agents[&r.name]));
+            let ready = if cutover {
+                ready
+                    .and(mailbox.map_err(Into::into))
+                    .and_then(|()| self.begin_lead_stop())
+            } else {
+                mailbox?;
+                ready
+            };
+            let a = &self.state.agents[&r.name];
             match ready.and_then(|()| a.handle.stop(&mut *self.host)) {
                 Ok(()) => {
                     // Until its old Claude exits, the agent is that process to status, open and
@@ -347,20 +376,37 @@ impl Supervisor {
                     self.relaunch = Some(r);
                     return self.save();
                 }
-                Err(e) => cant_restart(&r.name, &e),
+                Err(e) => {
+                    if cutover
+                        && self.state.agents[&r.name]
+                            .cutover
+                            .as_ref()
+                            .is_some_and(|p| p.phase == CutoverPhase::Stopping)
+                        && let Some(process) = r.process.clone()
+                    {
+                        self.state.agents.get_mut(&r.name).unwrap().handle =
+                            Handle::Terminal(process);
+                    }
+                    cant_restart(&r.name, &e)
+                }
             }
         } else {
-            let (process, waited) = (r.process.as_ref().unwrap(), r.since.elapsed());
-            if process.alive() && waited < Duration::from_secs(12) {
+            let process = r.process.as_ref().filter(|p| p.alive());
+            let waited = r.since.elapsed();
+            if let Some(process) = process
+                && waited < Duration::from_secs(12)
+            {
                 if waited >= Duration::from_secs(10) {
                     platform::kill(process.pid);
                 }
                 self.relaunch = Some(r);
                 return Ok(());
             }
-            let pid = process.pid;
-            let resumed = if process.alive() {
-                Err(anyhow::anyhow!("its old Claude (pid {pid}) did not exit"))
+            let resumed = if let Some(process) = process {
+                Err(anyhow::anyhow!(
+                    "its old Claude (pid {}) did not exit",
+                    process.pid
+                ))
             } else {
                 // The relaunch checked the login just before it stopped the session.
                 self.claude.login_checked = true;
@@ -379,6 +425,10 @@ impl Supervisor {
                 Err(e) => restart_failed(&r.name, &e),
             }
         };
+        if cutover {
+            self.fail_lead_cutover(why);
+            return self.save();
+        }
         // One attempt per move: a relaunch that fails blocks the cook instead of retrying.
         if let Some(a) = self.state.agents.get_mut(&r.name) {
             a.moving = false;
@@ -388,6 +438,12 @@ impl Supervisor {
     }
     /// Whether the agent is an idle session from before the delivery mod, waiting to be relaunched.
     fn awaits_relaunch(&self, a: &Agent) -> bool {
+        if let Some(cutover) = &a.cutover {
+            return matches!(
+                cutover.phase,
+                CutoverPhase::Requested | CutoverPhase::Stopping
+            );
+        }
         a.backend == Backend::Claude
             && !a.busy
             && a.released.is_none()
@@ -402,15 +458,40 @@ impl Supervisor {
             .agents
             .values()
             .filter(|a| self.awaits_relaunch(a));
-        let names: Vec<_> = names.map(|a| a.name.clone()).collect();
+        let mut names: Vec<_> = names.map(|a| a.name.clone()).collect();
+        names.sort_by_key(|name| self.state.agents[name].cutover.is_none());
         for name in names {
             // A session that exited has its mailbox retired; it is not this one.
             let a = &self.state.agents[&name];
-            if !a.handle.alive(&mut *self.host) {
+            let alive = a.handle.alive(&mut *self.host);
+            let cutover = a.cutover.as_ref();
+            if let Some(plan) = cutover
+                && (!alive
+                    || (plan.phase == CutoverPhase::Stopping
+                        && matches!(a.handle, Handle::Terminal(_))))
+            {
+                let (execution, process) = (a.execution.clone(), a.handle.process(&*self.host));
+                self.begin_lead_stop()?;
+                self.relaunch = Some(Relaunch {
+                    name,
+                    execution,
+                    process,
+                    login: None,
+                    since: std::time::Instant::now(),
+                    moved: false,
+                });
+                return Ok(None);
+            }
+            if !alive {
                 continue;
             }
             // A launch can't enter a deleted folder, so the session stays until the folder is back.
             if !a.cwd.is_dir() {
+                if cutover.is_some() {
+                    self.fail_lead_cutover("Its project folder no longer exists.".into());
+                    self.save()?;
+                    continue;
+                }
                 if a.blocked.is_none() {
                     let why = format!(
                         "{name}'s Claude started before kitchen's delivery mod, and kitchen left it running because its folder {} no longer exists. Recreate the folder and kitchen restarts it on the mod with its conversation, or run kitchen clock-out {name}.",
@@ -421,19 +502,23 @@ impl Supervisor {
                 continue;
             }
             if !claude::can_resume(a) {
+                if cutover.is_some() {
+                    self.fail_lead_cutover("Its saved transcript is missing.".into());
+                    self.save()?;
+                    continue;
+                }
                 fs::create_dir_all(claude::mailbox(&self.home, a))?;
                 self.state.agents.get_mut(&name).unwrap().moving = false;
                 let e = anyhow::anyhow!("its saved transcript is missing");
                 return Ok(Some((name.clone(), cant_restart(&name, &e))));
             }
             // What a relaunch needs is checked while the original still runs.
-            let process = match &a.handle {
-                Handle::Hosted(h) => self.host.process(h),
-                _ => None,
-            };
+            let process = a.handle.process(&*self.host);
             // The supervisor's own login says nothing about another account's; that launch is
             // checked by starting it.
-            let login: fn() -> Result<()> = if a.moving && a.account.is_some() {
+            let account = cutover.map_or(&a.account, |p| &p.account);
+            let login: fn() -> Result<()> = if (a.moving || cutover.is_some()) && account.is_some()
+            {
                 || Ok(())
             } else {
                 self.login
@@ -531,6 +616,7 @@ impl Supervisor {
             reported_turns: None,
             moving: false,
             carry: false,
+            cutover: None,
             overlay,
             account,
         };
@@ -600,6 +686,9 @@ impl Supervisor {
                 "kitchen move is for Claude cooks; clock {name} out and hire it again on the other account"
             );
         }
+        if a.cutover.is_some() {
+            bail!("the sous already has an account cutover");
+        }
         if a.account == account {
             bail!("{name} already runs on that account");
         }
@@ -626,6 +715,138 @@ impl Supervisor {
         self.save()?;
         Ok(json!({"agent": name, "from": from, "to": account, "message": text}))
     }
+
+    fn cutover_lead(&mut self, name: &str, account: Option<String>) -> Result<Value> {
+        if name != "sous" {
+            bail!("--cutover is for the sous");
+        }
+        self.drain_events()?;
+        let a = self
+            .state
+            .agents
+            .get(name)
+            .context("the sous is not running")?;
+        if a.role != "sous" || a.backend != Backend::Claude {
+            bail!("--cutover requires the real Claude sous");
+        }
+        let failed = a
+            .cutover
+            .as_ref()
+            .filter(|plan| plan.phase == CutoverPhase::Failed);
+        if (a.cutover.is_some() && failed.is_none())
+            || a.moving
+            || a.carry
+            || self.relaunch.as_ref().is_some_and(|r| r.name == name)
+        {
+            bail!("the sous already has a restart or account move pending");
+        }
+        if failed.is_none() && a.account == account {
+            bail!("the sous already runs on that account");
+        }
+        if failed.is_none()
+            && (!a.ready || !a.handle.process(&*self.host).is_some_and(|p| p.alive()))
+        {
+            bail!("the sous is not running a ready Claude session");
+        }
+        // A failed launch may still be exiting. The normal stop-and-wait sequence may finish
+        // stopping it, but a live process without a known identity must never be replaced.
+        if failed.is_some()
+            && a.handle.alive(&mut *self.host)
+            && !a.handle.process(&*self.host).is_some_and(|p| p.alive())
+        {
+            bail!(
+                "cannot identify the failed sous process; stop it from its terminal before trying the cutover again"
+            );
+        }
+        if !a.cwd.is_dir() || !claude::can_resume(a) {
+            bail!("the sous needs its project folder and saved transcript for an account cutover");
+        }
+        if let Some(account) = &account {
+            crate::kitchen_json::read(&self.home)?.account_config_dir(&self.home, account)?;
+        }
+        let from = a.account.clone();
+        let interrupted = failed.is_some_and(|p| p.interrupted);
+        let failed_replacement = failed.is_some_and(|p| p.failed_replacement);
+        let previous = self
+            .state
+            .agents
+            .get_mut(name)
+            .unwrap()
+            .cutover
+            .replace(LeadCutover {
+                account: account.clone(),
+                phase: CutoverPhase::Requested,
+                interrupted,
+                failed_replacement,
+            });
+        if let Err(error) = self.save() {
+            self.state.agents.get_mut(name).unwrap().cutover = previous;
+            return Err(error);
+        }
+        Ok(json!({"agent": name, "from": from, "to": account, "status": "pending"}))
+    }
+
+    fn begin_lead_stop(&mut self) -> Result<()> {
+        let lead = self.state.agents.get_mut("sous").unwrap();
+        let cutover = lead.cutover.as_mut().unwrap();
+        let previous = cutover.clone();
+        cutover.phase = CutoverPhase::Stopping;
+        // A posted but unclaimed ticket has no prompt of its own. Its original queue entry will
+        // go back to waiting after the old process exits.
+        if !cutover.failed_replacement {
+            cutover.interrupted |= lead.prompt.is_some()
+                || lead.released.is_some()
+                || (lead.busy && lead.active.is_none());
+        }
+        if let Err(error) = self.save() {
+            self.state.agents.get_mut("sous").unwrap().cutover = Some(previous);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn fail_lead_cutover(&mut self, mut reason: String) {
+        let lead = self.state.agents.get_mut("sous").unwrap();
+        let plan = lead.cutover.as_mut().unwrap();
+        if plan.phase == CutoverPhase::Requested
+            && !plan.failed_replacement
+            && lead.handle.alive(&mut *self.host)
+            && lead.handle.process(&*self.host).is_some_and(|p| p.alive())
+        {
+            lead.cutover = None;
+            self.state.untracked(
+                "sous",
+                format!("cutover-failed:{}", uuid::Uuid::new_v4()),
+                format!("Kitchen kept the sous on its current account. The account cutover failed before stopping it: {reason}"),
+                "warning",
+            );
+            return;
+        }
+        let checking_replacement = plan.checking_replacement();
+        plan.failed_replacement |= checking_replacement;
+        if checking_replacement && lead.handle.alive(&mut *self.host) {
+            if let Some(process) = lead.handle.process(&*self.host) {
+                if let Err(error) = lead.handle.stop(&mut *self.host) {
+                    reason.push_str(&format!(
+                        " Kitchen could not stop the failed replacement: {error:#}."
+                    ));
+                }
+                // A pane can be gone even when its process is still exiting, including after
+                // a stop error. Keep the exact process on record through an explicit retry.
+                lead.handle = Handle::Terminal(process);
+            } else {
+                reason.push_str(" Kitchen could not identify the failed replacement's process. Stop it from its terminal before retrying.");
+            }
+        }
+        plan.phase = CutoverPhase::Failed;
+        reason.push_str(" After the old process exits, run kitchen open --resume to restore the previous login. Run kitchen move --cutover --account NAME -- sous to choose a named login, or kitchen move --cutover -- sous to use your own login.");
+        lead.blocked = None;
+        lead.ready = false;
+        lead.context = None;
+        lead.startup_deadline = None;
+        self.state.block("sous", "startup".into(), reason);
+    }
+
     /// Copies a moved cook's transcript into its new account's config folder, where `--resume`
     /// looks for it, and points the cook at the copy. Run once the old session has exited, so
     /// nothing more is written to the original. A transcript that is gone is left for the resume
@@ -633,10 +854,16 @@ impl Supervisor {
     fn carry_transcript(&mut self, name: &str) -> Result<()> {
         let a = &self.state.agents[name];
         let Some(transcript) = a.transcript.clone().filter(|t| t.is_file()) else {
+            if a.cutover.is_some() {
+                bail!("the sous's saved transcript is missing");
+            }
             return Ok(());
         };
-        let config = match &a.account {
-            Some(account) => self.home.join("accounts").join(account),
+        let account = a.cutover.as_ref().map_or(&a.account, |p| &p.account);
+        let config = match account {
+            Some(account) => {
+                crate::kitchen_json::read(&self.home)?.account_config_dir(&self.home, account)?
+            }
             None => claude::own_config_dir(),
         };
         let project = transcript.parent().and_then(Path::file_name);
@@ -646,7 +873,10 @@ impl Supervisor {
             .join(transcript.file_name().unwrap_or_default());
         if copy != transcript {
             fs::create_dir_all(copy.parent().unwrap())?;
-            fs::copy(&transcript, &copy)
+            let mut private = tempfile::NamedTempFile::new_in(copy.parent().unwrap())?;
+            std::io::copy(&mut fs::File::open(&transcript)?, &mut private)?;
+            private
+                .persist(&copy)
                 .with_context(|| format!("copy {name}'s conversation to {}", copy.display()))?;
         }
         self.state.agents.get_mut(name).unwrap().transcript = Some(copy);
@@ -654,7 +884,13 @@ impl Supervisor {
     }
     fn resume_agent(&mut self, name: &str, terminal: Option<u32>) -> Result<Value> {
         self.drain_events()?;
-        if self.state.agents[name].carry {
+        let agent = &self.state.agents[name];
+        // A queued relaunch may have observed a dead pane without finding a PID. Check the
+        // saved handle again before launch, including when an operator runs open --resume.
+        if agent.cutover.is_some() && agent.handle.alive(&mut *self.host) {
+            bail!("the sous's previous process has not exited");
+        }
+        if self.state.agents[name].carry || self.state.agents[name].cutover.is_some() {
             self.carry_transcript(name)?;
         }
         let saved = &self.state.agents[name];
@@ -670,6 +906,9 @@ impl Supervisor {
             saved,
         );
         if let Err(error) = reopened {
+            if saved.cutover.is_some() {
+                return Err(error.context("could not resume the sous's saved conversation"));
+            }
             return self.fresh_after_resume_failure(name, terminal, &format!("{error:#}"));
         }
         // Reconnecting may have reconciled the saved turn.
@@ -685,9 +924,26 @@ impl Supervisor {
         // Whichever restart this is, it launches on the account a move chose.
         (a.moving, a.carry) = (false, false);
         a.startup_deadline = Some(crate::pause::now() + 30);
+        if let Some(plan) = &mut a.cutover {
+            a.account = plan.account.clone();
+            a.context = None;
+            a.paused = None;
+            a.released = None;
+            plan.phase = CutoverPhase::AwaitingSession;
+            plan.failed_replacement = false;
+        }
+        // A named account launches through its own login instead of the supervisor's login.
+        let named_cutover = a.cutover.is_some() && a.account.is_some();
+        let login_checked = self.claude.login_checked;
+        self.claude.login_checked |= named_cutover;
         let adapter = adapter(&mut self.claude, &mut self.codex, &mut self.agy, backend);
-        let launch = adapter.launch(&self.home, &a, true)?;
-        if !adapter.turns_outlive_ui() {
+        let launch = adapter.launch(&self.home, &a, true);
+        let turns_outlive_ui = adapter.turns_outlive_ui();
+        if named_cutover {
+            self.claude.login_checked = login_checked;
+        }
+        let launch = launch?;
+        if !turns_outlive_ui {
             if let Some(ticket) = &a.active {
                 self.state.report(
                     ticket,
@@ -704,6 +960,11 @@ impl Supervisor {
             Some(pid) => Handle::Terminal(platform::Process::capture(pid)?),
             None => Handle::Hosted(self.host.start(&launch)?),
         };
+        if a.cutover.is_some() {
+            // The new process has not checked in yet. Keep reporting the previous account until
+            // Claude confirms it reopened the same conversation on the new launch.
+            a.account = old.account.clone();
+        }
         let result = json!({"agent":name,"execution":a.execution,"session":a.session,"resumed":true,"view":a.handle.view(&*self.host),"launch":terminal.map(|_| launch)});
         self.state.agents.insert(name.into(), a);
         if name == "sous" {
@@ -871,6 +1132,15 @@ impl Supervisor {
                 if let Some(a) = self.state.agents.get("sous")
                     && a.handle.alive(&mut *self.host)
                 {
+                    if *resume
+                        && a.cutover
+                            .as_ref()
+                            .is_some_and(|p| p.phase == CutoverPhase::Failed)
+                    {
+                        bail!(
+                            "the sous process from a failed cutover is still running; wait for it to exit or retry with kitchen move --cutover"
+                        );
+                    }
                     if *attach && let Handle::Hosted(h) = &a.handle {
                         let attach = self.host.attach(h)?;
                         return self.opened(json!({"attach":attach,"warnings":warnings}));
@@ -890,9 +1160,35 @@ impl Supervisor {
                         .get("sous")
                         .is_some_and(|a| a.session.is_some())
                 {
-                    let mut result = self.resume_agent("sous", *terminal_pid)?;
+                    let lead = self.state.agents.get_mut("sous").unwrap();
+                    let failed = lead
+                        .cutover
+                        .as_mut()
+                        .filter(|p| p.phase == CutoverPhase::Failed);
+                    let restoring = failed.is_some();
+                    if let Some(plan) = failed {
+                        plan.account.clone_from(&lead.account);
+                    }
+                    let result = self.resume_agent("sous", *terminal_pid);
+                    if let Err(error) = &result
+                        && restoring
+                    {
+                        self.fail_lead_cutover(format!(
+                            "Kitchen could not restore the sous's previous login: {error:#}."
+                        ));
+                        self.save()?;
+                    }
+                    let mut result = result?;
                     result["warnings"] = json!(warnings);
                     return self.opened(result);
+                }
+                if self
+                    .state
+                    .agents
+                    .get("sous")
+                    .is_some_and(|a| a.cutover.is_some())
+                {
+                    bail!("the sous has a saved account cutover; use kitchen open --resume");
                 }
                 let result = self.add(
                     "sous",
@@ -963,7 +1259,14 @@ impl Supervisor {
                     .get(name)
                     .with_context(|| self.unknown_agent(name))?;
 
-                if !matches!(a.handle, Handle::Starting) && !a.handle.alive(&mut *self.host) {
+                let lead_moving = a
+                    .cutover
+                    .as_ref()
+                    .is_some_and(|p| p.phase != CutoverPhase::Failed);
+                if !lead_moving
+                    && !matches!(a.handle, Handle::Starting)
+                    && !a.handle.alive(&mut *self.host)
+                {
                     if name == "sous" {
                         let kitchen = self
                             .home
@@ -1080,6 +1383,12 @@ impl Supervisor {
                         }
                         if let Some(account) = &a.account {
                             row["account"] = json!(account);
+                        }
+                        if a.name == "sous" && a.role == "sous" && a.backend == Backend::Claude {
+                            row["lead_cutover"] = json!({
+                                "account": a.account,
+                                "moving": a.cutover.as_ref().is_some_and(|p| p.phase != CutoverPhase::Failed),
+                            });
                         }
                         if a.permissions != Permissions::Auto {
                             row["permissions"] = json!(a.permissions);
@@ -1241,6 +1550,9 @@ impl Supervisor {
                 }
             }
             Request::Move { name, account } => self.move_agent(name, account.clone()),
+            Request::Cutover { name, account } => self
+                .cutover_lead(name, account.clone())
+                .context("lead cutover refused"),
             Request::ClockOut { name } => {
                 if name == "sous" {
                     bail!("use close to stop the sous");
@@ -1390,14 +1702,57 @@ impl Supervisor {
             self.event(&name, fact);
         }
     }
+
+    fn check_in(&mut self, name: &str) {
+        let a = self.state.agents.get_mut(name).unwrap();
+        if let Some(plan) = &a.cutover {
+            if plan.phase != CutoverPhase::AwaitingMailbox {
+                return;
+            }
+            let plan = a.cutover.take().unwrap();
+            a.account = plan.account;
+            if plan.interrupted {
+                let ticket = Ticket {
+                    id: self.state.ticket_id(),
+                    cook: name.into(),
+                    text: "Your account changed while you were working. Continue the interrupted work from this conversation. Check what already happened before repeating any action.".into(),
+                    status: "queued".into(),
+                    origin: None,
+                    reply_to: None,
+                    from: Some(CUTOVER_NOTICE_SENDER.into()),
+                    notice: true,
+                    queued_at: Some(crate::pause::now()),
+                };
+                self.state.tickets.push(ticket);
+            }
+        }
+        self.state.check_in(name);
+    }
+
     fn event(&mut self, name: &str, kind: Lifecycle<'_>) {
         let Some(a) = self.state.agents.get_mut(name) else {
             return;
         };
+        if a.cutover.as_ref().is_some_and(|p| p.failed_replacement) {
+            return;
+        }
         match kind {
             Lifecycle::Started { session } => {
                 let ready = a.backend != Backend::Claude || claude::mod_ready(&self.home, a);
                 let changed = a.session.as_deref().unwrap_or(&a.execution) != session;
+                if let Some(plan) = &mut a.cutover
+                    && plan.checking_replacement()
+                {
+                    if changed {
+                        self.fail_lead_cutover("Claude started a different conversation. The saved sous conversation and queue were kept.".into());
+                        return;
+                    }
+                    plan.phase = CutoverPhase::AwaitingMailbox;
+                    if ready {
+                        self.check_in(name);
+                    }
+                    return;
+                }
                 a.session = Some(session.into());
                 if changed {
                     a.busy = false;
@@ -1410,7 +1765,7 @@ impl Supervisor {
                     }
                 }
                 if ready {
-                    self.state.check_in(name);
+                    self.check_in(name);
                 }
             }
             Lifecycle::Prompt { prompt, tickets } => {
@@ -1418,6 +1773,14 @@ impl Supervisor {
                 a.busy = true;
                 a.paused = None;
                 a.prompt = prompt.map(String::from);
+                if let Some(plan) = &mut a.cutover
+                    && matches!(
+                        plan.phase,
+                        CutoverPhase::Requested | CutoverPhase::Stopping | CutoverPhase::Failed
+                    )
+                {
+                    plan.interrupted = true;
+                }
                 // A turn starts only once the one before it ended, so a released turn is over.
                 if prompt.is_some() && a.released.is_some() && a.prompt != a.released {
                     a.released = None;
@@ -1440,7 +1803,7 @@ impl Supervisor {
             }
             Lifecycle::UiRead => {
                 if matches!(a.handle, Handle::Hosted(_)) && a.startup_deadline.is_some() {
-                    self.state.check_in(name);
+                    self.check_in(name);
                 }
             }
             Lifecycle::Approval { id, text } => self.state.block(name, id, text),
@@ -1449,6 +1812,16 @@ impl Supervisor {
                 text,
                 silent,
             } => {
+                if let Some(plan) = &mut a.cutover
+                    && matches!(
+                        plan.phase,
+                        CutoverPhase::Requested | CutoverPhase::Stopping | CutoverPhase::Failed
+                    )
+                    && (a.prompt.as_deref() == Some(prompt)
+                        || (!a.busy && a.released.as_deref() == Some(prompt)))
+                {
+                    plan.interrupted = false;
+                }
                 self.state
                     .finish_turn(name, Some(prompt), text, "completed", silent);
             }
@@ -1503,7 +1876,7 @@ impl Supervisor {
             Lifecycle::Context(usage) => a.context = Some(usage),
             Lifecycle::Transcript(path) => a.transcript = Some(path.into()),
             Lifecycle::Checkpoint(turns) => a.reported_turns = Some(turns),
-            Lifecycle::CheckedIn => self.state.check_in(name),
+            Lifecycle::CheckedIn => self.check_in(name),
             // Its queue waits; the report key is the stop's mark, so one stop is reported once.
             Lifecycle::Stopped(Some(mark)) => {
                 let text = format!(
@@ -1661,6 +2034,9 @@ impl Supervisor {
     fn drain_events(&mut self) -> Result<()> {
         let mut filled_context = false;
         for a in self.state.agents.values_mut() {
+            if a.cutover.as_ref().is_some_and(|p| p.failed_replacement) {
+                continue;
+            }
             let adapter = adapter(&mut self.claude, &mut self.codex, &mut self.agy, a.backend);
             if let Some(usage) = adapter.context(&self.home, a) {
                 a.context = Some(usage);
@@ -1897,6 +2273,13 @@ impl Supervisor {
         let changed = !overdue.is_empty();
         for name in overdue {
             let a = self.state.agents.get_mut(&name).unwrap();
+            if a.cutover.is_some() {
+                self.fail_lead_cutover(
+                    "The sous did not check in on the saved conversation after changing accounts."
+                        .into(),
+                );
+                continue;
+            }
             let reason = match a.backend {
                 Backend::Claude if !claude::mailbox(&self.home, a).exists() => match a.released {
                     Some(_) => format!(
@@ -1924,6 +2307,9 @@ impl Supervisor {
             self.last_liveness = Some(std::time::Instant::now());
             for name in &names {
                 let a = &self.state.agents[name];
+                if a.cutover.is_some() {
+                    continue;
+                }
                 // A Claude cook's queued tickets wait for its next execution.
                 let outstanding = self.state.tickets.iter().any(|t| {
                     t.cook == *name
@@ -1978,7 +2364,12 @@ impl Supervisor {
         }
         for name in names {
             let a = self.state.agents[&name].clone();
-            if !a.ready || a.busy || a.active.is_some() || a.paused.is_some() || a.blocked.is_some()
+            if !a.ready
+                || a.busy
+                || a.active.is_some()
+                || a.paused.is_some()
+                || a.blocked.is_some()
+                || a.cutover.is_some()
             {
                 continue;
             }
@@ -1988,13 +2379,25 @@ impl Supervisor {
             {
                 continue;
             }
-            let Some(index) = self
+            let mut pending = self
                 .state
                 .tickets
                 .iter()
-                .position(|t| t.cook == name && t.status == "queued")
-            else {
+                .enumerate()
+                .filter(|(_, t)| t.cook == name && t.status == "queued");
+            let Some((first, ticket)) = pending.next() else {
                 continue;
+            };
+            // Resume the interrupted lead turn before opening another ticket. The history stays
+            // append-only so status cursors continue to name the same records.
+            let is_continuation =
+                |t: &Ticket| t.notice && t.from.as_deref() == Some(CUTOVER_NOTICE_SENDER);
+            let index = if name == "sous" && !is_continuation(ticket) {
+                pending
+                    .find(|(_, t)| is_continuation(t))
+                    .map_or(first, |(i, _)| i)
+            } else {
+                first
             };
             let t = self.state.tickets[index].clone();
             self.state.tickets[index].status = "delivering".into();
@@ -2030,7 +2433,7 @@ impl Supervisor {
         let Some(sous) = self.state.agents.get("sous").cloned() else {
             return Ok(());
         };
-        if !sous.ready {
+        if !sous.ready || sous.cutover.is_some() {
             return Ok(());
         }
         for index in 0..self.state.reports.len() {

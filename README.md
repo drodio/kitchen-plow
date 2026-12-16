@@ -289,8 +289,18 @@ Accounts are for Claude cooks; a hire with `--account` and another backend is re
 `kitchen move eng --account work` moves a running Claude cook to another account, for example when its account reaches
 a plan limit. Once its current turn ends, kitchen stops the cook, copies its conversation into the new account's
 configuration folder and relaunches it there with `--resume`; a cook paused on a limit moves at once and its pause is cleared.
-Without `--account` the cook moves back to your own login. A launcher that points `CLAUDE_CONFIG_DIR` somewhere else
-keeps the copy out of Claude's sight, so moving a cook to that account can't resume its conversation. Codex cooks can't move; clock one out and hire it again.
+Without `--account` the cook moves back to your own login. If an account launcher sets its own `CLAUDE_CONFIG_DIR`,
+set the account's `config_dir` in global `kitchen.json` to that same existing absolute path so Kitchen can put the
+conversation where Claude resumes it. Codex cooks can't move; clock one out and hire it again.
+
+`kitchen move --cutover --account work -- sous` changes the sous account immediately, interrupting its current turn.
+Kitchen resumes the saved conversation and asks the sous to continue the interrupted work from it. Tickets waiting to
+be delivered and unread reports stay with the sous. To return to your own login, run `kitchen move --cutover -- sous`.
+The sous's `lead_cutover` status shows its effective account and whether a move is in progress. That account changes
+once Claude checks in on the saved conversation. If the cutover fails before stopping the original sous, it keeps
+working on its current login. If a replacement cannot resume, Kitchen keeps the conversation and queue, stops
+the failed replacement, and shows the startup error in status. Run `kitchen open --resume` after it exits to restore
+the previous login, or use `kitchen move --cutover` to retry the change or select another login.
 
 ## Code review
 

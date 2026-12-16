@@ -32,7 +32,8 @@ pub const VERSION: u64 = 8;
 /// build does.
 /// Version 9 adds each cook's `account`; a version 8 binary would drop it on save and resume the
 /// cook under the default login.
-pub const STATE_VERSION: u64 = 9;
+/// Version 10 saves pending lead account cutovers, which must survive a supervisor restart.
+pub const STATE_VERSION: u64 = 10;
 /// One control-socket request. Variant and field names are the wire format; old clients send them
 /// without `version`, so fields they never sent need a default.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -74,6 +75,12 @@ pub enum Request {
     /// Relaunch a Claude cook under another kitchen.json account (none: the user's own login),
     /// resuming its conversation once its current turn has ended.
     Move {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+    },
+    /// Relaunch the lead on another account without waiting for its current turn.
+    Cutover {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<String>,
