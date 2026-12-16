@@ -477,6 +477,9 @@ pub struct Runtime {
     /// Facts found while reconnecting, held until the next poll hands them to the supervisor,
     /// each with the execution it was found for.
     pending: Vec<(String, (String, Lifecycle<'static>))>,
+    /// A test runtime talks to a mock server, so no Codex install or sign-in is needed.
+    #[cfg(test)]
+    mocked: bool,
 }
 impl Runtime {
     #[cfg(test)]
@@ -485,7 +488,15 @@ impl Runtime {
             client: Some(Client::connect_at(path).unwrap()),
             last_connect: None,
             pending: Vec::new(),
+            mocked: true,
         }
+    }
+    fn check_login(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.mocked {
+            return Ok(());
+        }
+        check_login()
     }
 
     pub fn client(&mut self) -> Result<&mut Client> {
@@ -788,7 +799,7 @@ impl Adapter for Runtime {
         if agent.name == "sous" {
             bail!("the sous must use Claude");
         }
-        check_login()?;
+        self.check_login()?;
         if agent.overlay.is_null() {
             agent.overlay = overlay(home)?;
         }

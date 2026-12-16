@@ -246,6 +246,7 @@ fn status_since_and_tickets_narrow_a_full_status() {
         .as_str()
         .unwrap()
         .to_owned();
+    k.call(&["hire", "flash"]);
     let changed = k.call(&["status", "--full", "--since", cursor]);
     let ids: Vec<_> = changed["tickets"]
         .as_array()
@@ -257,6 +258,8 @@ fn status_since_and_tickets_narrow_a_full_status() {
     assert!(agent(&changed, "sous")["ready"] == true);
     let named = k.call(&["status", "--full", "--tickets", &id]);
     assert_eq!(named["tickets"][0]["id"], json!(id));
+    assert_eq!(changed["lifecycle"][0]["agent"], "flash");
+    assert_eq!(named["lifecycle"], json!([]));
     assert!(changed["schedules"].is_array() && named["schedules"].is_array());
     for args in [
         &["status", "--since", cursor][..],
@@ -266,6 +269,28 @@ fn status_since_and_tickets_narrow_a_full_status() {
         let out = k.command().args(args).output().unwrap();
         assert!(!out.status.success() && out.stdout.is_empty(), "{args:?}");
     }
+}
+
+#[test]
+fn a_state_save_that_fails_stops_the_supervisor_instead_of_serving_unsaved_changes() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "flash"]);
+    let state = k.instance().join("state.json");
+    let saved = fs::read(&state).unwrap();
+    // A directory in its place makes the rename that saves state fail.
+    fs::remove_file(&state).unwrap();
+    fs::create_dir_all(state.join("in-the-way")).unwrap();
+    let out = k.command().args(["clock-out", "flash"]).output().unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("could not save the kitchen's state"),
+        "{stderr}"
+    );
+    k.wait_for_supervisor_exit();
+    fs::remove_dir_all(&state).unwrap();
+    fs::write(&state, saved).unwrap();
 }
 
 #[test]
