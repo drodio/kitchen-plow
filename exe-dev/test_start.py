@@ -25,7 +25,7 @@ class Start(unittest.TestCase):
         (home / "work").mkdir(parents=True)
         (home / "work/.kitchen.json").write_text("{}")
         # The folder any kitchen command made before sign-in, holding no kitchen.
-        (home / ".kitchen/kitchens").mkdir(parents=True)
+        (home / ".plow/kitchen/kitchens").mkdir(parents=True)
         bin_.mkdir()
         log, sleeps = root / "kitchen.log", root / "sleeps"
         log.touch()
