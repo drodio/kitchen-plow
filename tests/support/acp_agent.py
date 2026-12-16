@@ -7,16 +7,20 @@ One JSON-RPC message per line. Prompts decide what the agent does:
   "exit"    closes stdout mid-turn
   "error"   answers the prompt with a JSON-RPC error
   "junk"    writes a non-JSON line and a non-UTF-8 line, then echoes
+  "stray"   writes a JSON log line carrying the prompt's id, then echoes
+  "env"     says the names of its environment variables, space-separated
   anything else is echoed back as one agent_message_chunk, then "end_turn"
 
 FAKE_ACP_PROVIDER=1 advertises a provider auth method next to the terminal setup one.
 FAKE_ACP_ASK=1 makes session/new first ask the client to read a file, and wait for the answer.
+Resuming the session "slow" replays its history, then waits half a second before answering.
 FAKE_ACP_LOG names a file that gets every message received, one per line.
 """
 
 import json
 import os
 import sys
+import time
 
 log = open(os.environ["FAKE_ACP_LOG"], "a") if os.environ.get("FAKE_ACP_LOG") else None
 pending = []
@@ -86,6 +90,11 @@ def prompt(rid, params):
     if text == "error":
         send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "boom"}})
         return NO_REPLY
+    if text == "env":
+        say(session, " ".join(sorted(os.environ)))
+        return {"stopReason": "end_turn"}
+    if text == "stray":
+        send({"id": rid, "message": "working"})
     if text == "junk":
         sys.stdout.write("not json\n")
         sys.stdout.flush()
@@ -113,6 +122,8 @@ def handle(message):
         return {"sessionId": "sess-1"}
     if method == "session/resume":
         say(params["sessionId"], "earlier reply")
+        if params["sessionId"] == "slow":
+            time.sleep(0.5)
         return {}
     if method == "session/prompt":
         return prompt(rid, params)

@@ -7,11 +7,11 @@
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -61,29 +61,26 @@ pub struct Client {
     /// Messages read while waiting for a response, for the next `poll`.
     held: VecDeque<Value>,
     next_id: u64,
-    prompts: HashSet<u64>,
+    /// Open prompts by request id, with their session.
+    prompts: HashMap<u64, String>,
+    /// Sessions whose turn was cancelled and hasn't ended yet.
+    cancelling: HashSet<String>,
+    /// A `session/resume` still unanswered (its id, its session): updates for the session are
+    /// history until the answer comes, even one that comes after `resume_session` gave up.
+    replay: Option<(u64, String)>,
     permission: Permission,
     closed: bool,
 }
 
 impl Client {
-    pub fn spawn(
-        program: &Path,
-        args: &[&str],
-        cwd: &Path,
-        env: &[(&str, &str)],
-        stderr: Stdio,
-        permission: Permission,
-    ) -> Result<Client> {
-        let mut child = Command::new(program)
-            .args(args)
-            .current_dir(cwd)
-            .envs(env.iter().copied())
+    /// Start `command` with its stdin and stdout piped to the client. Its arguments, working
+    /// folder, environment and stderr are the caller's to set.
+    pub fn spawn(mut command: Command, permission: Permission) -> Result<Client> {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(stderr)
             .spawn()
-            .with_context(|| format!("start {}", program.display()))?;
+            .with_context(|| format!("start {}", Path::new(command.get_program()).display()))?;
         let stdin = child.stdin.take().context("agent stdin")?;
         let stdout = child.stdout.take().context("agent stdout")?;
         let (tx, incoming) = mpsc::channel();
@@ -98,6 +95,7 @@ impl Client {
                 }
                 // A line that isn't JSON-RPC (or isn't UTF-8) is the agent's bug, not a message.
                 if let Ok(message) = serde_json::from_slice::<Value>(&line)
+                    && message["jsonrpc"] == "2.0"
                     && tx.send(message).is_err()
                 {
                     break;
@@ -110,7 +108,9 @@ impl Client {
             incoming,
             held: VecDeque::new(),
             next_id: 0,
-            prompts: HashSet::new(),
+            prompts: HashMap::new(),
+            cancelling: HashSet::new(),
+            replay: None,
             permission,
             closed: false,
         })
@@ -157,18 +157,13 @@ impl Client {
     /// before the answer is history. It is dropped: it was reported when it happened.
     pub fn resume_session(&mut self, session: &str, cwd: &Path, wait: Duration) -> Result<()> {
         let cwd = cwd.to_str().context("the working folder isn't UTF-8")?;
-        let before = self.held.len();
-        self.request(
-            "session/resume",
+        let method = "session/resume";
+        let id = self.send_request(
+            method,
             json!({"sessionId": session, "cwd": cwd, "mcpServers": []}),
-            wait,
         )?;
-        let mut index = 0;
-        self.held.retain(|message| {
-            index += 1;
-            index <= before || !is_update_for(message, session)
-        });
-        Ok(())
+        self.replay = Some((id, session.to_string()));
+        self.response(id, method, wait).map(drop)
     }
 
     /// Start a turn; its end arrives from `poll` as `Finished` or `Failed` with this id.
@@ -180,12 +175,14 @@ impl Client {
             "session/prompt",
             json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]}),
         )?;
-        self.prompts.insert(id);
+        self.prompts.insert(id, session.to_string());
         Ok(id)
     }
 
-    /// Ask the agent to stop the running turn; the prompt then finishes as `Cancelled`.
+    /// Ask the agent to stop the running turn; the prompt then finishes as `Cancelled`. Until
+    /// it does, the agent's permission requests for `session` are answered `cancelled`.
     pub fn cancel(&mut self, session: &str) -> Result<()> {
+        self.cancelling.insert(session.to_string());
         self.write(&json!({
             "jsonrpc": "2.0",
             "method": "session/cancel",
@@ -202,29 +199,17 @@ impl Client {
         }
         let deadline = Instant::now() + wait;
         while !self.closed {
-            let message = if events.is_empty() {
-                match self
-                    .incoming
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                {
-                    Ok(message) => message,
-                    Err(RecvTimeoutError::Timeout) => break,
-                    Err(RecvTimeoutError::Disconnected) => {
-                        events.extend(self.close());
-                        break;
-                    }
-                }
+            // Once there is something to return, take only what has already arrived.
+            let timeout = if events.is_empty() {
+                deadline.saturating_duration_since(Instant::now())
             } else {
-                match self.incoming.try_recv() {
-                    Ok(message) => message,
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        events.extend(self.close());
-                        break;
-                    }
-                }
+                Duration::ZERO
             };
-            events.extend(self.handle(message));
+            match self.incoming.recv_timeout(timeout) {
+                Ok(message) => events.extend(self.handle(message)),
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => events.extend(self.close()),
+            }
         }
         events
     }
@@ -237,7 +222,8 @@ impl Client {
 
     fn close(&mut self) -> Vec<Event> {
         self.closed = true;
-        let mut open: Vec<u64> = self.prompts.drain().collect();
+        self.cancelling.clear();
+        let mut open: Vec<u64> = self.prompts.drain().map(|(id, _)| id).collect();
         open.sort_unstable();
         open.into_iter()
             .map(|prompt| Event::Failed {
@@ -251,6 +237,9 @@ impl Client {
     fn handle(&mut self, message: Value) -> Option<Event> {
         match message["method"].as_str() {
             Some("session/update") => {
+                if self.is_replay(&message) {
+                    return None;
+                }
                 let params = &message["params"];
                 let update = &params["update"];
                 if update["sessionUpdate"] != "agent_message_chunk"
@@ -264,7 +253,13 @@ impl Client {
                 })
             }
             Some("session/request_permission") => {
-                let outcome = permission_outcome(self.permission, &message["params"]["options"]);
+                let params = &message["params"];
+                let outcome = match params["sessionId"].as_str() {
+                    Some(session) if self.cancelling.contains(session) => {
+                        json!({"outcome": "cancelled"})
+                    }
+                    _ => permission_outcome(self.permission, &params["options"]),
+                };
                 let _ = self.write(&json!({
                     "jsonrpc": "2.0",
                     "id": message["id"],
@@ -285,10 +280,16 @@ impl Client {
                 None
             }
             None => {
-                let id = message["id"].as_u64()?;
-                if !self.prompts.remove(&id) {
-                    return None;
+                let id = response_id(&message)?;
+                if self
+                    .replay
+                    .as_ref()
+                    .is_some_and(|(replay, _)| *replay == id)
+                {
+                    self.replay = None;
                 }
+                let session = self.prompts.remove(&id)?;
+                self.cancelling.remove(&session);
                 if let Some(error) = message.get("error") {
                     return Some(Event::Failed {
                         prompt: id,
@@ -308,6 +309,11 @@ impl Client {
 
     fn request(&mut self, method: &str, params: Value, wait: Duration) -> Result<Value> {
         let id = self.send_request(method, params)?;
+        self.response(id, method, wait)
+    }
+
+    /// Wait for the answer to request `id`, answering the agent's own requests meanwhile.
+    fn response(&mut self, id: u64, method: &str, wait: Duration) -> Result<Value> {
         let deadline = Instant::now() + wait;
         loop {
             let message = match self
@@ -320,7 +326,14 @@ impl Client {
                     bail!("the agent closed the connection before answering {method}")
                 }
             };
-            if message["method"].is_null() && message["id"].as_u64() == Some(id) {
+            if response_id(&message) == Some(id) {
+                if self
+                    .replay
+                    .as_ref()
+                    .is_some_and(|(replay, _)| *replay == id)
+                {
+                    self.replay = None;
+                }
                 if let Some(error) = message.get("error") {
                     let message = error["message"].as_str().unwrap_or("error");
                     bail!("{method} failed: {message}");
@@ -328,14 +341,19 @@ impl Client {
                 return Ok(message["result"].clone());
             }
             // The agent may wait on its own request before answering: answer those now. For a
-            // request, `handle` only writes the answer; it neither yields an event nor touches
-            // `held`, which `resume_session` relies on.
+            // request, `handle` only writes the answer and yields no event.
             if message["method"].is_string() && !message["id"].is_null() {
                 self.handle(message);
-            } else {
+            } else if !self.is_replay(&message) {
                 self.held.push_back(message);
             }
         }
+    }
+
+    fn is_replay(&self, message: &Value) -> bool {
+        self.replay.as_ref().is_some_and(|(_, session)| {
+            message["method"] == "session/update" && message["params"]["sessionId"] == *session
+        })
     }
 
     fn send_request(&mut self, method: &str, params: Value) -> Result<u64> {
@@ -361,8 +379,12 @@ impl Drop for Client {
     }
 }
 
-fn is_update_for(message: &Value, session: &str) -> bool {
-    message["method"] == "session/update" && message["params"]["sessionId"] == session
+/// The id of a response: a message with no method that carries a result or an error.
+fn response_id(message: &Value) -> Option<u64> {
+    if !message["method"].is_null() || (message["result"].is_null() && message["error"].is_null()) {
+        return None;
+    }
+    message["id"].as_u64()
 }
 
 /// The option matching `permission`, or `cancelled` when the agent offers none.
@@ -405,20 +427,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("received.jsonl");
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/acp_agent.py");
-        let log_str = log.to_str().unwrap().to_string();
-        let client = Client::spawn(
-            Path::new("python3"),
-            &[script],
-            dir.path(),
-            &[
-                ("FAKE_ACP_LOG", log_str.as_str()),
-                ("FAKE_ACP_PROVIDER", if provider { "1" } else { "0" }),
-                ("FAKE_ACP_ASK", if ask { "1" } else { "0" }),
-            ],
-            Stdio::inherit(),
-            permission,
-        )
-        .unwrap();
+        let mut command = Command::new("python3");
+        // Nothing from the shell running the tests reaches the fake but the tools on its PATH.
+        command
+            .arg(script)
+            .current_dir(dir.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("FAKE_ACP_LOG", &log)
+            .env("FAKE_ACP_PROVIDER", if provider { "1" } else { "0" })
+            .env("FAKE_ACP_ASK", if ask { "1" } else { "0" });
+        let client = Client::spawn(command, permission).unwrap();
         Fake {
             client,
             log,
@@ -450,6 +469,22 @@ mod tests {
             .collect()
     }
 
+    /// Prompts `input` and expects it echoed back, then the turn's end.
+    fn assert_echo(client: &mut Client, session: &str, input: &str) {
+        let id = client.prompt(session, input).unwrap();
+        let events = until(client, |e| matches!(e, Event::Finished { .. }));
+        assert_eq!(
+            events,
+            [
+                text(session, &format!("echo: {input}")),
+                Event::Finished {
+                    prompt: id,
+                    stop: Stop::EndTurn
+                }
+            ]
+        );
+    }
+
     fn text(session: &str, text: &str) -> Event {
         Event::Text {
             session: session.into(),
@@ -470,18 +505,8 @@ mod tests {
             }
         );
         let session = f.client.new_session(f._dir.path(), WAIT).unwrap();
-        let id = f.client.prompt(&session, "hello").unwrap();
-        let events = until(&mut f.client, |e| matches!(e, Event::Finished { .. }));
-        assert_eq!(
-            events,
-            [
-                text("sess-1", "echo: hello"),
-                Event::Finished {
-                    prompt: id,
-                    stop: Stop::EndTurn
-                }
-            ]
-        );
+        assert_eq!(session, "sess-1");
+        assert_echo(&mut f.client, &session, "hello");
         let sent = received(&f.log);
         let prompt = sent
             .iter()
@@ -582,18 +607,7 @@ mod tests {
                 message: "boom".into()
             }]
         );
-        let id = f.client.prompt(&session, "junk").unwrap();
-        let events = until(&mut f.client, |e| matches!(e, Event::Finished { .. }));
-        assert_eq!(
-            events,
-            [
-                text("sess-1", "echo: junk"),
-                Event::Finished {
-                    prompt: id,
-                    stop: Stop::EndTurn
-                }
-            ]
-        );
+        assert_echo(&mut f.client, &session, "junk");
     }
 
     #[test]
@@ -642,22 +656,64 @@ mod tests {
         f.client
             .resume_session("sess-1", f._dir.path(), WAIT)
             .unwrap();
-        let id = f.client.prompt("sess-1", "again").unwrap();
-        let events = until(&mut f.client, |e| matches!(e, Event::Finished { .. }));
-        assert_eq!(
-            events,
-            [
-                text("sess-1", "echo: again"),
-                Event::Finished {
-                    prompt: id,
-                    stop: Stop::EndTurn
-                }
-            ]
-        );
+        assert_echo(&mut f.client, "sess-1", "again");
         let sent = received(&f.log);
         assert!(
             sent.iter()
                 .any(|m| m["method"] == "session/resume" && m["params"]["sessionId"] == "sess-1")
         );
+    }
+
+    #[test]
+    fn the_agent_gets_only_path_and_what_the_caller_passes() {
+        let mut f = fake(true, Permission::AllowOnce);
+        f.client.initialize(WAIT).unwrap();
+        let session = f.client.new_session(f._dir.path(), WAIT).unwrap();
+        f.client.prompt(&session, "env").unwrap();
+        let events = until(&mut f.client, |e| matches!(e, Event::Finished { .. }));
+        let Event::Text { text, .. } = &events[0] else {
+            panic!("{events:?}")
+        };
+        // Python and macOS add the last two to every process they start.
+        let allowed = ["PATH", "LC_CTYPE", "__CF_USER_TEXT_ENCODING"];
+        let leaked: Vec<&str> = text
+            .split(' ')
+            .filter(|name| !name.starts_with("FAKE_ACP_") && !allowed.contains(name))
+            .collect();
+        assert!(leaked.is_empty(), "inherited {leaked:?}");
+    }
+
+    #[test]
+    fn a_permission_asked_after_cancel_is_answered_cancelled() {
+        let mut f = fake(true, Permission::AllowOnce);
+        f.client.initialize(WAIT).unwrap();
+        let session = f.client.new_session(f._dir.path(), WAIT).unwrap();
+        f.client.prompt(&session, "edit").unwrap();
+        f.client.cancel(&session).unwrap();
+        let events = until(&mut f.client, |e| matches!(e, Event::Finished { .. }));
+        assert_eq!(events[0], text("sess-1", "picked cancelled"));
+        f.client.prompt(&session, "edit").unwrap();
+        let events = until(&mut f.client, |e| matches!(e, Event::Finished { .. }));
+        assert_eq!(events[0], text("sess-1", "picked allow"), "the next turn");
+    }
+
+    #[test]
+    fn history_replayed_after_a_resume_times_out_is_still_dropped() {
+        let mut f = fake(true, Permission::AllowOnce);
+        f.client.initialize(WAIT).unwrap();
+        assert!(
+            f.client
+                .resume_session("slow", f._dir.path(), Duration::from_millis(100))
+                .is_err()
+        );
+        assert_echo(&mut f.client, "slow", "again");
+    }
+
+    #[test]
+    fn a_json_line_that_isnt_a_response_leaves_the_prompt_open() {
+        let mut f = fake(true, Permission::AllowOnce);
+        f.client.initialize(WAIT).unwrap();
+        let session = f.client.new_session(f._dir.path(), WAIT).unwrap();
+        assert_echo(&mut f.client, &session, "stray");
     }
 }
