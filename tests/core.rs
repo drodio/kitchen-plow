@@ -6256,7 +6256,7 @@ fn commands_without_a_kitchen_leave_no_kitchen_folders() {
     }
     let out = k.run_at_root(Path::new(""), &["open", "--detach"]);
     assert!(String::from_utf8_lossy(&out.stderr).contains(
-        "KITCHEN_HOME is set but empty. Set it to the kitchen root or unset it to use ~/.kitchen."
+        "KITCHEN_HOME is set but empty. Set it to the kitchen root or unset it to use the default root."
     ));
     assert_eq!(fs::read_dir(&k.cwd).unwrap().count(), 0);
     assert!(!root.exists());
@@ -6264,6 +6264,66 @@ fn commands_without_a_kitchen_leave_no_kitchen_folders() {
     assert!(!run(&["status"]).status.success());
     assert!(run(&["ls"]).status.success());
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+}
+
+/// Without KITCHEN_HOME the kitchen root is ~/.kitchen when anything is there and ~/.plow/kitchen
+/// otherwise; KITCHEN_HOME wins over both. Nothing is made where the root is not, and a
+/// ~/.kitchen that leads nowhere is an error.
+#[test]
+fn the_default_kitchen_root_is_an_existing_dot_kitchen_or_else_plow_kitchen() {
+    let default = |k: &Kitchen| {
+        let mut c = k.command();
+        c.env_remove("KITCHEN_HOME");
+        c
+    };
+    // open NAME outside a checkout makes the kitchen root, then stops.
+    let make_root = |c: &mut Command| {
+        let out = c.args(["open", "gui", "--detach"]).output().unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains("needs a git work tree"), "{error}");
+    };
+    // A file in place of the root shows which root a command reads.
+    let reads = |k: &Kitchen, root: &Path| {
+        fs::write(root, "").unwrap();
+        let out = default(k).arg("status").output().unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        let said = format!("The kitchen root {} is not a folder.", root.display());
+        assert!(error.contains(&said), "{error}");
+    };
+
+    let k = Kitchen::new();
+    let (old, new) = (
+        k.home.path().join(".kitchen"),
+        k.home.path().join(".plow/kitchen"),
+    );
+    make_root(&mut default(&k));
+    assert!(new.is_dir());
+    assert!(!old.exists());
+    fs::remove_dir(&new).unwrap();
+    reads(&k, &new);
+    std::os::unix::fs::symlink(k.home.path().join("gone"), &old).unwrap();
+    let out = default(&k).arg("ls").output().unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        error.contains(&format!("cannot read {}", old.display())),
+        "{error}"
+    );
+
+    let k = Kitchen::new();
+    let (old, plow) = (k.home.path().join(".kitchen"), k.home.path().join(".plow"));
+    fs::create_dir(&old).unwrap();
+    fs::write(old.join("config.toml"), "").unwrap();
+    make_root(&mut default(&k));
+    assert!(!plow.exists());
+    fs::remove_file(old.join("config.toml")).unwrap();
+    let set = k.home.path().join("set root");
+    make_root(k.command().env("KITCHEN_HOME", &set));
+    assert!(set.is_dir());
+    assert!(!plow.exists());
+    fs::remove_dir(&old).unwrap();
+    reads(&k, &old);
+    assert!(!plow.exists());
 }
 
 /// A kitchen root that exists but is not a folder, or that lies below a file, is refused before

@@ -211,13 +211,14 @@ enum ScheduleAction {
 /// The kitchen root, made by `create` when missing. Without `create` a missing root is returned
 /// as is, and a command finds no kitchen in it.
 fn home(create: bool) -> Result<PathBuf> {
-    let p = env::var_os("KITCHEN_HOME")
-        .map(PathBuf::from)
-        .unwrap_or(PathBuf::from(env::var_os("HOME").context("HOME is not set")?).join(".kitchen"));
+    let p = match env::var_os("KITCHEN_HOME") {
+        Some(p) => PathBuf::from(p),
+        None => default_home()?,
+    };
     // An empty root would put kitchens in whatever folder a command runs in.
     if p.as_os_str().is_empty() {
         bail!(
-            "KITCHEN_HOME is set but empty. Set it to the kitchen root or unset it to use ~/.kitchen."
+            "KITCHEN_HOME is set but empty. Set it to the kitchen root or unset it to use the default root."
         );
     }
     let exists = p
@@ -230,9 +231,27 @@ fn home(create: bool) -> Result<PathBuf> {
         if !create {
             return Ok(p);
         }
-        fs::create_dir_all(&p)?;
+        fs::create_dir_all(&p)
+            .with_context(|| format!("cannot create the kitchen root {}", p.display()))?;
     }
     Ok(fs::canonicalize(p)?)
+}
+/// `~/.kitchen` while it exists, so an install keeps its kitchens; `~/.plow/kitchen` otherwise.
+fn default_home() -> Result<PathBuf> {
+    let user = PathBuf::from(env::var_os("HOME").context("HOME is not set")?);
+    if user.as_os_str().is_empty() {
+        bail!("HOME is set but empty. Set it, or set KITCHEN_HOME to the kitchen root.");
+    }
+    let old = user.join(".kitchen");
+    // Only an absent entry gives the new root. A file there is refused later, and a broken link
+    // or one that cannot be read here.
+    if let Err(e) = old.symlink_metadata()
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
+        return Ok(user.join(".plow/kitchen"));
+    }
+    fs::canonicalize(&old).with_context(|| format!("cannot read {}", old.display()))?;
+    Ok(old)
 }
 fn ensure_supervisor(home: &std::path::Path, exe: &std::path::Path) -> Result<()> {
     crate::runtime::socket_path(home, "control.sock")?;

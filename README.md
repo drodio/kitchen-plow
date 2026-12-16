@@ -136,7 +136,7 @@ rex.set("resume.trust.kitchen", {
 
 Agents run in tmux by default. To run a kitchen's agents as tabs of a [Rex](https://www.superlogical.com/rex/docs)
 session instead, with no tmux involved, put `host = "rex"` in the project's `.kitchen/config.toml` (or in
-`~/.kitchen/config.toml` for every kitchen) before opening it. Rex tabs are grouped in a session named `kitchen NAME`.
+the kitchen root's `config.toml` for every kitchen) before opening it. Rex tabs are grouped in a session named `kitchen NAME`.
 Use `kitchen attach NAME` to select a hosted agent's tab in the Rex app on this Mac.
 The Rex app must be running; tmux isn't needed. `kitchen open --detach` starts the sous as a tab of that session,
 while plain `kitchen open` keeps the sous in your current terminal and opens only cooks in Rex.
@@ -146,12 +146,13 @@ them.
 
 ## Where things live
 
-Kitchen keeps its state in `~/.kitchen`; set `KITCHEN_HOME` to use another folder. Each kitchen has **notes**, which
+Kitchen keeps its state in the **kitchen root**: `$KITCHEN_HOME` when set, else `~/.kitchen` when it exists, else
+`~/.plow/kitchen`, made on first use. Kitchen never moves an existing `~/.kitchen`. Each kitchen has **notes**, which
 are deleted on close, and every worktree of a repository shares one **wiki**, which close keeps. Cooks find them in
 `$KITCHEN_NOTES` and `$KITCHEN_WIKI`.
 
 By default, agents keep their permission checks: Claude runs in auto mode, and Codex in its sandbox with approvals.
-To turn them off, put `permissions = "yolo"` in `~/.kitchen/config.toml` or in a project's `.kitchen/config.toml`.
+To turn them off, put `permissions = "yolo"` in the kitchen root's `config.toml` or in a project's `.kitchen/config.toml`.
 A change applies to agents that start after it: a new kitchen's sous, newly hired cooks, and agents that
 `kitchen open --resume` restarts. Agents already running keep the setting they started with; to apply it to them, run
 `kitchen suspend`, then `kitchen open --resume`. `kitchen config` shows which file set it, and `kitchen status` shows
@@ -161,7 +162,7 @@ any agent set to `yolo`.
 
 Every cook's prompt starts with how to work with the sous and report; the built-in `bare` role is that alone, for
 strong models. A custom role adds your own text to it. Put it in `$KITCHEN_WIKI/roles/NAME.md` for this repository's
-kitchens or `$KITCHEN_HOME/roles/NAME.md` (by default `~/.kitchen/roles`) for all of them (the wiki's wins on a name
+kitchens or `roles/NAME.md` in the kitchen root for all of them (the wiki's wins on a name
 clash), then `kitchen hire cook --role NAME`:
 
 ```markdown
@@ -222,7 +223,7 @@ Claude agent's Bash call may take an explicit timeout of up to an hour (the defa
 `settings.env` can change it.
 
 For something every kitchen's agents get, such as a plugin for every sous, put a file of the same format at
-`kitchen.json` in the kitchen root (`~/.kitchen/kitchen.json`, or `$KITCHEN_HOME/kitchen.json`). Each agent gets the
+`kitchen.json` in the kitchen root. Each agent gets the
 folder's `.kitchen.json` laid over it: settings and Codex `config` merge key by key with the folder's value winning
 (lists keep the entries of both), and plugin folders add up. A Codex variable, whether set in `env` or in `config`'s
 `shell_environment_policy.set` under any spelling, takes the folder's value when both files set it. A server the folder names,
@@ -234,7 +235,7 @@ kitchens on the new build; after installing another way, `kitchen update --resta
 Every kitchen's agents get the global file's servers and plugins, so kitchen refuses it unless it is a regular file
 at that path, not a symlink, that you own and whose mode gives group and others no access: create it owner-only (`touch` it, then `chmod 600` it) before you
 put credentials in it. Kitchen doesn't read macOS ACLs. On macOS, check the global file for ACL entries with
-`ls -le "${KITCHEN_HOME:-$HOME/.kitchen}/kitchen.json"`. Keep every global plugin folder, relative or absolute, its
+`ls -le` on that path. Keep every global plugin folder, relative or absolute, its
 contents and any symlink targets where no other account can write. The global file's `pluginDirs` are relative to the
 kitchen root, so kitchen refuses relative ones unless you own the root and its mode gives group and others no write
 access; on a root others can write, give absolute paths.
@@ -255,7 +256,7 @@ should now set `"disableClaudeAiConnectors": true` in `cooks.claude.settings`.
 ## Code review
 
 By default the sous reviews each chunk with a `reviewer` cook. To have it run the knightwatch CLI
-instead, put `review = "knightwatch"` in `~/.kitchen/config.toml` (`$KITCHEN_HOME/config.toml`); `"cooks"` is the
+instead, put `review = "knightwatch"` in the kitchen root's `config.toml`; `"cooks"` is the
 default. It is read from that global file only, for every kitchen, when the sous launches. Reviewer cooks still review
 specs. Kitchen doesn't install knightwatch: without it the sous says so and stops reviewing.
 
