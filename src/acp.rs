@@ -660,6 +660,27 @@ mod tests {
     }
 
     #[test]
+    fn resuming_an_unknown_session_leaves_nothing_muted() {
+        let mut f = fake(true, Permission::AllowOnce);
+        f.client.initialize(WAIT).unwrap();
+        // Like Hermes, the fake answers at once and replays nothing: it started an empty session
+        // under an id it doesn't say.
+        f.client
+            .resume_session("gone", f._dir.path(), WAIT)
+            .unwrap();
+        let refused = f.client.prompt("gone", "hello").unwrap();
+        let events = until(&mut f.client, |e| matches!(e, Event::Finished { .. }));
+        assert_eq!(
+            events,
+            [Event::Finished {
+                prompt: refused,
+                stop: Stop::Refusal
+            }]
+        );
+        assert_echo(&mut f.client, "sess-1", "again");
+    }
+
+    #[test]
     fn history_replayed_after_a_resume_times_out_is_still_dropped() {
         let mut f = fake(true, Permission::AllowOnce);
         f.client.initialize(WAIT).unwrap();

@@ -13,6 +13,8 @@ One JSON-RPC message per line. Prompts decide what the agent does:
 FAKE_ACP_PROVIDER=1 advertises a provider auth method next to the terminal setup one.
 FAKE_ACP_ASK=1 makes session/new first ask the client to read a file, and wait for the answer.
 Resuming the session "slow" replays its history and answers only after the next message arrives.
+Like Hermes, resuming a session it doesn't know starts a new, empty one under a fresh id without
+an error or saying that id, and a prompt for a session it doesn't know ends with "refusal".
 FAKE_ACP_LOG names a file that gets every message received, one per line.
 """
 
@@ -22,6 +24,7 @@ import sys
 
 log = open(os.environ["FAKE_ACP_LOG"], "a") if os.environ.get("FAKE_ACP_LOG") else None
 pending = []
+sessions = {"sess-1", "slow"}
 NO_REPLY = object()
 
 
@@ -63,6 +66,8 @@ def say(session, text):
 
 def prompt(rid, params):
     session = params["sessionId"]
+    if session not in sessions:
+        return {"stopReason": "refusal"}
     text = "".join(b.get("text", "") for b in params["prompt"])
     if text == "edit":
         send({"jsonrpc": "2.0", "id": "perm-1", "method": "session/request_permission", "params": {
@@ -116,6 +121,8 @@ def handle(message):
             wait_for(lambda m: m.get("id") == "ask-1" and "method" not in m)
         return {"sessionId": "sess-1"}
     if method == "session/resume":
+        if params["sessionId"] not in sessions:
+            return {}
         if params["sessionId"] == "slow":
             pending.append(receive())
         say(params["sessionId"], "earlier reply")
