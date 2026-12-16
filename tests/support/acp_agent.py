@@ -12,6 +12,7 @@ One JSON-RPC message per line. Prompts decide what the agent does:
 
 FAKE_ACP_PROVIDER=1 advertises a provider auth method next to the terminal setup one.
 FAKE_ACP_ASK=1 makes session/new first ask the client to read a file, and wait for the answer.
+Resuming the session "slow" replays its history and answers only after the next message arrives.
 FAKE_ACP_LOG names a file that gets every message received, one per line.
 """
 
@@ -114,6 +115,11 @@ def handle(message):
                   "params": {"sessionId": "sess-1", "path": "notes.md"}})
             wait_for(lambda m: m.get("id") == "ask-1" and "method" not in m)
         return {"sessionId": "sess-1"}
+    if method == "session/resume":
+        if params["sessionId"] == "slow":
+            pending.append(receive())
+        say(params["sessionId"], "earlier reply")
+        return {}
     if method == "session/prompt":
         return prompt(rid, params)
     raise KeyError(method)

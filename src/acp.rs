@@ -62,6 +62,9 @@ pub struct Client {
     held: VecDeque<Event>,
     next_id: u64,
     prompts: HashSet<u64>,
+    /// A `session/resume` still unanswered (its id, its session): updates for the session are
+    /// history until the answer comes, even one that comes after `resume_session` gave up.
+    replay: Option<(u64, String)>,
     permission: Permission,
     closed: bool,
 }
@@ -103,6 +106,7 @@ impl Client {
             held: VecDeque::new(),
             next_id: 0,
             prompts: HashSet::new(),
+            replay: None,
             permission,
             closed: false,
         })
@@ -144,10 +148,34 @@ impl Client {
             .context("session/new answered without a sessionId")
     }
 
+    /// Reattach to `session`. ACP has the agent replay the session's history as updates before
+    /// it answers, and no turn runs meanwhile, so every update for `session` that arrives
+    /// before the answer is history. It is dropped: it was reported when it happened. After a
+    /// timeout the session stays muted until the late answer arrives, and `prompt` refuses it
+    /// until then; only the latest resume is tracked, so resume again only once the previous
+    /// one is answered.
+    pub fn resume_session(&mut self, session: &str, cwd: &Path, wait: Duration) -> Result<()> {
+        let cwd = cwd.to_str().context("the working folder isn't UTF-8")?;
+        let method = "session/resume";
+        let id = self.send_request(
+            method,
+            json!({"sessionId": session, "cwd": cwd, "mcpServers": []}),
+        )?;
+        self.replay = Some((id, session.to_string()));
+        self.response(id, method, wait).map(drop)
+    }
+
     /// Start a turn; its end arrives from `poll` as `Finished` or `Failed` with this id.
     pub fn prompt(&mut self, session: &str, text: &str) -> Result<u64> {
         if self.closed {
             bail!("the agent has closed the connection");
+        }
+        if self
+            .replay
+            .as_ref()
+            .is_some_and(|(_, muted)| muted == session)
+        {
+            bail!("the agent hasn't yet answered the resume of {session}");
         }
         let id = self.send_request(
             "session/prompt",
@@ -200,6 +228,9 @@ impl Client {
     fn handle(&mut self, message: Value) -> Option<Event> {
         match message["method"].as_str() {
             Some("session/update") => {
+                if self.is_replay(&message) {
+                    return None;
+                }
                 let params = &message["params"];
                 let update = &params["update"];
                 if update["sessionUpdate"] != "agent_message_chunk"
@@ -235,6 +266,7 @@ impl Client {
             }
             None => {
                 let id = response_id(&message)?;
+                self.answered(id);
                 if !self.prompts.remove(&id) {
                     return None;
                 }
@@ -257,6 +289,11 @@ impl Client {
 
     fn request(&mut self, method: &str, params: Value, wait: Duration) -> Result<Value> {
         let id = self.send_request(method, params)?;
+        self.response(id, method, wait)
+    }
+
+    /// Wait for the answer to request `id`, answering the agent's own requests meanwhile.
+    fn response(&mut self, id: u64, method: &str, wait: Duration) -> Result<Value> {
         let deadline = Instant::now() + wait;
         loop {
             let message = match self
@@ -270,6 +307,7 @@ impl Client {
                 }
             };
             if response_id(&message) == Some(id) {
+                self.answered(id);
                 if let Some(error) = message.get("error") {
                     let message = error["message"].as_str().unwrap_or("error");
                     bail!("{method} failed: {message}");
@@ -282,6 +320,23 @@ impl Client {
                 self.held.push_back(event);
             }
         }
+    }
+
+    /// Request `id` has its answer: if it was the pending resume, the replay is over.
+    fn answered(&mut self, id: u64) {
+        if self
+            .replay
+            .as_ref()
+            .is_some_and(|(replay, _)| *replay == id)
+        {
+            self.replay = None;
+        }
+    }
+
+    fn is_replay(&self, message: &Value) -> bool {
+        self.replay.as_ref().is_some_and(|(_, session)| {
+            message["method"] == "session/update" && message["params"]["sessionId"] == *session
+        })
     }
 
     fn send_request(&mut self, method: &str, params: Value) -> Result<u64> {
@@ -562,10 +617,26 @@ mod tests {
         f.client.initialize(WAIT).unwrap();
         let odd = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff"));
         assert!(f.client.new_session(odd, WAIT).is_err());
+        assert!(f.client.resume_session("sess-1", odd, WAIT).is_err());
         let sent: Vec<Value> = received(&f.log);
         assert_eq!(
             sent.iter().map(|m| m["method"].clone()).collect::<Vec<_>>(),
             [json!("initialize")]
+        );
+    }
+
+    #[test]
+    fn resuming_drops_the_replayed_history_and_new_turns_still_report() {
+        let mut f = fake(true, Permission::AllowOnce);
+        f.client.initialize(WAIT).unwrap();
+        f.client
+            .resume_session("sess-1", f._dir.path(), WAIT)
+            .unwrap();
+        assert_echo(&mut f.client, "sess-1", "again");
+        let sent = received(&f.log);
+        assert!(
+            sent.iter()
+                .any(|m| m["method"] == "session/resume" && m["params"]["sessionId"] == "sess-1")
         );
     }
 
@@ -586,5 +657,22 @@ mod tests {
             .filter(|name| !name.starts_with("FAKE_ACP_") && !allowed.contains(name))
             .collect();
         assert!(leaked.is_empty(), "inherited {leaked:?}");
+    }
+
+    #[test]
+    fn history_replayed_after_a_resume_times_out_is_still_dropped() {
+        let mut f = fake(true, Permission::AllowOnce);
+        f.client.initialize(WAIT).unwrap();
+        let dir = f._dir.path();
+        assert!(
+            f.client
+                .resume_session("slow", dir, Duration::ZERO)
+                .is_err()
+        );
+        assert!(f.client.prompt("slow", "too soon").is_err());
+        // The fake replays and answers the resume only once it reads session/new, so both
+        // arrive while that request waits.
+        f.client.new_session(dir, WAIT).unwrap();
+        assert_echo(&mut f.client, "slow", "again");
     }
 }
