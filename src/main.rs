@@ -243,13 +243,15 @@ fn default_home() -> Result<PathBuf> {
         bail!("HOME is set but empty. Set it, or set KITCHEN_HOME to the kitchen root.");
     }
     let old = user.join(".kitchen");
-    // Anything there counts, even a file or a broken link, so it is refused later rather than
-    // passed over for a new root.
-    match old.symlink_metadata() {
-        Ok(_) => Ok(old),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(user.join(".plow/kitchen")),
-        Err(e) => Err(e).with_context(|| format!("cannot read {}", old.display())),
+    // Only an absent entry gives the new root. A file there is refused later, and a broken link
+    // or one that cannot be read here.
+    if let Err(e) = old.symlink_metadata()
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
+        return Ok(user.join(".plow/kitchen"));
     }
+    fs::canonicalize(&old).with_context(|| format!("cannot read {}", old.display()))?;
+    Ok(old)
 }
 fn ensure_supervisor(home: &std::path::Path, exe: &std::path::Path) -> Result<()> {
     crate::runtime::socket_path(home, "control.sock")?;
