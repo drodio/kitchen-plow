@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -61,7 +61,8 @@ pub struct Client {
     /// Events met while waiting for a response, for the next `poll`.
     held: VecDeque<Event>,
     next_id: u64,
-    prompts: HashSet<u64>,
+    /// Open prompts by request id: their session, and whether it was cancelled.
+    prompts: HashMap<u64, (String, bool)>,
     /// A `session/resume` still unanswered (its id, its session): updates for the session are
     /// history until the answer comes, even one that comes after `resume_session` gave up.
     replay: Option<(u64, String)>,
@@ -105,7 +106,7 @@ impl Client {
             incoming,
             held: VecDeque::new(),
             next_id: 0,
-            prompts: HashSet::new(),
+            prompts: HashMap::new(),
             replay: None,
             permission,
             closed: false,
@@ -181,8 +182,24 @@ impl Client {
             "session/prompt",
             json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]}),
         )?;
-        self.prompts.insert(id);
+        self.prompts.insert(id, (session.to_string(), false));
         Ok(id)
+    }
+
+    /// Ask the agent to stop the running turn, which it should then end as `Cancelled`. Until
+    /// that turn ends, the agent's permission requests for `session` are answered `cancelled`.
+    pub fn cancel(&mut self, session: &str) -> Result<()> {
+        self.write(&json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": {"sessionId": session}
+        }))?;
+        for (open, cancelled) in self.prompts.values_mut() {
+            if open == session {
+                *cancelled = true;
+            }
+        }
+        Ok(())
     }
 
     /// Events since the last call, waiting up to `wait` for the first one. After `Closed` it
@@ -214,7 +231,7 @@ impl Client {
 
     fn close(&mut self) -> Vec<Event> {
         self.closed = true;
-        let mut open: Vec<u64> = self.prompts.drain().collect();
+        let mut open: Vec<u64> = self.prompts.drain().map(|(id, _)| id).collect();
         open.sort_unstable();
         open.into_iter()
             .map(|prompt| Event::Failed {
@@ -244,7 +261,16 @@ impl Client {
                 })
             }
             Some("session/request_permission") => {
-                let outcome = permission_outcome(self.permission, &message["params"]["options"]);
+                let params = &message["params"];
+                let cancelled = self
+                    .prompts
+                    .values()
+                    .any(|(open, cancelled)| *cancelled && params["sessionId"] == open.as_str());
+                let outcome = if cancelled {
+                    json!({"outcome": "cancelled"})
+                } else {
+                    permission_outcome(self.permission, &params["options"])
+                };
                 let _ = self.write(&json!({
                     "jsonrpc": "2.0",
                     "id": message["id"],
@@ -267,9 +293,7 @@ impl Client {
             None => {
                 let id = response_id(&message)?;
                 self.answered(id);
-                if !self.prompts.remove(&id) {
-                    return None;
-                }
+                self.prompts.remove(&id)?;
                 if let Some(error) = message.get("error") {
                     return Some(Event::Failed {
                         prompt: id,
@@ -508,6 +532,24 @@ mod tests {
     }
 
     #[test]
+    fn cancel_ends_the_running_turn_as_cancelled() {
+        let mut f = fake(true, Permission::AllowOnce);
+        f.client.initialize(WAIT).unwrap();
+        let session = f.client.new_session(f._dir.path(), WAIT).unwrap();
+        let id = f.client.prompt(&session, "slow").unwrap();
+        until(&mut f.client, |e| *e == text("sess-1", "working"));
+        f.client.cancel(&session).unwrap();
+        let events = until(&mut f.client, |e| matches!(e, Event::Finished { .. }));
+        assert_eq!(
+            events.last(),
+            Some(&Event::Finished {
+                prompt: id,
+                stop: Stop::Cancelled
+            })
+        );
+    }
+
+    #[test]
     fn permission_requests_are_answered_with_the_configured_choice() {
         for (permission, said) in [
             (Permission::AllowOnce, "picked allow"),
@@ -678,6 +720,28 @@ mod tests {
             }]
         );
         assert_echo(&mut f.client, "sess-1", "again");
+    }
+
+    #[test]
+    fn a_permission_asked_after_cancel_is_answered_cancelled() {
+        let mut f = fake(true, Permission::AllowOnce);
+        f.client.initialize(WAIT).unwrap();
+        let session = f.client.new_session(f._dir.path(), WAIT).unwrap();
+        f.client.cancel(&session).unwrap();
+        f.client.prompt(&session, "edit").unwrap();
+        let events = until(&mut f.client, |e| matches!(e, Event::Finished { .. }));
+        assert_eq!(
+            events[0],
+            text("sess-1", "picked allow"),
+            "cancelled while idle"
+        );
+        f.client.prompt(&session, "edit").unwrap();
+        f.client.cancel(&session).unwrap();
+        let events = until(&mut f.client, |e| matches!(e, Event::Finished { .. }));
+        assert_eq!(events[0], text("sess-1", "picked cancelled"));
+        f.client.prompt(&session, "edit").unwrap();
+        let events = until(&mut f.client, |e| matches!(e, Event::Finished { .. }));
+        assert_eq!(events[0], text("sess-1", "picked allow"), "the next turn");
     }
 
     #[test]

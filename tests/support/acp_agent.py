@@ -1,6 +1,7 @@
 """A fake ACP agent over stdio, shaped after hermes-agent v1.0.3's `hermes acp`.
 
 One JSON-RPC message per line. Prompts decide what the agent does:
+  "slow"    waits for session/cancel, then ends the turn with stopReason "cancelled"
   "edit"    asks session/request_permission and says which option was picked
   "refuse"  ends the turn with stopReason "refusal"
   "exit"    closes stdout mid-turn
@@ -69,6 +70,10 @@ def prompt(rid, params):
     if session not in sessions:
         return {"stopReason": "refusal"}
     text = "".join(b.get("text", "") for b in params["prompt"])
+    if text == "slow":
+        say(session, "working")
+        wait_for(lambda m: m.get("method") == "session/cancel" and m["params"]["sessionId"] == session)
+        return {"stopReason": "cancelled"}
     if text == "edit":
         send({"jsonrpc": "2.0", "id": "perm-1", "method": "session/request_permission", "params": {
             "sessionId": session,
@@ -129,6 +134,8 @@ def handle(message):
         return {}
     if method == "session/prompt":
         return prompt(rid, params)
+    if method == "session/cancel":
+        return None
     raise KeyError(method)
 
 
