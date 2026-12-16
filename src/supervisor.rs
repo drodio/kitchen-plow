@@ -188,11 +188,13 @@ impl Supervisor {
         )
     }
     fn save(&self) -> Result<()> {
-        platform::atomic(
-            &self.home.join("state.json"),
-            &serde_json::to_vec_pretty(&protocol::stamp_state(&self.state)?)?,
-        )
-        .context(StateNotSaved)
+        let write = || {
+            platform::atomic(
+                &self.home.join("state.json"),
+                &serde_json::to_vec_pretty(&protocol::stamp_state(&self.state)?)?,
+            )
+        };
+        write().context(StateNotSaved)
     }
     fn attach_command(&mut self) -> Option<String> {
         self.host.attach_kitchen().ok().map(|args| {
