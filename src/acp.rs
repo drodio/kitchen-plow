@@ -155,7 +155,8 @@ impl Client {
     /// Reattach to `session`. ACP has the agent replay the session's history as updates before
     /// it answers, and no turn runs meanwhile, so every update for `session` that arrives
     /// before the answer is history. It is dropped: it was reported when it happened. After a
-    /// timeout the session stays muted until the late answer arrives.
+    /// timeout the session stays muted until the late answer arrives; only the latest resume is
+    /// tracked, so resume again only once the previous one is answered.
     pub fn resume_session(&mut self, session: &str, cwd: &Path, wait: Duration) -> Result<()> {
         let cwd = cwd.to_str().context("the working folder isn't UTF-8")?;
         let method = "session/resume";
@@ -625,6 +626,13 @@ mod tests {
             .find(|m| m["id"] == "ask-1")
             .unwrap();
         assert_eq!(refusal["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn a_response_is_a_result_or_an_error_even_a_null_one() {
+        assert_eq!(response_id(&json!({"id": 4, "result": null})), Some(4));
+        assert_eq!(response_id(&json!({"id": 4, "error": {}})), Some(4));
+        assert_eq!(response_id(&json!({"id": 4, "params": {}})), None);
     }
 
     #[test]
