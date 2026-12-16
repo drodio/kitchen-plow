@@ -7,7 +7,7 @@ One JSON-RPC message per line. Prompts decide what the agent does:
   "exit"    closes stdout mid-turn
   "error"   answers the prompt with a JSON-RPC error
   "junk"    writes a non-JSON line and a non-UTF-8 line, then echoes
-  "stray"   writes a JSON log line carrying the prompt's id, then echoes
+  "stray"   writes JSON lines carrying the prompt's id that aren't responses, then echoes
   "env"     says the names of its environment variables, space-separated
   anything else is echoed back as one agent_message_chunk, then "end_turn"
 
@@ -95,6 +95,7 @@ def prompt(rid, params):
         return {"stopReason": "end_turn"}
     if text == "stray":
         send({"id": rid, "message": "working"})
+        send({"jsonrpc": "2.0", "id": rid, "params": {}})
     if text == "junk":
         sys.stdout.write("not json\n")
         sys.stdout.flush()

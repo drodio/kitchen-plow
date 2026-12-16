@@ -154,7 +154,8 @@ impl Client {
 
     /// Reattach to `session`. ACP has the agent replay the session's history as updates before
     /// it answers, and no turn runs meanwhile, so every update for `session` that arrives
-    /// before the answer is history. It is dropped: it was reported when it happened.
+    /// before the answer is history. It is dropped: it was reported when it happened. After a
+    /// timeout the session stays muted until the late answer arrives.
     pub fn resume_session(&mut self, session: &str, cwd: &Path, wait: Duration) -> Result<()> {
         let cwd = cwd.to_str().context("the working folder isn't UTF-8")?;
         let method = "session/resume";
@@ -182,7 +183,9 @@ impl Client {
     /// Ask the agent to stop the running turn; the prompt then finishes as `Cancelled`. Until
     /// it does, the agent's permission requests for `session` are answered `cancelled`.
     pub fn cancel(&mut self, session: &str) -> Result<()> {
-        self.cancelling.insert(session.to_string());
+        if self.prompts.values().any(|open| open == session) {
+            self.cancelling.insert(session.to_string());
+        }
         self.write(&json!({
             "jsonrpc": "2.0",
             "method": "session/cancel",
@@ -381,7 +384,9 @@ impl Drop for Client {
 
 /// The id of a response: a message with no method that carries a result or an error.
 fn response_id(message: &Value) -> Option<u64> {
-    if !message["method"].is_null() || (message["result"].is_null() && message["error"].is_null()) {
+    if !message["method"].is_null()
+        || (message.get("result").is_none() && message.get("error").is_none())
+    {
         return None;
     }
     message["id"].as_u64()
@@ -688,6 +693,14 @@ mod tests {
         let mut f = fake(true, Permission::AllowOnce);
         f.client.initialize(WAIT).unwrap();
         let session = f.client.new_session(f._dir.path(), WAIT).unwrap();
+        f.client.cancel(&session).unwrap();
+        f.client.prompt(&session, "edit").unwrap();
+        let events = until(&mut f.client, |e| matches!(e, Event::Finished { .. }));
+        assert_eq!(
+            events[0],
+            text("sess-1", "picked allow"),
+            "cancelled while idle"
+        );
         f.client.prompt(&session, "edit").unwrap();
         f.client.cancel(&session).unwrap();
         let events = until(&mut f.client, |e| matches!(e, Event::Finished { .. }));
