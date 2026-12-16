@@ -1,7 +1,6 @@
 """A fake ACP agent over stdio, shaped after hermes-agent v1.0.3's `hermes acp`.
 
 One JSON-RPC message per line. Prompts decide what the agent does:
-  "slow"    waits for session/cancel, then ends the turn with stopReason "cancelled"
   "edit"    asks session/request_permission and says which option was picked
   "refuse"  ends the turn with stopReason "refusal"
   "exit"    closes stdout mid-turn
@@ -13,14 +12,12 @@ One JSON-RPC message per line. Prompts decide what the agent does:
 
 FAKE_ACP_PROVIDER=1 advertises a provider auth method next to the terminal setup one.
 FAKE_ACP_ASK=1 makes session/new first ask the client to read a file, and wait for the answer.
-Resuming the session "slow" replays its history, then waits half a second before answering.
 FAKE_ACP_LOG names a file that gets every message received, one per line.
 """
 
 import json
 import os
 import sys
-import time
 
 log = open(os.environ["FAKE_ACP_LOG"], "a") if os.environ.get("FAKE_ACP_LOG") else None
 pending = []
@@ -66,10 +63,6 @@ def say(session, text):
 def prompt(rid, params):
     session = params["sessionId"]
     text = "".join(b.get("text", "") for b in params["prompt"])
-    if text == "slow":
-        say(session, "working")
-        wait_for(lambda m: m.get("method") == "session/cancel" and m["params"]["sessionId"] == session)
-        return {"stopReason": "cancelled"}
     if text == "edit":
         send({"jsonrpc": "2.0", "id": "perm-1", "method": "session/request_permission", "params": {
             "sessionId": session,
@@ -121,15 +114,8 @@ def handle(message):
                   "params": {"sessionId": "sess-1", "path": "notes.md"}})
             wait_for(lambda m: m.get("id") == "ask-1" and "method" not in m)
         return {"sessionId": "sess-1"}
-    if method == "session/resume":
-        say(params["sessionId"], "earlier reply")
-        if params["sessionId"] == "slow":
-            time.sleep(0.5)
-        return {}
     if method == "session/prompt":
         return prompt(rid, params)
-    if method == "session/cancel":
-        return None
     raise KeyError(method)
 
 

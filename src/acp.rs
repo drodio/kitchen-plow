@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -58,16 +58,10 @@ pub struct Client {
     child: Child,
     stdin: ChildStdin,
     incoming: Receiver<Value>,
-    /// Messages read while waiting for a response, for the next `poll`.
-    held: VecDeque<Value>,
+    /// Events met while waiting for a response, for the next `poll`.
+    held: VecDeque<Event>,
     next_id: u64,
-    /// Open prompts by request id, with their session.
-    prompts: HashMap<u64, String>,
-    /// Sessions whose turn was cancelled and hasn't ended yet.
-    cancelling: HashSet<String>,
-    /// A `session/resume` still unanswered (its id, its session): updates for the session are
-    /// history until the answer comes, even one that comes after `resume_session` gave up.
-    replay: Option<(u64, String)>,
+    prompts: HashSet<u64>,
     permission: Permission,
     closed: bool,
 }
@@ -108,9 +102,7 @@ impl Client {
             incoming,
             held: VecDeque::new(),
             next_id: 0,
-            prompts: HashMap::new(),
-            cancelling: HashSet::new(),
-            replay: None,
+            prompts: HashSet::new(),
             permission,
             closed: false,
         })
@@ -152,22 +144,6 @@ impl Client {
             .context("session/new answered without a sessionId")
     }
 
-    /// Reattach to `session`. ACP has the agent replay the session's history as updates before
-    /// it answers, and no turn runs meanwhile, so every update for `session` that arrives
-    /// before the answer is history. It is dropped: it was reported when it happened. After a
-    /// timeout the session stays muted until the late answer arrives; only the latest resume is
-    /// tracked, so resume again only once the previous one is answered.
-    pub fn resume_session(&mut self, session: &str, cwd: &Path, wait: Duration) -> Result<()> {
-        let cwd = cwd.to_str().context("the working folder isn't UTF-8")?;
-        let method = "session/resume";
-        let id = self.send_request(
-            method,
-            json!({"sessionId": session, "cwd": cwd, "mcpServers": []}),
-        )?;
-        self.replay = Some((id, session.to_string()));
-        self.response(id, method, wait).map(drop)
-    }
-
     /// Start a turn; its end arrives from `poll` as `Finished` or `Failed` with this id.
     pub fn prompt(&mut self, session: &str, text: &str) -> Result<u64> {
         if self.closed {
@@ -177,30 +153,14 @@ impl Client {
             "session/prompt",
             json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]}),
         )?;
-        self.prompts.insert(id, session.to_string());
+        self.prompts.insert(id);
         Ok(id)
-    }
-
-    /// Ask the agent to stop the running turn; the prompt then finishes as `Cancelled`. Until
-    /// it does, the agent's permission requests for `session` are answered `cancelled`.
-    pub fn cancel(&mut self, session: &str) -> Result<()> {
-        if self.prompts.values().any(|open| open == session) {
-            self.cancelling.insert(session.to_string());
-        }
-        self.write(&json!({
-            "jsonrpc": "2.0",
-            "method": "session/cancel",
-            "params": {"sessionId": session}
-        }))
     }
 
     /// Events since the last call, waiting up to `wait` for the first one. After `Closed` it
     /// returns nothing, at once.
     pub fn poll(&mut self, wait: Duration) -> Vec<Event> {
-        let mut events = Vec::new();
-        while let Some(message) = self.held.pop_front() {
-            events.extend(self.handle(message));
-        }
+        let mut events: Vec<Event> = self.held.drain(..).collect();
         let deadline = Instant::now() + wait;
         while !self.closed {
             // Once there is something to return, take only what has already arrived.
@@ -226,8 +186,7 @@ impl Client {
 
     fn close(&mut self) -> Vec<Event> {
         self.closed = true;
-        self.cancelling.clear();
-        let mut open: Vec<u64> = self.prompts.drain().map(|(id, _)| id).collect();
+        let mut open: Vec<u64> = self.prompts.drain().collect();
         open.sort_unstable();
         open.into_iter()
             .map(|prompt| Event::Failed {
@@ -241,9 +200,6 @@ impl Client {
     fn handle(&mut self, message: Value) -> Option<Event> {
         match message["method"].as_str() {
             Some("session/update") => {
-                if self.is_replay(&message) {
-                    return None;
-                }
                 let params = &message["params"];
                 let update = &params["update"];
                 if update["sessionUpdate"] != "agent_message_chunk"
@@ -257,13 +213,7 @@ impl Client {
                 })
             }
             Some("session/request_permission") => {
-                let params = &message["params"];
-                let outcome = match params["sessionId"].as_str() {
-                    Some(session) if self.cancelling.contains(session) => {
-                        json!({"outcome": "cancelled"})
-                    }
-                    _ => permission_outcome(self.permission, &params["options"]),
-                };
+                let outcome = permission_outcome(self.permission, &message["params"]["options"]);
                 let _ = self.write(&json!({
                     "jsonrpc": "2.0",
                     "id": message["id"],
@@ -285,15 +235,9 @@ impl Client {
             }
             None => {
                 let id = response_id(&message)?;
-                if self
-                    .replay
-                    .as_ref()
-                    .is_some_and(|(replay, _)| *replay == id)
-                {
-                    self.replay = None;
+                if !self.prompts.remove(&id) {
+                    return None;
                 }
-                let session = self.prompts.remove(&id)?;
-                self.cancelling.remove(&session);
                 if let Some(error) = message.get("error") {
                     return Some(Event::Failed {
                         prompt: id,
@@ -313,11 +257,6 @@ impl Client {
 
     fn request(&mut self, method: &str, params: Value, wait: Duration) -> Result<Value> {
         let id = self.send_request(method, params)?;
-        self.response(id, method, wait)
-    }
-
-    /// Wait for the answer to request `id`, answering the agent's own requests meanwhile.
-    fn response(&mut self, id: u64, method: &str, wait: Duration) -> Result<Value> {
         let deadline = Instant::now() + wait;
         loop {
             let message = match self
@@ -331,33 +270,18 @@ impl Client {
                 }
             };
             if response_id(&message) == Some(id) {
-                if self
-                    .replay
-                    .as_ref()
-                    .is_some_and(|(replay, _)| *replay == id)
-                {
-                    self.replay = None;
-                }
                 if let Some(error) = message.get("error") {
                     let message = error["message"].as_str().unwrap_or("error");
                     bail!("{method} failed: {message}");
                 }
                 return Ok(message["result"].clone());
             }
-            // The agent may wait on its own request before answering: answer those now. For a
-            // request, `handle` only writes the answer and yields no event.
-            if message["method"].is_string() && !message["id"].is_null() {
-                self.handle(message);
-            } else if !self.is_replay(&message) {
-                self.held.push_back(message);
+            // The agent may wait on its own request before answering, so `handle` answers it
+            // now; what else it yields waits for the next `poll`.
+            if let Some(event) = self.handle(message) {
+                self.held.push_back(event);
             }
         }
-    }
-
-    fn is_replay(&self, message: &Value) -> bool {
-        self.replay.as_ref().is_some_and(|(_, session)| {
-            message["method"] == "session/update" && message["params"]["sessionId"] == *session
-        })
     }
 
     fn send_request(&mut self, method: &str, params: Value) -> Result<u64> {
@@ -529,24 +453,6 @@ mod tests {
     }
 
     #[test]
-    fn cancel_ends_the_running_turn_as_cancelled() {
-        let mut f = fake(true, Permission::AllowOnce);
-        f.client.initialize(WAIT).unwrap();
-        let session = f.client.new_session(f._dir.path(), WAIT).unwrap();
-        let id = f.client.prompt(&session, "slow").unwrap();
-        until(&mut f.client, |e| *e == text("sess-1", "working"));
-        f.client.cancel(&session).unwrap();
-        let events = until(&mut f.client, |e| matches!(e, Event::Finished { .. }));
-        assert_eq!(
-            events.last(),
-            Some(&Event::Finished {
-                prompt: id,
-                stop: Stop::Cancelled
-            })
-        );
-    }
-
-    #[test]
     fn permission_requests_are_answered_with_the_configured_choice() {
         for (permission, said) in [
             (Permission::AllowOnce, "picked allow"),
@@ -613,7 +519,9 @@ mod tests {
                 message: "boom".into()
             }]
         );
-        assert_echo(&mut f.client, &session, "junk");
+        for input in ["junk", "stray"] {
+            assert_echo(&mut f.client, &session, input);
+        }
     }
 
     #[test]
@@ -654,26 +562,10 @@ mod tests {
         f.client.initialize(WAIT).unwrap();
         let odd = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff"));
         assert!(f.client.new_session(odd, WAIT).is_err());
-        assert!(f.client.resume_session("sess-1", odd, WAIT).is_err());
         let sent: Vec<Value> = received(&f.log);
         assert_eq!(
             sent.iter().map(|m| m["method"].clone()).collect::<Vec<_>>(),
             [json!("initialize")]
-        );
-    }
-
-    #[test]
-    fn resuming_drops_the_replayed_history_and_new_turns_still_report() {
-        let mut f = fake(true, Permission::AllowOnce);
-        f.client.initialize(WAIT).unwrap();
-        f.client
-            .resume_session("sess-1", f._dir.path(), WAIT)
-            .unwrap();
-        assert_echo(&mut f.client, "sess-1", "again");
-        let sent = received(&f.log);
-        assert!(
-            sent.iter()
-                .any(|m| m["method"] == "session/resume" && m["params"]["sessionId"] == "sess-1")
         );
     }
 
@@ -694,47 +586,5 @@ mod tests {
             .filter(|name| !name.starts_with("FAKE_ACP_") && !allowed.contains(name))
             .collect();
         assert!(leaked.is_empty(), "inherited {leaked:?}");
-    }
-
-    #[test]
-    fn a_permission_asked_after_cancel_is_answered_cancelled() {
-        let mut f = fake(true, Permission::AllowOnce);
-        f.client.initialize(WAIT).unwrap();
-        let session = f.client.new_session(f._dir.path(), WAIT).unwrap();
-        f.client.cancel(&session).unwrap();
-        f.client.prompt(&session, "edit").unwrap();
-        let events = until(&mut f.client, |e| matches!(e, Event::Finished { .. }));
-        assert_eq!(
-            events[0],
-            text("sess-1", "picked allow"),
-            "cancelled while idle"
-        );
-        f.client.prompt(&session, "edit").unwrap();
-        f.client.cancel(&session).unwrap();
-        let events = until(&mut f.client, |e| matches!(e, Event::Finished { .. }));
-        assert_eq!(events[0], text("sess-1", "picked cancelled"));
-        f.client.prompt(&session, "edit").unwrap();
-        let events = until(&mut f.client, |e| matches!(e, Event::Finished { .. }));
-        assert_eq!(events[0], text("sess-1", "picked allow"), "the next turn");
-    }
-
-    #[test]
-    fn history_replayed_after_a_resume_times_out_is_still_dropped() {
-        let mut f = fake(true, Permission::AllowOnce);
-        f.client.initialize(WAIT).unwrap();
-        assert!(
-            f.client
-                .resume_session("slow", f._dir.path(), Duration::from_millis(100))
-                .is_err()
-        );
-        assert_echo(&mut f.client, "slow", "again");
-    }
-
-    #[test]
-    fn a_json_line_that_isnt_a_response_leaves_the_prompt_open() {
-        let mut f = fake(true, Permission::AllowOnce);
-        f.client.initialize(WAIT).unwrap();
-        let session = f.client.new_session(f._dir.path(), WAIT).unwrap();
-        assert_echo(&mut f.client, &session, "stray");
     }
 }
