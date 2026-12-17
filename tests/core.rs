@@ -194,6 +194,11 @@ fn older_supervisor_refusals() {
             "status-changes",
             "ERR_KITCHEN This kitchen's supervisor does not support status filters. Run `kitchen status --full` without filters.",
         ),
+        (
+            &["status", "--full", "--latest"][..],
+            "status-latest",
+            "ERR_KITCHEN This kitchen's supervisor does not support status filters. Run `kitchen status --full` without filters.",
+        ),
     ] {
         let k = Kitchen::new();
         let home = k.home.path().join("kitchens/legacy");

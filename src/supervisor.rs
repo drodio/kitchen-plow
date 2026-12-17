@@ -1024,11 +1024,13 @@ impl Supervisor {
                     .map(|t| held.contains(&&t.id))
                     .collect();
                 let reports = &self.state.reports;
-                let latest: Vec<_> = agents
-                    .keys()
-                    .filter_map(|name| reports.iter().rposition(|r| r.cook == *name))
-                    .collect();
-                self.full(false, |i| t[i], |i| latest.contains(&i))
+                let mut latest = vec![false; reports.len()];
+                for name in agents.keys() {
+                    if let Some(i) = reports.iter().rposition(|r| r.cook == *name) {
+                        latest[i] = true;
+                    }
+                }
+                self.full(false, |i| t[i], |i| latest[i])
             }
             Request::Attach { name: None } => Ok(json!({"attach":self.host.attach_kitchen()?})),
             Request::Attach { name: Some(name) } => {
