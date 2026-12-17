@@ -872,7 +872,7 @@ fn installed_path(path: PathBuf) -> PathBuf {
         None => path,
     }
 }
-// A nested agent shares the launch environment but is the closest matching executable.
+/// Whether a hook whose parent is `parent` came from the agent process `owner` (see `hook_owned_by`).
 pub fn owned_hook(parent: u32, owner: u32) -> bool {
     hook_owned_by(parent, owner, &LiveProcesses)
 }
@@ -1009,6 +1009,10 @@ fn process_args(pid: u32) -> Option<Vec<std::ffi::OsString>> {
 fn process_args(pid: u32) -> Option<Vec<std::ffi::OsString>> {
     use std::os::unix::ffi::OsStringExt;
     let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    // Empty for a zombie or a kernel thread: no arguments to compare.
+    if bytes.is_empty() {
+        return None;
+    }
     let bytes = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
     Some(
         bytes
