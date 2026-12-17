@@ -706,6 +706,13 @@ mod tests {
                 (109, (108, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
                 // A hook straight under the pane process, as for every fresh cook.
                 (110, (100, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
+                // A same-argument copy of the copy: only one relaunch is accepted.
+                (111, (101, CLAUDE, RESUME)),
+                (112, (111, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
+                // A bare owner and a bare direct child: no arguments to tell them apart.
+                (200, (10, CLAUDE, &["claude"][..])),
+                (201, (200, CLAUDE, &["claude"][..])),
+                (202, (201, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
             ]
             .into_iter()
             .collect(),
@@ -716,6 +723,11 @@ mod tests {
         assert!(!owned(105), "a nested agent under a shell");
         assert!(!owned(107), "a direct child with other arguments");
         assert!(!owned(109), "a same-argument copy under a shell");
+        assert!(!owned(112), "a copy of the copy");
+        assert!(
+            !hook_owned_by(202, 200, &tree),
+            "a bare child of a bare owner"
+        );
         assert!(!hook_owned_by(102, 999, &tree), "an unknown owner");
     }
     #[test]
@@ -922,7 +934,9 @@ fn relaunched_by(child: u32, owner: u32, procs: &impl Processes) -> bool {
             .args(pid)
             .map(|a| a.into_iter().skip(1).collect::<Vec<_>>())
     };
-    procs.parent(child) == Some(owner) && rest(child).is_some_and(|a| Some(a) == rest(owner))
+    // No arguments to compare (a bare launch, or a title written over argv) proves nothing.
+    procs.parent(child) == Some(owner)
+        && rest(child).is_some_and(|a| !a.is_empty() && Some(a) == rest(owner))
 }
 /// The ancestor of `pid`, or `pid` itself, whose parent is `ancestor`.
 fn child_toward(mut pid: u32, ancestor: u32) -> Option<u32> {
