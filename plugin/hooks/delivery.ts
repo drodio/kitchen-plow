@@ -103,9 +103,10 @@ export const register: Register = on => {
         // Shown once per problem, not once a second while it lasts; the next tick tries again.
         if (String(error) !== shown) {
           shown = String(error)
-          try {
-            await $.ui.toast(shown)
-          } catch {}
+          // Not awaited: a toast that never settles mustn't hold the tick.
+          void Promise.resolve()
+            .then(() => $.ui.toast(shown))
+            .catch(() => {})
         }
       } finally {
         running = false
