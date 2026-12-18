@@ -16,6 +16,8 @@ const SUBMIT_TIMEOUT_MS = 60_000
 // land, so its delivery is recorded as refused (never submitted) and not tried again; a touch
 // that gave none only loses the claim's time.
 const STEP_TIMEOUT_MS = 20_000
+/** A step that gave no answer in STEP_TIMEOUT_MS; it may still finish. */
+class NoAnswer extends Error {}
 
 export const register: Register = on => {
   let box = ''
@@ -69,7 +71,7 @@ export const register: Register = on => {
       Promise.race([
         work,
         $.clock.sleep(STEP_TIMEOUT_MS).then((): never => {
-          throw new Error(`kitchen delivery: ${step} gave no answer in ${STEP_TIMEOUT_MS / 1000} s`)
+          throw new NoAnswer(`kitchen delivery: ${step} gave no answer in ${STEP_TIMEOUT_MS / 1000} s`)
         }),
       ])
     let running = false
@@ -85,7 +87,10 @@ export const register: Register = on => {
           if (!name.endsWith('.json') || names.has(`${key}.claimed`) || names.has(`${key}.refused`)) continue
           const claim = await within('claiming a delivery', $.process.run(['/bin/mv', `${box}/${name}`, `${box}/${key}.claimed`])).catch(
             async (error: unknown) => {
-              await within('recording a refusal', $.fs.write(`${box}/${key}.refused`, `${String(error)}; it was not submitted`))
+              // A claim that failed outright didn't land, so the next tick tries it again.
+              if (error instanceof NoAnswer) {
+                await within('recording a refusal', $.fs.write(`${box}/${key}.refused`, `${error.message}; it was not submitted`)).catch(() => {})
+              }
               throw error
             },
           )
@@ -96,7 +101,12 @@ export const register: Register = on => {
         shown = ''
       } catch (error) {
         // Shown once per problem, not once a second while it lasts; the next tick tries again.
-        if (String(error) !== shown) $.ui.toast((shown = String(error)))
+        if (String(error) !== shown) {
+          shown = String(error)
+          try {
+            await $.ui.toast(shown)
+          } catch {}
+        }
       } finally {
         running = false
       }
