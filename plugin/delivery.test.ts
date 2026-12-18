@@ -169,7 +169,9 @@ test('a claim that never answers is refused, not lost, and the mailbox goes on',
   expect(box.get('t1.refused')).toContain('gave no answer')
   expect(toasts).toHaveLength(1)
   await clock.advance(2000)
+  // Refused, so never tried again or submitted.
   expect(submitted).toEqual(['next'])
+  expect(box.has('t1.json')).toBe(true)
   expect(box.has('t2.accepted')).toBe(true)
 })
 
@@ -183,5 +185,22 @@ test('a touch that never answers still delivers', async ($, on) => {
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await clock.advance(21_000)
   expect(submitted).toEqual(['touched late'])
+  expect(box.has('t1.accepted')).toBe(true)
+})
+
+test('a claim that fails outright is tried again on the next tick', async ($, on) => {
+  const clock = mock.clock(on)
+  let moves = 0
+  const box = mailbox(on, { 't1.json': delivery('second try') }, undefined, undefined, argv => {
+    if (argv[0] === '/bin/mv' && ++moves === 1) throw new Error('spawn failed')
+  })
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => (submitted.push(e.text), { text: e.text }))
+  on('ui.toast', () => ({ value: undefined }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(1000)
+  expect(box.has('t1.refused')).toBe(false)
+  await clock.advance(1000)
+  expect(submitted).toEqual(['second try'])
   expect(box.has('t1.accepted')).toBe(true)
 })
