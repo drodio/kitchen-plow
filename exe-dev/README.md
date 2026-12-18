@@ -62,7 +62,7 @@ again every 5 s. Any other refusal is logged by its status alone and stops the w
 `.github/workflows/exe-dev-image.yml` pushes `ghcr.io/plow-pbc/kitchen:latest` from main and `:pr-N` from this
 repo's PRs. Claude Code comes from its own installer and updates itself. `kitchen` (its latest release, not this
 commit's build), `plow` and the `latch` client (no host, no login) are each the latest release when the image is
-built, from their own installers; only the plow and latch installer scripts are pinned by checksum. A local build
+built, from their own installers; all four installer scripts (Claude, kitchen, plow and latch) are pinned by checksum. A local build
 can reuse Docker's cached layer and keep old versions: `docker build --no-cache -f exe-dev/Dockerfile .` refreshes
 them.
 On the VM, latch's first command signs in as the agent with no `latch login`; there is no default host, so each
