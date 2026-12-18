@@ -10,6 +10,14 @@ import type { Register } from 'claude-code'
 // After a Stop (Esc, Ctrl+C) Claude drops every plugin prompt until a person sends input, so
 // the mod claims nothing while <box>/stopped exists; a person's prompt removes it.
 const SUBMIT_TIMEOUT_MS = 60_000
+// Each listing, claim and touch gets STEP_TIMEOUT_MS. A call that never answers (seen on a Mac
+// under very heavy load) would otherwise hold the tick, and with it every later claim, for good.
+// The tick gives up on it, and the next tick starts afresh. A claim that gave no answer may still
+// land, so its delivery is recorded as refused (never submitted) and not tried again; a touch
+// that gave none only loses the claim's time.
+const STEP_TIMEOUT_MS = 20_000
+/** A step that gave no answer in STEP_TIMEOUT_MS; it may still finish. */
+class NoAnswer extends Error {}
 
 export const register: Register = on => {
   let box = ''
@@ -59,20 +67,46 @@ export const register: Register = on => {
         $.ui.toast(`Kitchen could not record the delivery result (${key}: ${String(error)})`)
       }
     }
+    const within = <T>(step: string, work: Promise<T>) =>
+      Promise.race([
+        work,
+        $.clock.sleep(STEP_TIMEOUT_MS).then((): never => {
+          throw new NoAnswer(`kitchen delivery: ${step} gave no answer in ${STEP_TIMEOUT_MS / 1000} s`)
+        }),
+      ])
     let running = false
+    let shown = ''
     $.clock.every(1000, async () => {
       if (running || stopped) return
       running = true
       try {
-        const names = new Set((await $.fs.list(box)).map(f => f.name))
+        const names = new Set((await within('listing the mailbox', $.fs.list(box))).map(f => f.name))
         for (const name of [...names].sort()) {
           const key = name.slice(0, -'.json'.length)
           if (stopped) break
-          if (!name.endsWith('.json') || names.has(`${key}.claimed`)) continue
-          const claim = await $.process.run(['/bin/mv', `${box}/${name}`, `${box}/${key}.claimed`])
+          if (!name.endsWith('.json') || names.has(`${key}.claimed`) || names.has(`${key}.refused`)) continue
+          const claim = await within('claiming a delivery', $.process.run(['/bin/mv', `${box}/${name}`, `${box}/${key}.claimed`])).catch(
+            async (error: unknown) => {
+              // A claim that failed outright didn't land, so the next tick tries it again.
+              if (error instanceof NoAnswer) {
+                await within('recording a refusal', $.fs.write(`${box}/${key}.refused`, `${error.message}; it was not submitted`)).catch(() => {})
+              }
+              throw error
+            },
+          )
           if (claim.exitCode !== 0) continue
-          await $.process.run(['/usr/bin/touch', `${box}/${key}.claimed`])
+          await within('marking a claim', $.process.run(['/usr/bin/touch', `${box}/${key}.claimed`])).catch(() => {})
           await Promise.race([deliver(key), $.clock.sleep(SUBMIT_TIMEOUT_MS)])
+        }
+        shown = ''
+      } catch (error) {
+        // Shown once per problem, not once a second while it lasts; the next tick tries again.
+        if (String(error) !== shown) {
+          shown = String(error)
+          // Not awaited: a toast that never settles mustn't hold the tick.
+          void Promise.resolve()
+            .then(() => $.ui.toast(shown))
+            .catch(() => {})
         }
       } finally {
         running = false
