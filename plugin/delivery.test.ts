@@ -7,12 +7,14 @@ function mailbox(
   on: Parameters<Parameters<typeof test>[1]>[1],
   files: Record<string, string>,
   listed = (_: Map<string, string>) => {},
+  list?: (box: Map<string, string>) => Promise<void> | void,
 ) {
   const box = new Map(Object.entries(files))
   mock.env(on, { KITCHEN_INSTANCE: '/k', KITCHEN_EXECUTION: 'x' })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.version', () => ({ value: { version: 'test' } }))
-  on('fs.list', () => {
+  on('fs.list', async () => {
+    await list?.(box)
     const value = [...box.keys()].map(name => ({ name, kind: 'file' as const, size: 0, mtimeMs: 0 }))
     listed(box)
     return { value }
@@ -114,4 +116,36 @@ test('after a Stop the mod claims nothing until a person sends input', async ($,
   await clock.advance(1000)
   expect(submitted).toEqual(['task done', 'ok', 'queued'])
   expect(box.has('t1.accepted') && box.has('t2.json')).toBe(true)
+})
+
+test('a listing that never answers holds up the mailbox only until the tick gives up on it', async ($, on) => {
+  const clock = mock.clock(on)
+  let calls = 0
+  const box = mailbox(on, { 't1.json': delivery('after the hang') }, undefined, () => {
+    if (++calls === 1) return new Promise<void>(() => {})
+  })
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => (submitted.push(e.text), { text: e.text }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(1000)
+  expect(submitted).toEqual([])
+  await clock.advance(30_000)
+  await clock.advance(1000)
+  expect(submitted).toEqual(['after the hang'])
+  expect(box.has('t1.accepted')).toBe(true)
+})
+
+test('a tick that fails leaves the next tick to claim', async ($, on) => {
+  const clock = mock.clock(on)
+  let calls = 0
+  const box = mailbox(on, { 't1.json': delivery('after the failure') }, undefined, () => {
+    if (++calls === 1) throw new Error('EIO')
+  })
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => (submitted.push(e.text), { text: e.text }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(1000)
+  await clock.advance(1000)
+  expect(submitted).toEqual(['after the failure'])
+  expect(box.has('t1.accepted')).toBe(true)
 })
