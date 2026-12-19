@@ -62,6 +62,38 @@ pub struct Agent {
     /// folder; the next resume copies it there, whether or not the queued relaunch succeeded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub carry: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutover: Option<LeadCutover>,
+}
+
+/// An account change stays separate from the effective account until the new lead checks in.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LeadCutover {
+    pub account: Option<String>,
+    pub phase: CutoverPhase,
+    pub interrupted: bool,
+    /// This execution belongs to a rejected replacement, even while an explicit retry stops it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed_replacement: bool,
+}
+
+impl LeadCutover {
+    pub fn checking_replacement(&self) -> bool {
+        matches!(
+            self.phase,
+            CutoverPhase::AwaitingSession | CutoverPhase::AwaitingMailbox
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CutoverPhase {
+    Requested,
+    Stopping,
+    AwaitingSession,
+    AwaitingMailbox,
+    Failed,
 }
 impl Agent {
     /// The lifecycle label shown by `status` and `peek`; `alive` is the host's

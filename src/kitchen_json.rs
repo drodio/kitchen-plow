@@ -32,6 +32,8 @@ pub struct File {
 #[serde(default)]
 struct Account {
     launcher: Vec<String>,
+    /// The folder Claude reads when the account keeps its own login and conversation files.
+    config_dir: Option<PathBuf>,
 }
 
 #[derive(Default, Deserialize)]
@@ -282,6 +284,29 @@ impl File {
                 )
             }
         }
+    }
+
+    pub fn account_config_dir(&self, home: &Path, name: &str) -> Result<PathBuf> {
+        self.launcher(name)?;
+        if let Some(path) = &self.accounts[name].config_dir {
+            if !path.is_absolute() {
+                bail!("account {name} in kitchen.json needs an existing absolute config_dir");
+            }
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(path)
+                .with_context(|| format!("read config_dir for account {name} in kitchen.json"))?;
+            if !meta.is_dir() || !yours(&meta, 0o022) || meta.mode() & 0o200 == 0 {
+                bail!(
+                    "the config_dir for account {name} must be an owner-writable folder that no one else can write"
+                );
+            }
+            return Ok(path.clone());
+        }
+        let config = home.join("accounts").join(name);
+        std::fs::create_dir_all(&config)?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o700))?;
+        Ok(config)
     }
 
     /// The agy block for a cook.
