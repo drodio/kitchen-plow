@@ -58,12 +58,14 @@ export const register: Register = on => {
     const execution = await $.env.get('KITCHEN_EXECUTION')
     if (!home || !execution) return result
     box = `${home}/agents/${execution}/mailbox`
-    stopped = await $.fs.exists(`${box}/stopped`)
     // A marker left by an earlier load would hold the queue until a state change no one sends.
     // A reload during an open dialog drops the hold until Claude's next state change; the
-    // delivery's submit still waits for the session to be idle.
+    // delivery's submit still waits for the session to be idle. Cleared before any await, so a
+    // dialog that opens from here on is marked after it.
     dialog = false
-    await (marking = marking.then(() => markDialog($, box, false)))
+    const cleared = (marking = marking.then(() => markDialog($, box, false)))
+    stopped = await $.fs.exists(`${box}/stopped`)
+    await cleared
     const { version } = await $.session.version()
     await $.fs.write(`${box}/ready`, version)
     const deliver = async (key: string) => {
