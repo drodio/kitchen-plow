@@ -367,6 +367,9 @@ pub enum Lifecycle<'a> {
     /// The agent's Claude was stopped and takes no tickets until a person types at it, marked
     /// with when; `None` once it takes them again.
     Stopped(Option<String>),
+    /// One of Claude's dialogs holds the session (an account choice, the usage-limit menu), marked
+    /// with when it opened; `None` once it closes.
+    Dialog(Option<String>),
     /// A posted ticket's turn started, or its prompt was refused for the given reason.
     Delivery {
         ticket: String,

@@ -200,6 +200,15 @@ impl Adapter for Claude {
             if a.name != "sous" && stopped.is_some() != blocked {
                 facts.push((a.name.clone(), Lifecycle::Stopped(stopped)));
             }
+            let dialog = fs::read_to_string(mailbox(home, a).join("dialog")).ok();
+            let on_dialog = a.blocked.as_ref().is_some_and(|b| b.id == DIALOG);
+            // Another block (a permission prompt) is already reported; the dialog waits behind it.
+            if a.name != "sous"
+                && dialog.is_some() != on_dialog
+                && (on_dialog || a.blocked.is_none())
+            {
+                facts.push((a.name.clone(), Lifecycle::Dialog(dialog)));
+            }
             let delivering =
                 |t: &&Ticket| a.active.as_ref() == Some(&t.id) && t.status == "delivering";
             let Some(t) = state.tickets.iter().find(delivering) else {
@@ -621,6 +630,8 @@ pub fn post(home: &Path, agent: &Agent, key: &str, text: &str) -> Result<()> {
 
 /// The block id of a cook whose Claude was stopped; its delivery mod marks the stop in the mailbox.
 pub const STOPPED: &str = "stopped";
+/// The block id of a cook held by one of Claude's dialogs; its delivery mod marks it in the mailbox.
+pub const DIALOG: &str = "dialog";
 
 /// What the delivery mod did with a posted delivery.
 #[derive(Debug, PartialEq)]

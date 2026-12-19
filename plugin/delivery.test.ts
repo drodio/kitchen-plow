@@ -115,3 +115,25 @@ test('after a Stop the mod claims nothing until a person sends input', async ($,
   expect(submitted).toEqual(['task done', 'ok', 'queued'])
   expect(box.has('t1.accepted') && box.has('t2.json')).toBe(true)
 })
+
+test('while a Claude dialog holds the session the mod claims nothing, and goes on once it closes', async ($, on) => {
+  const clock = mock.clock(on)
+  const box = mailbox(on, { 't1.json': delivery('queued') })
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => (submitted.push(e.text), { text: e.text }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await clock.advance(1000)
+  expect(submitted).toEqual([])
+  expect(box.has('t1.json') && box.has('dialog')).toBe(true)
+  // A permission prompt is kitchen's to report through its hook, not a dialog.
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  expect(box.has('dialog')).toBe(false)
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await $.session.state({ status: 'idle' })
+  await clock.advance(1000)
+  expect(box.has('dialog')).toBe(false)
+  expect(submitted).toEqual(['queued'])
+  expect(box.has('t1.accepted')).toBe(true)
+})

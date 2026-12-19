@@ -1892,6 +1892,20 @@ impl Supervisor {
                     .untracked(name, format!("stopped:{mark}"), text, "blocked");
             }
             Lifecycle::Stopped(None) => a.blocked = None,
+            Lifecycle::Dialog(Some(mark)) => {
+                let text = format!(
+                    "Cook {name} is held by a Claude dialog (an account choice after a login change, or the usage-limit menu, for example), so its queue waits until the dialog closes. See it with kitchen peek {name}, and answer it with kitchen press {name} KEY --expect TEXT. Don't press Enter before reading it: the account dialog's first choice is Exit Claude Code."
+                );
+                a.blocked.get_or_insert(crate::state::Blocked {
+                    id: claude::DIALOG.into(),
+                    reason: "held by a Claude dialog; tickets wait until it closes".into(),
+                    since: crate::pause::now(),
+                    reported: true,
+                });
+                self.state
+                    .untracked(name, format!("dialog:{mark}"), text, "blocked");
+            }
+            Lifecycle::Dialog(None) => a.blocked = None,
             Lifecycle::Delivery { ticket, refused } => {
                 let Some(t) = self.state.tickets.iter_mut().find(|t| t.id == ticket) else {
                     return;

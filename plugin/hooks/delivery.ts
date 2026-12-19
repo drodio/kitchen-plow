@@ -9,11 +9,23 @@ import type { Register } from 'claude-code'
 // records its own outcome when it settles.
 // After a Stop (Esc, Ctrl+C) Claude drops every plugin prompt until a person sends input, so
 // the mod claims nothing while <box>/stopped exists; a person's prompt removes it.
+// While one of Claude's dialogs holds the session (an account choice, the usage-limit menu),
+// the mod leaves <box>/dialog, holding when it opened, and claims nothing until it closes.
 const SUBMIT_TIMEOUT_MS = 60_000
 
 export const register: Register = on => {
   let box = ''
   let stopped = false
+  let dialog = false
+  on('session.state', async ($, e, next) => {
+    const open = e.status === 'waiting' && e.waitingFor === 'dialog open'
+    if (box && open !== dialog) {
+      dialog = open
+      if (open) await $.fs.write(`${box}/dialog`, String(await $.clock.now()))
+      else await $.fs.remove(`${box}/dialog`)
+    }
+    return next(e)
+  })
   on('session.stop', async ($, e, next) => {
     if (box) {
       stopped = true
@@ -36,6 +48,7 @@ export const register: Register = on => {
     if (!home || !execution) return result
     box = `${home}/agents/${execution}/mailbox`
     stopped = await $.fs.exists(`${box}/stopped`)
+    dialog = await $.fs.exists(`${box}/dialog`)
     const { version } = await $.session.version()
     await $.fs.write(`${box}/ready`, version)
     const deliver = async (key: string) => {
@@ -61,13 +74,13 @@ export const register: Register = on => {
     }
     let running = false
     $.clock.every(1000, async () => {
-      if (running || stopped) return
+      if (running || stopped || dialog) return
       running = true
       try {
         const names = new Set((await $.fs.list(box)).map(f => f.name))
         for (const name of [...names].sort()) {
           const key = name.slice(0, -'.json'.length)
-          if (stopped) break
+          if (stopped || dialog) break
           if (!name.endsWith('.json') || names.has(`${key}.claimed`)) continue
           const claim = await $.process.run(['/bin/mv', `${box}/${name}`, `${box}/${key}.claimed`])
           if (claim.exitCode !== 0) continue
