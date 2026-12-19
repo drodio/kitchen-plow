@@ -10,19 +10,28 @@ import type { Register } from 'claude-code'
 // After a Stop (Esc, Ctrl+C) Claude drops every plugin prompt until a person sends input, so
 // the mod claims nothing while <box>/stopped exists; a person's prompt removes it.
 // While one of Claude's dialogs holds the session (an account choice, the usage-limit menu),
-// the mod leaves <box>/dialog, holding when it opened, and claims nothing until it closes.
+// the mod leaves <box>/dialog, holding when it opened, and claims nothing until it closes. The
+// marker's writes run one after another, so the file ends as the last state left it.
 const SUBMIT_TIMEOUT_MS = 60_000
 
 export const register: Register = on => {
   let box = ''
   let stopped = false
   let dialog = false
+  let marking = Promise.resolve()
   on('session.state', async ($, e, next) => {
     const open = e.status === 'waiting' && e.waitingFor === 'dialog open'
     if (box && open !== dialog) {
       dialog = open
-      if (open) await $.fs.write(`${box}/dialog`, String(await $.clock.now()))
-      else await $.fs.remove(`${box}/dialog`)
+      marking = marking.then(async () => {
+        try {
+          if (open) await $.fs.write(`${box}/dialog`, String(await $.clock.now()))
+          else await $.fs.remove(`${box}/dialog`)
+        } catch (error) {
+          $.ui.toast(`Kitchen could not mark the dialog in its mailbox (${String(error)})`)
+        }
+      })
+      await marking
     }
     return next(e)
   })
@@ -48,7 +57,9 @@ export const register: Register = on => {
     if (!home || !execution) return result
     box = `${home}/agents/${execution}/mailbox`
     stopped = await $.fs.exists(`${box}/stopped`)
-    dialog = await $.fs.exists(`${box}/dialog`)
+    // A marker left by an earlier load would hold the queue until a state change no one sends.
+    dialog = false
+    if (await $.fs.exists(`${box}/dialog`)) await $.fs.remove(`${box}/dialog`)
     const { version } = await $.session.version()
     await $.fs.write(`${box}/ready`, version)
     const deliver = async (key: string) => {

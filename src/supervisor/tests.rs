@@ -2022,6 +2022,17 @@ fn a_cook_held_by_a_claude_dialog_shows_blocked_and_its_queue_waits_until_it_clo
     let (_home, mut s) = active();
     let mailbox = idle_with_queued_ticket(&mut s);
     fs::write(mailbox.join("dialog"), "1000").unwrap();
+    // Behind a reported permission prompt the dialog adds no block or report of its own.
+    s.state
+        .block("eng", "permission".into(), "needs approval".into());
+    s.tick().unwrap();
+    assert_eq!(
+        s.state.agents["eng"].blocked.as_ref().unwrap().id,
+        "permission"
+    );
+    assert_eq!(s.state.reports.len(), 1);
+    s.state.agents.get_mut("eng").unwrap().blocked = None;
+    s.state.reports.clear();
     s.tick().unwrap();
     assert!(!mailbox.join("t1.json").exists());
     let status = s.command(&request(json!({"op":"status"}))).unwrap();
@@ -2035,7 +2046,7 @@ fn a_cook_held_by_a_claude_dialog_shows_blocked_and_its_queue_waits_until_it_clo
     assert!(
         outcome == "blocked"
             && text.contains("kitchen peek eng")
-            && text.contains("Exit Claude Code"),
+            && text.contains("before pressing any key"),
         "{text}"
     );
     fs::remove_file(mailbox.join("dialog")).unwrap();
@@ -2043,6 +2054,10 @@ fn a_cook_held_by_a_claude_dialog_shows_blocked_and_its_queue_waits_until_it_clo
     s.tick().unwrap();
     assert!(s.state.agents["eng"].blocked.is_none());
     assert!(mailbox.join("t1.json").exists());
+    // A later dialog is a new hold, reported again.
+    fs::write(mailbox.join("dialog"), "2000").unwrap();
+    s.tick().unwrap();
+    assert_eq!(s.state.reports.len(), 2);
 }
 #[test]
 fn a_move_whose_relaunch_fails_still_owes_its_transcript_copy() {

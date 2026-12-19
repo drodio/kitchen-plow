@@ -137,3 +137,14 @@ test('while a Claude dialog holds the session the mod claims nothing, and goes o
   expect(submitted).toEqual(['queued'])
   expect(box.has('t1.accepted')).toBe(true)
 })
+
+test('a dialog marker left by an earlier load does not hold the queue', async ($, on) => {
+  const clock = mock.clock(on)
+  const box = mailbox(on, { 't1.json': delivery('queued'), dialog: '1000' })
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => (submitted.push(e.text), { text: e.text }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(1000)
+  expect(box.has('dialog')).toBe(false)
+  expect(submitted).toEqual(['queued'])
+})

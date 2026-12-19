@@ -203,6 +203,7 @@ impl Adapter for Claude {
             let dialog = fs::read_to_string(mailbox(home, a).join("dialog")).ok();
             let on_dialog = a.blocked.as_ref().is_some_and(|b| b.id == DIALOG);
             // Another block (a permission prompt) is already reported; the dialog waits behind it.
+            // As with a Stop, the sous is never blocked: its mod still holds its deliveries.
             if a.name != "sous"
                 && dialog.is_some() != on_dialog
                 && (on_dialog || a.blocked.is_none())
