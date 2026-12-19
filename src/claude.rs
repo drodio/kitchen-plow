@@ -400,8 +400,8 @@ pub fn launch(home: &Path, agent: &crate::state::Agent, resume: Option<&str>) ->
         let root = crate::project::kitchen_root(home).context("invalid kitchen home")?;
         fs::write(home.join("plugin/roles/sous.md"), sous_instructions(root)?)?;
     }
-    let overlay = crate::kitchen_json::read(home)?;
-    let overlay = overlay.claude(name == "sous");
+    let file = crate::kitchen_json::read(home)?;
+    let overlay = file.claude(name == "sous");
     // A long command such as a review may take its Bash call up to an hour, as an explicit timeout;
     // the file can change that. Kitchen's own settings go over the file's.
     let mut settings = json!({"env":{"BASH_MAX_TIMEOUT_MS":"3600000"}});
@@ -440,6 +440,7 @@ pub fn launch(home: &Path, agent: &crate::state::Agent, resume: Option<&str>) ->
         program,
         cwd: agent.cwd.clone(),
         env: vars,
+        unset: Vec::new(),
         args: vec![
             "--disallowedTools".into(),
             "AskUserQuestion".into(),
@@ -484,8 +485,42 @@ pub fn launch(home: &Path, agent: &crate::state::Agent, resume: Option<&str>) ->
             launch.args.extend([flag.into(), value.clone()]);
         }
     }
+    // The account's launcher chooses the login, then execs Claude's command line. The supervisor's
+    // own login must not reach it: Claude would prefer an inherited token over the account's.
+    if let Some(account) = &agent.account {
+        let launcher = file.launcher(account)?;
+        launch.unset = ACCOUNT_VARS.iter().map(|v| v.to_string()).collect();
+        // Without a config folder Claude would read ~/.claude, the default account's settings and
+        // credentials; this one is the account's own unless its launcher names another.
+        let config = home.join("accounts").join(account);
+        fs::create_dir_all(&config)?;
+        fs::set_permissions(&config, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        launch
+            .env
+            .insert("CLAUDE_CONFIG_DIR".into(), config.display().to_string());
+        let claude = std::mem::replace(&mut launch.program, launcher[0].clone());
+        let args = std::mem::take(&mut launch.args);
+        launch.args = launcher[1..]
+            .iter()
+            .cloned()
+            .chain([claude])
+            .chain(args)
+            .collect();
+    }
     Ok(launch)
 }
+
+/// The variables that choose which Claude login, endpoint or configuration a cook runs with.
+/// ANTHROPIC_* goes whole, model overrides such as ANTHROPIC_MODEL included: a launcher sets
+/// what its account needs.
+/// AWS_* goes too: a launcher that turns on Bedrock must bring the account's own credentials.
+const ACCOUNT_VARS: &[&str] = &[
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_OAUTH_*",
+    "CLAUDE_CODE_USE_*",
+    "ANTHROPIC_*",
+    "AWS_*",
+];
 
 /// The route line of a notice; kitchen-view (plugin-view/hooks/view.tsx) matches it exactly.
 const NOTICE: &str = "Notice: information only. This is not a new work ticket; do not answer it.";
@@ -956,6 +991,14 @@ pub fn catalog(home: Option<&Path>) -> Result<Value> {
         })
         .collect::<Vec<_>>();
     Ok(json!({"specVersion":"0.9","entries":entries,"errors":roles.errors()}))
+}
+
+/// The config folder a cook on the user's own login reads: the supervisor's `CLAUDE_CONFIG_DIR`,
+/// else `~/.claude`.
+pub fn own_config_dir() -> PathBuf {
+    env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".claude"))
 }
 
 pub fn can_resume(agent: &crate::state::Agent) -> bool {

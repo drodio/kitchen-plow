@@ -57,6 +57,8 @@ struct Relaunch {
     /// When the old session was stopped; it is resumed once its process has exited, which is
     /// forced after 10 seconds.
     since: std::time::Instant,
+    /// A `kitchen move`: the new account's session doesn't inherit the old one's limit pause.
+    moved: bool,
 }
 /// What `status --since` counts as changed: each ticket and report as the last status read saw it,
 /// with the read that first saw it that way. Tickets and reports are only ever appended, so an
@@ -367,10 +369,20 @@ impl Supervisor {
                 resumed
             };
             match resumed {
+                Ok(()) if r.moved => {
+                    if let Some(a) = self.state.agents.get_mut(&r.name) {
+                        a.paused = None;
+                    }
+                    return self.save();
+                }
                 Ok(()) => return Ok(()),
                 Err(e) => restart_failed(&r.name, &e),
             }
         };
+        // One attempt per move: a relaunch that fails blocks the cook instead of retrying.
+        if let Some(a) = self.state.agents.get_mut(&r.name) {
+            a.moving = false;
+        }
         self.state.block(&r.name, "startup".into(), why);
         self.save()
     }
@@ -380,7 +392,7 @@ impl Supervisor {
             && !a.busy
             && a.released.is_none()
             && matches!(a.handle, Handle::Hosted(_))
-            && !claude::mailbox(&self.home, a).exists()
+            && (a.moving || !claude::mailbox(&self.home, a).exists())
     }
     /// Starts relaunching the next idle session that predates the delivery mod, or returns the
     /// block for one that can't be.
@@ -410,6 +422,7 @@ impl Supervisor {
             }
             if !claude::can_resume(a) {
                 fs::create_dir_all(claude::mailbox(&self.home, a))?;
+                self.state.agents.get_mut(&name).unwrap().moving = false;
                 let e = anyhow::anyhow!("its saved transcript is missing");
                 return Ok(Some((name.clone(), cant_restart(&name, &e))));
             }
@@ -418,12 +431,21 @@ impl Supervisor {
                 Handle::Hosted(h) => self.host.process(h),
                 _ => None,
             };
+            // The supervisor's own login says nothing about another account's; that launch is
+            // checked by starting it.
+            let login: fn() -> Result<()> = if a.moving && a.account.is_some() {
+                || Ok(())
+            } else {
+                self.login
+            };
+            let (execution, moved) = (a.execution.clone(), a.moving);
             self.relaunch = Some(Relaunch {
                 name,
-                execution: a.execution.clone(),
+                execution,
                 process,
-                login: Some(std::thread::spawn(self.login)),
+                login: Some(std::thread::spawn(login)),
                 since: std::time::Instant::now(),
+                moved,
             });
             return Ok(None);
         }
@@ -476,6 +498,7 @@ impl Supervisor {
             effort,
             permissions,
             overlay,
+            account,
         } = profile;
         if role != "sous" {
             claude::write_role(&self.home, role)?;
@@ -506,7 +529,10 @@ impl Supervisor {
             transcript: None,
             imported: false,
             reported_turns: None,
+            moving: false,
+            carry: false,
             overlay,
+            account,
         };
         let hired = adapter(&mut self.claude, &mut self.codex, &mut self.agy, backend).hire(
             &self.home,
@@ -559,8 +585,78 @@ impl Supervisor {
             }
         }
     }
+    /// Points a Claude cook at another account and queues its relaunch there, which resumes its
+    /// conversation once its turn has ended. The transcript is copied at that relaunch, after the
+    /// old session has exited, so the copy holds the whole conversation.
+    fn move_agent(&mut self, name: &str, account: Option<String>) -> Result<Value> {
+        self.drain_events()?;
+        let a = self
+            .state
+            .agents
+            .get(name)
+            .with_context(|| self.unknown_agent(name))?;
+        if a.backend != Backend::Claude {
+            bail!(
+                "kitchen move is for Claude cooks; clock {name} out and hire it again on the other account"
+            );
+        }
+        if a.account == account {
+            bail!("{name} already runs on that account");
+        }
+        if let Some(account) = &account {
+            crate::kitchen_json::read(&self.home)?.launcher(account)?;
+        }
+        if !claude::can_resume(a) {
+            bail!(
+                "{name} has no saved conversation to move; clock it out and hire it again with --account"
+            );
+        }
+        let from = a.account.clone();
+        let a = self.state.agents.get_mut(name).unwrap();
+        a.account = account.clone();
+        (a.moving, a.carry) = (true, true);
+        let label = |x: &Option<String>| x.clone().unwrap_or_else(|| "your own login".into());
+        let text = format!(
+            "{name} moves from {} to {} when its current turn ends.",
+            label(&from),
+            label(&account)
+        );
+        let key = format!("{}:move", a.execution);
+        self.state.untracked(name, key, text.clone(), "moved");
+        self.save()?;
+        Ok(json!({"agent": name, "from": from, "to": account, "message": text}))
+    }
+    /// Copies a moved cook's transcript into its new account's config folder, where `--resume`
+    /// looks for it, and points the cook at the copy. Run once the old session has exited, so
+    /// nothing more is written to the original. A transcript that is gone is left for the resume
+    /// to find missing, which starts a fresh conversation.
+    fn carry_transcript(&mut self, name: &str) -> Result<()> {
+        let a = &self.state.agents[name];
+        let Some(transcript) = a.transcript.clone().filter(|t| t.is_file()) else {
+            return Ok(());
+        };
+        let config = match &a.account {
+            Some(account) => self.home.join("accounts").join(account),
+            None => claude::own_config_dir(),
+        };
+        let project = transcript.parent().and_then(Path::file_name);
+        let copy = config
+            .join("projects")
+            .join(project.unwrap_or_default())
+            .join(transcript.file_name().unwrap_or_default());
+        if copy != transcript {
+            fs::create_dir_all(copy.parent().unwrap())?;
+            fs::copy(&transcript, &copy)
+                .with_context(|| format!("copy {name}'s conversation to {}", copy.display()))?;
+        }
+        self.state.agents.get_mut(name).unwrap().transcript = Some(copy);
+        Ok(())
+    }
     fn resume_agent(&mut self, name: &str, terminal: Option<u32>) -> Result<Value> {
         self.drain_events()?;
+        if self.state.agents[name].carry {
+            self.carry_transcript(name)?;
+        }
         let saved = &self.state.agents[name];
         // A cook saved with the sous role by an older release has no cook prompt to write, and a
         // Codex thread keeps the role text it was hired with.
@@ -586,6 +682,8 @@ impl Supervisor {
         a.execution = uuid::Uuid::new_v4().to_string();
         a.ready = false;
         a.blocked = None;
+        // Whichever restart this is, it launches on the account a move chose.
+        (a.moving, a.carry) = (false, false);
         a.startup_deadline = Some(crate::pause::now() + 30);
         let adapter = adapter(&mut self.claude, &mut self.codex, &mut self.agy, backend);
         let launch = adapter.launch(&self.home, &a, true)?;
@@ -643,6 +741,7 @@ impl Supervisor {
                 effort: old.effort.clone(),
                 permissions: old.permissions,
                 overlay: old.overlay.clone(),
+                account: old.account.clone(),
             },
         );
         match fresh {
@@ -806,6 +905,7 @@ impl Supervisor {
                         effort: effort.clone(),
                         permissions,
                         overlay: Value::Null,
+                        account: None,
                     },
                 )?;
                 self.opened(result)
@@ -817,6 +917,7 @@ impl Supervisor {
                 cwd,
                 model,
                 effort,
+                account,
             } => {
                 if name == "sous" {
                     bail!("sous is reserved");
@@ -826,6 +927,12 @@ impl Supervisor {
                 }
                 if !self.state.agents.contains_key("sous") {
                     bail!("open the kitchen first");
+                }
+                if let Some(account) = account {
+                    if *backend != Backend::Claude {
+                        bail!("--account is for Claude cooks; hire without it");
+                    }
+                    crate::kitchen_json::read(&self.home)?.launcher(account)?;
                 }
                 self.add(
                     name,
@@ -838,6 +945,7 @@ impl Supervisor {
                         effort: effort.clone(),
                         permissions: settings::for_kitchen(&self.home)?.permissions,
                         overlay: Value::Null,
+                        account: account.clone(),
                     },
                 )
             }
@@ -966,6 +1074,12 @@ impl Supervisor {
                         }
                         if let Some(seconds) = delivering_seconds(&self.home, &self.state, a) {
                             row["delivering_seconds"] = json!(seconds);
+                        }
+                        if let Some(limits) = a.context.as_ref().and_then(|c| c.rate_limits.as_ref()) {
+                            row["rate_limits"] = limits.clone();
+                        }
+                        if let Some(account) = &a.account {
+                            row["account"] = json!(account);
                         }
                         if a.permissions != Permissions::Auto {
                             row["permissions"] = json!(a.permissions);
@@ -1126,6 +1240,7 @@ impl Supervisor {
                     Ok(json!({"typed":true}))
                 }
             }
+            Request::Move { name, account } => self.move_agent(name, account.clone()),
             Request::ClockOut { name } => {
                 if name == "sous" {
                     bail!("use close to stop the sous");
@@ -2109,6 +2224,7 @@ struct Profile {
     permissions: Permissions,
     /// A replacement thread keeps the saved cook's `.kitchen.json` overlay; a hire reads the file.
     overlay: Value,
+    account: Option<String>,
 }
 /// The host `state` keeps its agents in: the one its first agent was saved with, tmux for a
 /// kitchen saved before that was kept, else the settings' choice.

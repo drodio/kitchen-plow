@@ -455,7 +455,8 @@ fn hook_ignores_state_from_a_newer_kitchen() {
         (6, true),
         (7, true),
         (8, true),
-        (9, false),
+        (9, true),
+        (10, false),
         (0, false),
     ] {
         let home = k.home.path().join(format!("kitchens/v{version}"));
@@ -865,6 +866,355 @@ fn write_global(k: &Kitchen, text: impl AsRef<[u8]>) -> PathBuf {
 }
 
 #[test]
+fn a_cook_hired_under_an_account_starts_through_its_launcher_on_every_launch() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"]}}})
+            .to_string(),
+    );
+    k.open();
+    let launch_env = |s: &Value, name: &str| -> Value {
+        let execution = agent(s, name)["execution"].as_str().unwrap().to_owned();
+        let path = k
+            .instance()
+            .join(format!("agents/{execution}/launch-env.json"));
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    k.call(&["hire", "eng", "--account", "work"]);
+    k.call(&["hire", "plain"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "plain")["ready"] == true);
+    assert_eq!(launch_env(&ready, "eng")["PROFILE_SENTINEL"], "work");
+    assert!(launch_env(&ready, "plain")["PROFILE_SENTINEL"].is_null());
+    // The launcher is given Claude's whole command line.
+    assert!(launch_args(&k, agent(&ready, "eng")).contains(&"--settings".to_owned()));
+    let row = |name: &str| {
+        k.call(&["status"])["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(row("eng")["account"], "work");
+    assert!(row("plain").get("account").is_none());
+
+    // A resumed cook starts through the same launcher.
+    let first = agent(&ready, "eng")["execution"].clone();
+    k.call(&["suspend"]);
+    k.call(&["open", "--resume", "--detach"]);
+    let resumed =
+        k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != first);
+    assert_eq!(launch_env(&resumed, "eng")["PROFILE_SENTINEL"], "work");
+    assert_eq!(row("eng")["account"], "work");
+}
+
+#[test]
+fn a_cook_under_an_account_does_not_inherit_the_default_accounts_login() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"]}}})
+            .to_string(),
+    );
+    // The default account's settings sign Claude in through a key helper, which outranks a token.
+    let default_config = k.home.path().join(".claude");
+    fs::create_dir_all(&default_config).unwrap();
+    fs::write(
+        default_config.join("settings.json"),
+        json!({"apiKeyHelper": "echo default-account-key"}).to_string(),
+    )
+    .unwrap();
+    // The supervisor runs with the default account's login in its environment.
+    let mut open = k.command();
+    for var in [
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CONFIG_DIR",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
+        "AWS_ACCESS_KEY_ID",
+    ] {
+        open.env(var, "default-account");
+    }
+    // Claude settings that don't choose a login still reach every cook.
+    open.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "1234");
+    assert!(
+        open.args(["open", "--detach"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    k.call(&["hire", "eng", "--account", "work"]);
+    k.call(&["hire", "plain"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "plain")["ready"] == true);
+    let launch_env = |name: &str| -> Value {
+        let execution = agent(&ready, name)["execution"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let path = k
+            .instance()
+            .join(format!("agents/{execution}/launch-env.json"));
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    let (eng, plain) = (launch_env("eng"), launch_env("plain"));
+    assert_eq!(eng["PROFILE_SENTINEL"], "work");
+    assert_eq!(eng["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "1234");
+    for var in [
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
+        "AWS_ACCESS_KEY_ID",
+    ] {
+        assert!(eng[var].is_null(), "{var} reached the work cook: {eng}");
+        // A cook without an account keeps the default login.
+        assert_eq!(plain[var], "default-account");
+    }
+    // The work cook reads a clean folder kitchen keeps for the account, not ~/.claude.
+    let config = PathBuf::from(eng["CLAUDE_CONFIG_DIR"].as_str().unwrap());
+    assert_eq!(
+        fs::canonicalize(&config).unwrap(),
+        fs::canonicalize(k.instance().join("accounts/work")).unwrap()
+    );
+    assert!(
+        !fs::read_dir(&config).unwrap().any(|_| true),
+        "{config:?} is not empty"
+    );
+    assert_eq!(plain["CLAUDE_CONFIG_DIR"], "default-account");
+}
+
+#[test]
+fn a_moved_cook_resumes_its_conversation_through_the_new_accounts_launcher() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"]}}})
+            .to_string(),
+    );
+    k.open();
+    k.call(&["hire", "eng"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true);
+    let (first, session) = (
+        agent(&ready, "eng")["execution"].clone(),
+        agent(&ready, "eng")["session"].as_str().unwrap().to_owned(),
+    );
+    let transcript = PathBuf::from(agent(&ready, "eng")["transcript"].as_str().unwrap());
+    fs::write(&transcript, "{\"turn\":1}\n").unwrap();
+    let launch_env = |s: &Value| -> Value {
+        let execution = agent(s, "eng")["execution"].as_str().unwrap().to_owned();
+        let path = k
+            .instance()
+            .join(format!("agents/{execution}/launch-env.json"));
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+
+    let moved = k.call(&["move", "eng", "--account", "work"]);
+    assert_eq!(moved["to"], "work");
+    assert!(moved["from"].is_null());
+    let after =
+        k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != first);
+    assert_eq!(launch_env(&after)["PROFILE_SENTINEL"], "work");
+    let args = launch_args(&k, agent(&after, "eng"));
+    let at = args.iter().position(|a| a == "--resume").expect("resumed");
+    assert_eq!(args[at + 1], session);
+    // Its conversation was copied to where the work account's Claude looks for it.
+    let copy = fs::canonicalize(k.instance())
+        .unwrap()
+        .join("accounts/work/projects")
+        .join(transcript.parent().unwrap().file_name().unwrap())
+        .join(transcript.file_name().unwrap());
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "{\"turn\":1}\n");
+    let row = k.call(&["status"])["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "eng")
+        .unwrap()
+        .clone();
+    assert_eq!(row["account"], "work");
+
+    // Without --account it moves back to the user's own login.
+    let second = agent(&after, "eng")["execution"].clone();
+    k.call(&["move", "eng"]);
+    let back =
+        k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != second);
+    assert!(launch_env(&back)["PROFILE_SENTINEL"].is_null());
+    assert!(agent(&back, "eng")["agent"].get("account").is_none());
+}
+
+#[test]
+fn a_cook_moved_mid_turn_carries_the_rest_of_that_turn_to_the_new_account() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env"]}}}).to_string(),
+    );
+    k.open();
+    k.call(&["hire", "eng"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true);
+    let first = agent(&ready, "eng")["execution"].clone();
+    let transcript = PathBuf::from(agent(&ready, "eng")["transcript"].as_str().unwrap());
+    fs::write(&transcript, "{\"turn\":1}\n").unwrap();
+    k.call(&["ticket", "eng", "sleep=3 a long turn"]);
+    k.wait(|s| agent(s, "eng")["busy"] == true);
+
+    k.call(&["move", "eng", "--account", "work"]);
+    // The cook is still in its turn, and Claude keeps writing that turn to the old transcript.
+    let mut old = fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript)
+        .unwrap();
+    std::io::Write::write_all(&mut old, b"{\"turn\":2}\n").unwrap();
+    drop(old);
+    k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != first);
+
+    let copy = fs::canonicalize(k.instance())
+        .unwrap()
+        .join("accounts/work/projects")
+        .join(transcript.parent().unwrap().file_name().unwrap())
+        .join(transcript.file_name().unwrap());
+    assert_eq!(
+        fs::read_to_string(&copy).unwrap(),
+        "{\"turn\":1}\n{\"turn\":2}\n"
+    );
+}
+
+#[test]
+fn a_move_applied_by_another_restart_does_not_relaunch_the_cook_again() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"]}}})
+            .to_string(),
+    );
+    k.open();
+    k.call(&["hire", "eng"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true);
+    let first = agent(&ready, "eng")["execution"].clone();
+    k.call(&["ticket", "eng", "sleep=3 a long turn"]);
+    k.wait(|s| agent(s, "eng")["busy"] == true);
+    k.call(&["move", "eng", "--account", "work"]);
+
+    // The kitchen stops before the turn ends; reopening it resumes the cook on the new account.
+    k.call(&["suspend"]);
+    k.call(&["open", "--resume", "--detach"]);
+    let resumed =
+        k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != first);
+    let execution = agent(&resumed, "eng")["execution"].clone();
+    let env = k.instance().join(format!(
+        "agents/{}/launch-env.json",
+        execution.as_str().unwrap()
+    ));
+    let env: Value = serde_json::from_slice(&fs::read(env).unwrap()).unwrap();
+    assert_eq!(env["PROFILE_SENTINEL"], "work");
+    // The move is done: the relaunch loop leaves the resumed session alone.
+    for _ in 0..30 {
+        let s = k.call(&["status", "--full"]);
+        assert_eq!(agent(&s, "eng")["execution"], execution);
+        assert!(agent(&s, "eng").get("moving").is_none());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_moved_cook_whose_transcript_is_gone_resumes_with_a_fresh_conversation() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env"]}}}).to_string(),
+    );
+    k.open();
+    k.call(&["hire", "eng"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true);
+    let first = agent(&ready, "eng")["execution"].clone();
+    let transcript = PathBuf::from(agent(&ready, "eng")["transcript"].as_str().unwrap());
+    k.call(&["ticket", "eng", "sleep=3 a long turn"]);
+    k.wait(|s| agent(s, "eng")["busy"] == true);
+    k.call(&["move", "eng", "--account", "work"]);
+    k.call(&["suspend"]);
+    // Claude Code clears old transcripts away while the kitchen is stopped.
+    fs::remove_file(&transcript).unwrap();
+    let opened = k.call(&["open", "--resume", "--detach"]);
+    assert_eq!(opened["warnings"], json!([]), "{opened}");
+    let resumed =
+        k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != first);
+    assert!(agent(&resumed, "eng").get("carry").is_none());
+}
+
+#[test]
+fn a_move_to_an_unknown_or_the_same_account_is_refused() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env"]}}}).to_string(),
+    );
+    k.open();
+    k.call(&["hire", "eng", "--account", "work"]);
+    k.wait(|s| agent(s, "eng")["ready"] == true);
+    let refused = |args: &[&str]| {
+        let out = k.command().args(args).output().unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let error = refused(&["move", "eng", "--account", "home"]);
+    assert!(error.contains("no account home in kitchen.json"), "{error}");
+    let error = refused(&["move", "eng", "--account", "work"]);
+    assert!(
+        error.contains("eng already runs on that account"),
+        "{error}"
+    );
+    let error = refused(&["move", "nobody", "--account", "work"]);
+    assert!(error.contains("nobody"), "{error}");
+}
+
+#[test]
+fn a_hire_under_an_unknown_account_or_a_non_claude_backend_is_refused() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env"]}}}).to_string(),
+    );
+    k.open();
+    let refused = |args: &[&str]| {
+        let out = k.command().args(args).output().unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let error = refused(&["hire", "eng", "--account", "home"]);
+    assert!(
+        error.contains("no account home in kitchen.json; accounts there: work"),
+        "{error}"
+    );
+    let error = refused(&["hire", "eng", "--backend", "codex", "--account", "work"]);
+    assert!(error.contains("--account is for Claude cooks"), "{error}");
+    // A launcher runs a command, so a kitchen folder's file may not name one.
+    fs::write(
+        k.cwd.join(".kitchen.json"),
+        json!({"accounts": {"work": {"launcher": ["/bin/sh", "-c", "exit 1"]}}}).to_string(),
+    )
+    .unwrap();
+    let error = refused(&["hire", "eng", "--account", "work"]);
+    assert!(
+        error.contains("name accounts in the global kitchen.json"),
+        "{error}"
+    );
+    let status = k.call(&["status"]);
+    assert!(
+        status["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["name"] != "eng")
+    );
+}
+
+#[test]
 fn kitchen_json_layers_each_role_its_own_claude_overlay() {
     let k = Kitchen::new();
     let root = fs::canonicalize(k.home.path()).unwrap();
@@ -1213,7 +1563,7 @@ fn control_request_can_arrive_after_accept() {
     assert!(response.ends_with('\n'), "{response}");
     assert_eq!(
         serde_json::from_str::<Value>(&response).unwrap(),
-        json!({"ok":true,"backends":["claude","codex","agy"],"version":7})
+        json!({"ok":true,"backends":["claude","codex","agy"],"version":8})
     );
 }
 
@@ -1222,10 +1572,10 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     use std::{io::Read, os::unix::net::UnixStream};
     let k = Kitchen::new();
     k.open();
-    assert_eq!(k.call(&["status"])["version"], 7);
+    assert_eq!(k.call(&["status"])["version"], 8);
     let state_path = k.instance().join("state.json");
     let state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(state["version"], 8);
+    assert_eq!(state["version"], 9);
     let send = |line: &str| {
         let mut stream =
             UnixStream::connect(runtime::socket_path(&k.instance(), "control.sock").unwrap())
@@ -1244,7 +1594,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
         r#"UNSUPPORTED: this kitchen doesn't know the request op "frobnicate"."#
     );
     let before = k.call(&["status", "--full"]);
-    let refused = send(r#"{"op":"wake","version":8}"#)["error"]
+    let refused = send(r#"{"op":"wake","version":9}"#)["error"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1253,7 +1603,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     assert_eq!(
         refused,
         format!(
-            "UNSUPPORTED: this kitchen's supervisor (pid {pid}) runs an older build and reads up to format version 7, but the request uses version 8. Restart it with kill {pid}, then kitchen --kitchen-id {id} open --resume."
+            "UNSUPPORTED: this kitchen's supervisor (pid {pid}) runs an older build and reads up to format version 8, but the request uses version 9. Restart it with kill {pid}, then kitchen --kitchen-id {id} open --resume."
         )
     );
     // Run the two commands the refusal prints, from a folder that belongs to no kitchen.
@@ -1307,13 +1657,13 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     let saved = fs::read(&state_path).unwrap();
     close_keeping_record(&k);
     let mut state: Value = serde_json::from_slice(&saved).unwrap();
-    state["version"] = json!(9);
+    state["version"] = json!(10);
     fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
     let out = k.command().args(["open", "--detach"]).output().unwrap();
     assert!(!out.status.success());
     let log = fs::read_to_string(k.instance().join("supervisor.log")).unwrap();
     assert!(
-        log.contains("UNSUPPORTED: state file") && log.contains("uses kitchen format version 9"),
+        log.contains("UNSUPPORTED: state file") && log.contains("uses kitchen format version 10"),
         "{log}"
     );
 }
@@ -3815,6 +4165,54 @@ fn statusline_context_is_used_for_status_and_report_snapshots() {
     );
 }
 
+#[test]
+fn statusline_rate_limits_show_in_status_once_claude_reports_them() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    let ready = k.wait(|s| agent(s, "worker")["ready"] == true);
+    let execution = agent(&ready, "worker")["execution"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let statusline = |payload: Value| {
+        let mut child = k
+            .command()
+            .arg("statusline")
+            .env("KITCHEN_INSTANCE", k.instance())
+            .env("KITCHEN_AGENT", "worker")
+            .env("KITCHEN_EXECUTION", &execution)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{payload}").unwrap();
+        assert!(child.wait_with_output().unwrap().status.success());
+    };
+    let row = |status: &Value| {
+        status["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "worker")
+            .unwrap()
+            .clone()
+    };
+    // Before its first reply a session reports no rate_limits, and status shows none.
+    statusline(json!({"context_window":{"used_percentage":1.0}}));
+    k.wait(|s| agent(s, "worker")["context"]["percent"] == 1.0);
+    assert!(row(&k.call(&["status"])).get("rate_limits").is_none());
+    let limits = json!({
+        "five_hour":{"used_percentage":23.5,"resets_at":1738425600},
+        "seven_day":{"used_percentage":41.2,"resets_at":1738857600}
+    });
+    statusline(json!({"context_window":{"used_percentage":2.0},"rate_limits":limits}));
+    k.wait(|s| agent(s, "worker")["context"]["percent"] == 2.0);
+    let status = k.call(&["status"]);
+    assert_eq!(row(&status)["rate_limits"], limits);
+    assert_eq!(row(&status)["ctx_percent"], 2.0);
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .env_clear()
@@ -5917,7 +6315,7 @@ fn release_state_from_version_1_resumes_its_agents_as_auto() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 8);
+    assert_eq!(saved["version"], 9);
 }
 
 fn wait_for_exit(pid: i64) {
@@ -6072,7 +6470,7 @@ fn release_state_from_version_2_resumes_its_agents() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 8);
+    assert_eq!(saved["version"], 9);
 }
 
 #[test]

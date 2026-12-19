@@ -17,6 +17,21 @@ pub const GLOBAL: &str = "kitchen.json";
 pub struct File {
     sous: Role,
     pub cooks: Role,
+    /// Named accounts a Claude cook can be hired under with `kitchen hire --account NAME`. Only
+    /// the global file, which is the user's own and private, may name them, since a launcher
+    /// runs a command.
+    accounts: std::collections::BTreeMap<String, Account>,
+}
+
+/// A Claude account: `launcher` is a command kitchen starts the cook through, with Claude's own
+/// command line as its arguments. It selects the account, for example by setting
+/// `CLAUDE_CONFIG_DIR` or reading a token from a password manager, and then runs that command
+/// line, so no credential passes through kitchen. It must `exec` that command line, so the
+/// cook's process is Claude itself and Claude's hooks are matched to the cook.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Account {
+    launcher: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -112,6 +127,12 @@ fn load(path: &Path, private: bool) -> Result<File> {
         ),
         _ => anyhow!("{}: {e}", path.display()),
     })?;
+    if !private && !file.accounts.is_empty() {
+        bail!(
+            "{}: name accounts in the global {GLOBAL}, not in a kitchen folder's file",
+            path.display()
+        );
+    }
     let folder = path.parent().context("kitchen.json has no folder")?;
     let dirs = [
         &mut file.sous.claude.plugin_dirs,
@@ -241,6 +262,25 @@ impl File {
             &self.sous.claude
         } else {
             &self.cooks.claude
+        }
+    }
+
+    /// The launcher of account `name`, the command a cook hired under it starts through.
+    pub fn launcher(&self, name: &str) -> Result<&[String]> {
+        match self.accounts.get(name).map(|a| a.launcher.as_slice()) {
+            Some([]) => bail!("account {name} in kitchen.json has no launcher command"),
+            Some(launcher) => Ok(launcher),
+            None => {
+                let known: Vec<_> = self.accounts.keys().map(String::as_str).collect();
+                bail!(
+                    "no account {name} in kitchen.json; accounts there: {}",
+                    if known.is_empty() {
+                        "none".into()
+                    } else {
+                        known.join(", ")
+                    }
+                )
+            }
         }
     }
 
