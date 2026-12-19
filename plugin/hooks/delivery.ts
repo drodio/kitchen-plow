@@ -1,4 +1,4 @@
-import type { Register } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
 
 // Kitchen's supervisor writes each ticket or report for this session to its mailbox as
 // <key>.json. The mod claims one by renaming it to <key>.claimed, which only one caller can do,
@@ -14,6 +14,16 @@ import type { Register } from 'claude-code'
 // marker's writes run one after another, so the file ends as the last state left it.
 const SUBMIT_TIMEOUT_MS = 60_000
 
+// Writes the dialog marker when `open`, else removes it if present; a failure is shown, not thrown.
+async function markDialog($: EngineInterface, box: string, open: boolean) {
+  try {
+    if (open) await $.fs.write(`${box}/dialog`, String(await $.clock.now()))
+    else if (await $.fs.exists(`${box}/dialog`)) await $.fs.remove(`${box}/dialog`)
+  } catch (error) {
+    $.ui.toast(`Kitchen could not mark the dialog in its mailbox (${String(error)})`)
+  }
+}
+
 export const register: Register = on => {
   let box = ''
   let stopped = false
@@ -23,15 +33,7 @@ export const register: Register = on => {
     const open = e.status === 'waiting' && e.waitingFor === 'dialog open'
     if (box && open !== dialog) {
       dialog = open
-      marking = marking.then(async () => {
-        try {
-          if (open) await $.fs.write(`${box}/dialog`, String(await $.clock.now()))
-          else await $.fs.remove(`${box}/dialog`)
-        } catch (error) {
-          $.ui.toast(`Kitchen could not mark the dialog in its mailbox (${String(error)})`)
-        }
-      })
-      await marking
+      await (marking = marking.then(() => markDialog($, box, open)))
     }
     return next(e)
   })
@@ -58,8 +60,10 @@ export const register: Register = on => {
     box = `${home}/agents/${execution}/mailbox`
     stopped = await $.fs.exists(`${box}/stopped`)
     // A marker left by an earlier load would hold the queue until a state change no one sends.
+    // A reload during an open dialog drops the hold until Claude's next state change; the
+    // delivery's submit still waits for the session to be idle.
     dialog = false
-    if (await $.fs.exists(`${box}/dialog`)) await $.fs.remove(`${box}/dialog`)
+    await (marking = marking.then(() => markDialog($, box, false)))
     const { version } = await $.session.version()
     await $.fs.write(`${box}/ready`, version)
     const deliver = async (key: string) => {
