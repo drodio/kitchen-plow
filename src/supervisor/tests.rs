@@ -40,6 +40,7 @@ fn active() -> (TestHome, Supervisor) {
         from: None,
         notice: false,
         queued_at: None,
+        finished_at: None,
     });
     // Each Claude execution the tests name has checked in through its delivery mod.
     for execution in ["main-session", "sous-session", "sous-execution"] {
@@ -69,6 +70,7 @@ fn status_metadata_has_names_states_ids_and_times_but_no_text() {
         from: None,
         notice: false,
         queued_at: Some(1_795_000_100),
+        finished_at: None,
     });
     s.state
         .report("t1", "SECRET REPORT TEXT".into(), "completed");
@@ -1737,7 +1739,10 @@ fn status_tickets_lists_only_the_named_tickets_and_their_reports() {
     let error = format!("{:#}", tickets(&mut s, &["t1", "nope"]).unwrap_err());
     assert_eq!(
         error,
-        "No ticket with ID nope in this kitchen. Run `kitchen status --full` to find ticket IDs."
+        format!(
+            "No ticket with ID nope in this kitchen. Run `kitchen status --full` to find ticket IDs. Tickets finished over 6 hours ago are in {}.",
+            s.home.join("archive.jsonl").display()
+        )
     );
     // A shared short ID names no ticket; a full ID names its own.
     let mut twin = s.state.tickets[1].clone();
@@ -2027,4 +2032,110 @@ fn a_move_whose_relaunch_fails_still_owes_its_transcript_copy() {
     assert!(!a.moving, "a failed move is not retried");
     assert!(a.carry, "the next resume must still copy the conversation");
     platform::kill(pid);
+}
+#[test]
+fn pruning_archives_old_finished_work_and_keeps_status_since_cursors_right() {
+    let (home, mut s) = active();
+    let now = crate::pause::now();
+    let old = now - crate::state::RETENTION_SECS - 1;
+    for i in 0..300 {
+        let mut done = s.state.tickets[0].clone();
+        (done.id, done.status, done.queued_at) = (format!("old{i}"), "completed".into(), Some(old));
+        done.text = "x".repeat(4000);
+        s.state.tickets.push(done);
+        s.state
+            .report(&format!("old{i}"), "y".repeat(2000), "completed");
+        let report = s.state.reports.last_mut().unwrap();
+        (report.acknowledged, report.received_at) = (true, Some(old));
+        s.state.tickets.last_mut().unwrap().finished_at = Some(old);
+    }
+    let mut recent = s.state.tickets[0].clone();
+    (recent.id, recent.status, recent.queued_at) = ("recent".into(), "completed".into(), Some(now));
+    s.state.tickets.push(recent);
+    let full = s
+        .command(&request(json!({"op":"status","full":true})))
+        .unwrap();
+    let cursor = full["cursor"].as_str().unwrap().to_owned();
+    s.prune_state(now).unwrap();
+    assert_eq!(
+        ids(
+            &s.command(&request(json!({"op":"status","full":true})))
+                .unwrap(),
+            "tickets"
+        ),
+        ["t1", "recent"]
+    );
+    let saved = fs::metadata(home.path().join("state.json")).unwrap().len();
+    assert!(saved < 20_000, "state.json is {saved} bytes");
+    let archive = fs::read_to_string(home.path().join("archive.jsonl")).unwrap();
+    let lines: Vec<Value> = archive
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 600);
+    assert_eq!(lines[0]["ticket"]["id"], "old0");
+    assert_eq!(lines[0]["ticket"]["text"].as_str().unwrap().len(), 4000);
+    assert!(lines.iter().filter(|l| l.get("report").is_some()).count() == 300);
+    // Nothing kept changed, so a cursor from before the prune sees nothing new.
+    let v = since(&mut s, &cursor).unwrap();
+    assert_eq!((ids(&v, "tickets"), ids(&v, "reports")), (vec![], vec![]));
+    s.state.report("t1", "done".into(), "completed");
+    let v = since(&mut s, &cursor).unwrap();
+    assert_eq!(ids(&v, "tickets"), ["t1"]);
+    assert_eq!(v["reports"].as_array().unwrap().len(), 1);
+    // A second prune with nothing old appends nothing.
+    s.prune_state(now).unwrap();
+    assert_eq!(
+        fs::read_to_string(home.path().join("archive.jsonl")).unwrap(),
+        archive
+    );
+}
+#[test]
+fn a_tick_keeps_old_finished_work_out_of_the_saved_state() {
+    let (home, mut s) = active();
+    for i in 0..200 {
+        let mut done = s.state.tickets[0].clone();
+        (done.id, done.status, done.queued_at) = (format!("old{i}"), "completed".into(), Some(0));
+        done.text = "x".repeat(4000);
+        s.state.tickets.push(done);
+        s.state
+            .report(&format!("old{i}"), "y".repeat(2000), "completed");
+        let report = s.state.reports.last_mut().unwrap();
+        (report.acknowledged, report.received_at) = (true, Some(0));
+        s.state.tickets.last_mut().unwrap().finished_at = Some(0);
+    }
+    s.save().unwrap();
+    s.tick().unwrap();
+    let saved = fs::metadata(home.path().join("state.json")).unwrap().len();
+    assert!(saved < 20_000, "state.json is {saved} bytes");
+    assert_eq!(s.state.tickets.len(), 1);
+}
+#[test]
+fn a_failed_archive_write_keeps_the_state_and_the_supervisor_running() {
+    let (home, mut s) = active();
+    let mut done = s.state.tickets[0].clone();
+    (done.id, done.status, done.queued_at) = ("old".into(), "completed".into(), Some(0));
+    s.state.tickets.push(done);
+    fs::create_dir_all(home.path().join("archive.jsonl")).unwrap();
+    s.tick().unwrap();
+    assert_eq!(s.state.tickets.len(), 2);
+}
+#[test]
+fn a_sous_ticket_finished_on_delivery_records_when() {
+    let (_home, mut s) = active();
+    s.state.tickets[0].cook = "sous".into();
+    s.state
+        .agents
+        .insert("sous".into(), s.state.agents["eng"].clone());
+    let a = s.state.agents.get_mut("sous").unwrap();
+    (a.name, a.active) = ("sous".into(), Some("t1".into()));
+    s.event(
+        "sous",
+        Lifecycle::Delivery {
+            ticket: "t1".into(),
+            refused: None,
+        },
+    );
+    assert_eq!(s.state.tickets[0].status, "completed");
+    assert!(s.state.tickets[0].finished_at.is_some());
 }
