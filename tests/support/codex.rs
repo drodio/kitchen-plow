@@ -121,7 +121,7 @@ fn serve(stream: UnixStream, state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, di
     let mut pending: Vec<(Instant, String, String)> = vec![];
     let mut connected = true;
     let mut checkins: Vec<(Instant, String)> = vec![];
-    // Threads marked unread for a resume; each checks in once its UI process opens it.
+    // Unread threads, new or marked for a resume; each checks in once its UI process opens it.
     let mut opening: Vec<String> = vec![];
     while !stop.load(Ordering::Relaxed) {
         opening.retain(|tid| {
@@ -212,7 +212,7 @@ fn serve(stream: UnixStream, state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, di
                     json!({"method":"turn/started","params":{"threadId":tid,"turn":{"id":id}}}),
                 );
                 if role {
-                    checkins.push((Instant::now() + Duration::from_millis(150), tid.into()));
+                    opening.push(tid.into());
                     send(
                         &mut ws,
                         json!({"method":"turn/completed","params":{"threadId":tid,"turn":turn}}),

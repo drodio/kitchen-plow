@@ -36,8 +36,12 @@ launch_env = {k:os.environ.get(k) for k in ['CLAUDE_CODE_CHILD_SESSION','CLAUDE_
 launch_env['rex'] = sorted(k for k in os.environ if k.startswith(('REX_', 'OSC7577_', 'TERM_PROGRAM')))
 (root / 'launch-env.json').write_text(json.dumps(launch_env))
 if sys.argv[1:2] == ['resume']:
-    # Opening the thread is what makes the mock app server report the UI's check-in.
-    (fixture / f'codex-ui-{sys.argv[2]}').touch()
+    # Opening the thread is what makes the mock app server report the UI's check-in. As in Codex, a
+    # window given -c is on a private server, which reports nothing, unless --remote names the shared one.
+    remote = sys.argv[sys.argv.index('--remote') + 1] if '--remote' in sys.argv else ''
+    shared = remote.startswith('unix://') and os.path.realpath(remote[7:]) == os.path.realpath(fixture / 'codex.sock')
+    if shared or '-c' not in sys.argv:
+        (fixture / f'codex-ui-{sys.argv[2]}').touch()
     while True:
         time.sleep(1)
 

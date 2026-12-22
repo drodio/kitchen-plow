@@ -36,11 +36,7 @@ pub struct Client {
 }
 impl Client {
     pub fn connect() -> Result<Self> {
-        let path = codex_home()?.join("app-server-control/app-server-control.sock");
-        #[cfg(feature = "test-host")]
-        let path = env::var_os("KITCHEN_TEST_CODEX_SOCKET")
-            .map(std::path::PathBuf::from)
-            .unwrap_or(path);
+        let path = control_socket()?;
         if !path.exists() {
             let mut start = Command::new("codex");
             // The daemon serves every kitchen, so it takes no supervisor's kitchen either.
@@ -422,6 +418,14 @@ fn codex_home() -> Result<std::path::PathBuf> {
         }
     })
 }
+/// Where Codex's shared daemon listens.
+fn control_socket() -> Result<std::path::PathBuf> {
+    #[cfg(feature = "test-host")]
+    if let Some(path) = env::var_os("KITCHEN_TEST_CODEX_SOCKET") {
+        return Ok(path.into());
+    }
+    Ok(codex_home()?.join("app-server-control/app-server-control.sock"))
+}
 fn launch(home: &Path, agent: &Agent) -> Result<Launch> {
     std::fs::create_dir_all(home.join("agents").join(&agent.execution))?;
     let program = String::from("codex");
@@ -435,6 +439,10 @@ fn launch(home: &Path, agent: &Agent) -> Result<Launch> {
             // Codex's startup menu for a newer version would hold the cook until someone answers it.
             "-c".into(),
             "check_for_update_on_startup=false".into(),
+            // With that setting alone the window starts a private server, where kitchen never sees
+            // it open the thread.
+            "--remote".into(),
+            format!("unix://{}", control_socket()?.display()),
         ],
         cwd: agent.cwd.clone(),
         env: session::environment(home, &agent.name, &agent.execution)?,

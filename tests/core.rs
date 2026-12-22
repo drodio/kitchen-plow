@@ -2368,7 +2368,9 @@ fn codex_threads_queue_and_report_through_control_socket() {
                 "resume",
                 a["session"],
                 "-c",
-                "check_for_update_on_startup=false"
+                "check_for_update_on_startup=false",
+                "--remote",
+                format!("unix://{}", k.home.path().join("codex.sock").display())
             ])
         );
     }
