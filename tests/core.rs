@@ -2362,7 +2362,15 @@ fn codex_threads_queue_and_report_through_control_socket() {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(args, json!(["resume", a["session"]]));
+        assert_eq!(
+            args,
+            json!([
+                "resume",
+                a["session"],
+                "-c",
+                "check_for_update_on_startup=false"
+            ])
+        );
     }
     let requests = mock.requests();
     let turns: Vec<_> = requests

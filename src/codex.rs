@@ -432,6 +432,9 @@ fn launch(home: &Path, agent: &Agent) -> Result<Launch> {
         args: vec![
             "resume".into(),
             agent.session.clone().context("missing Codex thread id")?,
+            // Codex's startup menu for a newer version would hold the cook until someone answers it.
+            "-c".into(),
+            "check_for_update_on_startup=false".into(),
         ],
         cwd: agent.cwd.clone(),
         env: session::environment(home, &agent.name, &agent.execution)?,
