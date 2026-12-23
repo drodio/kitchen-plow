@@ -8282,13 +8282,14 @@ fn transcript_prints_what_was_said_since_its_cursor() {
     let saved = PathBuf::from(agent(&ready, "worker")["transcript"].as_str().unwrap());
     let first = k.call(&["transcript", "worker"]);
     assert_eq!(first["turns"], json!([]), "{first}");
-    let said = json!({"type":"assistant","timestamp":"2026-01-02T03:04:05Z","message":{"content":[{"type":"text","text":"Done."}]}});
+    let time = chrono::Utc::now().to_rfc3339();
+    let said = json!({"type":"assistant","timestamp":time,"message":{"content":[{"type":"text","text":"Done."}]}});
     fs::write(&saved, format!("{said}\n")).unwrap();
     let cursor = first["cursor"].as_str().unwrap();
     let next = k.call(&["transcript", "worker", "--since", cursor]);
     assert_eq!(
         next["turns"],
-        json!([{"role":"assistant","text":"Done.","time":"2026-01-02T03:04:05Z"}])
+        json!([{"role":"assistant","text":"Done.","time":time}])
     );
     assert_ne!(next["cursor"], first["cursor"]);
 }
