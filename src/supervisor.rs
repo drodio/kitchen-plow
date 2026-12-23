@@ -1639,6 +1639,23 @@ impl Supervisor {
                     json!({"agent":a.name,"state":a.state(alive),"lines":screen.lines().collect::<Vec<_>>()}),
                 )
             }
+            Request::Transcript { name } => {
+                let a = self
+                    .state
+                    .agents
+                    .get(name)
+                    .with_context(|| self.unknown_agent(name))?;
+                Ok(serde_json::to_value(crate::transcript::Source {
+                    agent: a.name.clone(),
+                    backend: a.backend,
+                    session: a.session.clone(),
+                    path: a.transcript.clone(),
+                    codex_home: match a.backend {
+                        Backend::Codex => Some(crate::codex::home_of(&self.home, a)?),
+                        _ => None,
+                    },
+                })?)
+            }
             Request::Press {
                 name,
                 key: input,

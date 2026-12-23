@@ -8103,3 +8103,24 @@ fn a_codex_account_reads_its_own_config_and_refuses_missing_profiles() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("has no launcher command"));
     assert_eq!(k.call(&["status"])["agents"].as_array().unwrap().len(), 1);
 }
+/// The whole command, from a hired cook's saved file to its turns; `src/transcript.rs` tests what
+/// counts as one.
+#[test]
+fn transcript_prints_what_was_said_since_its_cursor() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker", "--role", "eng"]);
+    let ready = k.wait(|s| agent(s, "worker")["ready"] == true);
+    let saved = PathBuf::from(agent(&ready, "worker")["transcript"].as_str().unwrap());
+    let first = k.call(&["transcript", "worker"]);
+    assert_eq!(first["turns"], json!([]), "{first}");
+    let said = json!({"type":"assistant","timestamp":"2026-01-02T03:04:05Z","message":{"content":[{"type":"text","text":"Done."}]}});
+    fs::write(&saved, format!("{said}\n")).unwrap();
+    let cursor = first["cursor"].as_str().unwrap();
+    let next = k.call(&["transcript", "worker", "--since", cursor]);
+    assert_eq!(
+        next["turns"],
+        json!([{"role":"assistant","text":"Done.","time":"2026-01-02T03:04:05Z"}])
+    );
+    assert_ne!(next["cursor"], first["cursor"]);
+}

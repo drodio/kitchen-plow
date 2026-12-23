@@ -440,6 +440,14 @@ fn codex_home() -> Result<std::path::PathBuf> {
     Ok(std::fs::canonicalize(&path).unwrap_or(path))
 }
 
+/// The folder an agent's Codex saves its conversations in.
+pub fn home_of(home: &Path, agent: &Agent) -> Result<PathBuf> {
+    match &agent.account {
+        Some(name) => crate::kitchen_json::read(home)?.codex_home(name),
+        None => codex_home(),
+    }
+}
+
 /// The login folder an agent runs with. A named account's agent is also told the default one, so a
 /// kitchen it opens keeps that as its own default.
 fn home_vars(agent: &Agent, directory: &Path) -> Result<Vec<(String, String)>> {

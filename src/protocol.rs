@@ -133,6 +133,10 @@ pub enum Request {
         #[serde(default)]
         full: bool,
     },
+    /// Where an agent's conversation is saved; the CLI reads it.
+    Transcript {
+        name: String,
+    },
     Press {
         name: String,
         key: String,
