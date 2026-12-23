@@ -18,6 +18,7 @@ mod statusline;
 mod supervisor;
 #[cfg(feature = "test-host")]
 mod test_host;
+mod transcript;
 mod update;
 
 use anyhow::{Context, Result, bail};
@@ -172,6 +173,17 @@ enum Action {
         /// Include all available scrollback.
         #[arg(long)]
         full: bool,
+    },
+    /// Show what was said to a Claude or Codex agent and what it said, as JSON turns without tool
+    /// calls or their output.
+    ///
+    /// Without --since it prints no turns, only the cursor for now: pass that to the next call.
+    /// `more: true` means further turns wait behind the new cursor.
+    Transcript {
+        name: String,
+        /// Print the turns after the cursor from an earlier `kitchen transcript` of this agent.
+        #[arg(long)]
+        since: Option<String>,
     },
     /// Press one key when the expected text is present.
     Press {
@@ -337,6 +349,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
     }
     let mut warnings = Vec::new();
     let mut extra = serde_json::Map::new();
+    let mut transcript_since = None;
     let mut stopped = None;
     let wait_for_check_in = matches!(
         cli.command,
@@ -529,6 +542,10 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
         },
         Action::Release { name } => Request::Release { name },
         Action::Peek { name, full } => Request::Peek { name, full },
+        Action::Transcript { name, since } => {
+            transcript_since = since;
+            Request::Transcript { name }
+        }
         Action::Press { name, key, expect } => Request::Press { name, key, expect },
         Action::Type { name, text, expect } => Request::Type { name, text, expect },
         Action::Hook
@@ -559,6 +576,9 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
                 Request::StatusChanges { .. } if unknown => anyhow::anyhow!(
                     "This kitchen's supervisor does not support status filters. Run `kitchen status --full` without filters."
                 ),
+                Request::Transcript { .. } if unknown => anyhow::anyhow!(
+                    "UNSUPPORTED: This kitchen's supervisor does not support transcripts. Restart the supervisor with a version that supports `kitchen transcript`."
+                ),
                 _ if schedules && unknown => anyhow::anyhow!(
                     "UNSUPPORTED: This kitchen's supervisor does not support schedules. Restart the supervisor with a version that supports `kitchen schedule`."
                 ),
@@ -566,6 +586,10 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             }
         })?,
     };
+    if matches!(request, Request::Transcript { .. }) {
+        let source = serde_json::from_value(response)?;
+        return output(&transcript::read(&source, transcript_since.as_deref())?);
+    }
     if request == Request::ScheduleLs {
         return output(&response["schedules"]);
     }

@@ -2139,3 +2139,26 @@ fn a_sous_ticket_finished_on_delivery_records_when() {
     assert_eq!(s.state.tickets[0].status, "completed");
     assert!(s.state.tickets[0].finished_at.is_some());
 }
+#[test]
+fn transcript_says_where_an_agents_conversation_is_saved() {
+    let (_home, mut s) = active();
+    let a = s.state.agents.get_mut("eng").unwrap();
+    (a.session, a.transcript) = (Some("s1".into()), Some("/saved/s1.jsonl".into()));
+    let source = s
+        .command(&request(json!({"op":"transcript","name":"eng"})))
+        .unwrap();
+    assert_eq!(source["backend"], "claude", "{source}");
+    assert_eq!(
+        (&source["session"], &source["path"], &source["codex_home"]),
+        (&json!("s1"), &json!("/saved/s1.jsonl"), &Value::Null)
+    );
+    s.state.agents.get_mut("eng").unwrap().backend = Backend::Codex;
+    let source = s
+        .command(&request(json!({"op":"transcript","name":"eng"})))
+        .unwrap();
+    assert!(source["codex_home"].is_string(), "{source}");
+    assert!(
+        s.command(&request(json!({"op":"transcript","name":"nobody"})))
+            .is_err()
+    );
+}
