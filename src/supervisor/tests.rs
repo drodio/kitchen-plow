@@ -1942,7 +1942,7 @@ fn a_ticket_the_mod_never_takes_blocks_the_cook_and_goes_out_once_released() {
     assert!(mailbox.join("t1.json").exists() && !mailbox.join("t2.json").exists());
     assert_eq!(s.state.reports.len(), 1);
     // Stalled again, it is reported again.
-    backdate(&mailbox.join("t1.json"), 122);
+    backdate(&mailbox.join("t1.json"), 300);
     s.tick().unwrap();
     assert_eq!(s.state.reports.len(), 2);
 }
@@ -2015,6 +2015,8 @@ fn an_unclaimed_ticket_returns_to_the_queue_when_the_conversation_or_claude_ends
     s.tick().unwrap();
     assert_eq!(s.state.tickets[0].status, "queued");
     assert!(s.state.agents["eng"].active.is_none() && !mailbox.exists());
+    // Nothing is posted any more, so it no longer says the ticket goes out on its own.
+    assert_eq!(blocked_kind(&mut s), Value::Null);
 }
 
 /// A hook from eng's Claude during the prompt someone typed at it.
@@ -2043,6 +2045,26 @@ fn an_approval_or_a_stop_during_a_stall_takes_over_until_it_is_settled() {
     s.tick().unwrap();
     s.tick().unwrap();
     assert_eq!(blocked_kind(&mut s), "unclaimed");
+}
+
+/// The refusal cleared the typed turn too, so its end was never seen: its reply was lost and the
+/// cook stayed blocked on an approval already given.
+#[test]
+fn a_ticket_refused_during_a_typed_turn_leaves_that_turn_running() {
+    let (_home, mut s, mailbox) = stalled();
+    typed(&mut s, "UserPromptSubmit");
+    typed(&mut s, "PermissionRequest");
+    fs::rename(mailbox.join("t1.json"), mailbox.join("t1.claimed")).unwrap();
+    s.tick().unwrap();
+    fs::write(mailbox.join("t1.refused"), "the claim gave no answer").unwrap();
+    s.tick().unwrap();
+    assert_eq!(s.state.tickets[0].status, "failed");
+    assert!(s.state.agents["eng"].busy && !mailbox.join("t2.json").exists());
+    typed(&mut s, "Stop");
+    assert!(s.state.reports.iter().any(|r| r.text == "hi"));
+    s.tick().unwrap();
+    assert_eq!(blocked_kind(&mut s), Value::Null);
+    assert!(mailbox.join("t2.json").exists());
 }
 
 /// `queued` means the ticket can't have run, so a claim ends that whatever else blocks the cook.

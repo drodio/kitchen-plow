@@ -41,6 +41,9 @@ fn requeue_unclaimed(home: &Path, a: &mut Agent, tickets: &mut [Ticket]) -> bool
     }
     t.status = "queued".into();
     a.active = None;
+    if a.is_stalled() {
+        a.blocked = None;
+    }
     true
 }
 
@@ -1988,7 +1991,12 @@ impl Supervisor {
                     }
                     None => t.status = "delivered".into(),
                     Some(why) => {
-                        (a.active, a.busy, a.prompt, a.ticket_prompt) = (None, false, None, None);
+                        // A turn someone typed at a cook goes on; only the refused prompt's own is
+                        // over. The sous's prompts aren't matched to its tickets.
+                        if name == "sous" || a.prompt == a.ticket_prompt || a.prompt.is_none() {
+                            (a.busy, a.prompt) = (false, None);
+                        }
+                        (a.active, a.ticket_prompt) = (None, None);
                         let why = format!("Claude refused the ticket: {why}");
                         self.state.report(&ticket, why, "failed");
                     }
