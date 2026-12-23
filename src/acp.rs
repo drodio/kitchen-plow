@@ -1,17 +1,22 @@
 //! Agent Client Protocol (ACP) over stdio: JSON-RPC 2.0, one message per line, as `hermes acp`
 //! speaks it (hermes-agent v1.0.3, agent-client-protocol 0.9). The client owns the agent
-//! process; a reader thread turns its stdout into messages, and `poll` turns those into events.
+//! process; a reader thread turns its stdout into messages, and `poll` turns those into events. A
+//! writer thread feeds its stdin, so an agent that isn't reading never holds up the caller.
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 pub const PROTOCOL_VERSION: u64 = 1;
+/// Why a prompt failed when the agent went away before ending it.
+pub const GONE: &str = "the agent closed the connection mid-turn";
 /// How often a wait for a message checks that the agent is still running.
 const EXIT_CHECK: Duration = Duration::from_millis(100);
 /// How long an exited agent's last output may take to be read.
@@ -59,7 +64,10 @@ pub struct Client {
     child: Child,
     /// Once the agent is reaped, when to stop waiting for its last output.
     drained: Option<Instant>,
-    stdin: ChildStdin,
+    /// Lines for the writer thread.
+    outgoing: Sender<Vec<u8>>,
+    /// Ends the agent at the next wait: set by `stopper`, or when a write to it fails.
+    stop: Arc<AtomicBool>,
     incoming: Receiver<Value>,
     /// Events met while waiting for a response, for the next `poll`.
     held: VecDeque<Event>,
@@ -85,7 +93,7 @@ impl Client {
             .process_group(0)
             .spawn()
             .with_context(|| format!("start {}", Path::new(command.get_program()).display()))?;
-        let stdin = child.stdin.take().context("agent stdin")?;
+        let mut stdin = child.stdin.take().context("agent stdin")?;
         let stdout = child.stdout.take().context("agent stdout")?;
         let (tx, incoming) = mpsc::channel();
         std::thread::spawn(move || {
@@ -106,10 +114,22 @@ impl Client {
                 }
             }
         });
+        let (outgoing, lines) = mpsc::channel::<Vec<u8>>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let broken = stop.clone();
+        std::thread::spawn(move || {
+            for line in lines {
+                if stdin.write_all(&line).and_then(|()| stdin.flush()).is_err() {
+                    broken.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        });
         Ok(Client {
             child,
             drained: None,
-            stdin,
+            outgoing,
+            stop,
             incoming,
             held: VecDeque::new(),
             next_id: 0,
@@ -118,6 +138,12 @@ impl Client {
             permission,
             closed: false,
         })
+    }
+
+    /// A flag that, once set, ends the agent within `EXIT_CHECK` of any wait on it, for a caller
+    /// that has handed the client to another thread.
+    pub fn stopper(&self) -> Arc<AtomicBool> {
+        self.stop.clone()
     }
 
     pub fn initialize(&mut self, wait: Duration) -> Result<Agent> {
@@ -243,7 +269,9 @@ impl Client {
     fn receive(&mut self, wait: Duration) -> Result<Value, RecvTimeoutError> {
         let deadline = Instant::now() + wait;
         loop {
-            if self.drained.is_none() && crate::platform::exited(&self.child) {
+            if self.drained.is_none()
+                && (self.stop.load(Ordering::Relaxed) || crate::platform::exited(&self.child))
+            {
                 self.kill();
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -270,7 +298,7 @@ impl Client {
         open.into_iter()
             .map(|prompt| Event::Failed {
                 prompt,
-                message: "the agent closed the connection mid-turn".into(),
+                message: GONE.into(),
             })
             .chain([Event::Closed])
             .collect()
@@ -411,10 +439,10 @@ impl Client {
     fn write(&mut self, message: &Value) -> Result<()> {
         let mut line = serde_json::to_vec(message)?;
         line.push(b'\n');
-        self.stdin
-            .write_all(&line)
-            .and_then(|()| self.stdin.flush())
-            .context("write to the agent")
+        if crate::platform::exited(&self.child) || self.outgoing.send(line).is_err() {
+            bail!("the agent has gone");
+        }
+        Ok(())
     }
 }
 
@@ -731,6 +759,32 @@ mod tests {
             matches!(&events[..], [Event::Failed { prompt, .. }, Event::Closed] if *prompt == lost),
             "only the prompt that went out fails: {events:?}"
         );
+    }
+
+    #[test]
+    fn a_prompt_the_agent_isnt_reading_doesnt_hold_up_its_sender() {
+        let mut command = Command::new("sleep");
+        command.arg("5");
+        let mut client = Client::spawn(command, Permission::Reject).unwrap();
+        let started = Instant::now();
+        // More than a pipe holds.
+        client.prompt("sess-1", &"x".repeat(1 << 20)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_prompt_to_an_agent_that_closed_its_input_fails() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exec <&-; echo; exec sleep 30"]);
+        let mut client = Client::spawn(command, Permission::Reject).unwrap();
+        // Either the write is refused at once or the turn it started fails.
+        if let Ok(prompt) = client.prompt("sess-1", &"x".repeat(1 << 20)) {
+            let events = until(&mut client, |e| *e == Event::Closed);
+            assert!(
+                matches!(&events[..], [Event::Failed { prompt: p, .. }, Event::Closed] if *p == prompt),
+                "{events:?}"
+            );
+        }
     }
 
     #[test]

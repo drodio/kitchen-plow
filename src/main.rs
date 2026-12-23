@@ -1,9 +1,9 @@
-#[cfg(test)]
 mod acp;
 mod agy;
 mod claude;
 mod codex;
 mod context;
+mod hermes;
 mod host;
 mod kitchen_json;
 mod pause;

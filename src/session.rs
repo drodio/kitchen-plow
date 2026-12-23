@@ -210,6 +210,7 @@ pub enum Backend {
     Claude,
     Codex,
     Agy,
+    Hermes,
 }
 
 impl Backend {
@@ -218,6 +219,10 @@ impl Backend {
             Self::Claude => &crate::codex::TIERS,
             Self::Codex => &["fable", "sonnet", "opus"],
             Self::Agy => &[],
+            Self::Hermes if model.is_some() => {
+                bail!("Hermes runs the model chosen in `hermes setup`; hire it without --model")
+            }
+            Self::Hermes => &[],
         };
         if model.is_some_and(|m| other.contains(&m)) {
             bail!("model shorthand belongs to the other backend; select the matching backend")

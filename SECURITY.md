@@ -20,7 +20,9 @@ Security fixes ship in the latest release; older releases are not patched.
 - **Local user permissions.** Kitchen runs each agent as the local user who
   opened the kitchen, with that user's filesystem and process permissions. It
   is not a sandbox against the local user or processes running as that user.
-  Setting `permissions = "yolo"` turns off agents' permission checks.
+  Setting `permissions = "yolo"` turns off agents' permission checks. Hermes
+  cooks have nobody to ask, so in the default mode kitchen refuses every
+  permission request a Hermes agent makes; with `yolo` it allows each once.
 - **Global agent config and accounts.** Kitchen does not edit your global
   agent configuration, but agents still load your global Claude Code or `agy`
   config, MCP servers, and plugins and act with your accounts. Codex cooks
