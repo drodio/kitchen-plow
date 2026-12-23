@@ -220,11 +220,14 @@ test('while a Claude dialog holds the session the mod claims nothing, and goes o
   // Heard again while it is still open, it keeps its marker, which kitchen reports once.
   const marked = box.get('dialog')
   await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await clock.advance(1000)
   expect(box.get('dialog')).toBe(marked)
   // A permission prompt is kitchen's to report through its hook, not a dialog.
   await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await clock.advance(1000)
   expect(box.has('dialog')).toBe(false)
   await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await clock.advance(1000)
   await $.session.state({ status: 'idle' })
   await clock.advance(1000)
   expect(box.has('dialog')).toBe(false)
@@ -261,42 +264,51 @@ test('a dialog Claude reports before the mod has its mailbox still holds the que
   expect(submitted).toEqual(['queued'])
 })
 
-test('a dialog marker that could not be removed goes at the next state change', async ($, on) => {
+test('a dialog marker that could not be removed goes a second later', async ($, on) => {
   const clock = mock.clock(on)
   let removals = 0
+  const box = mailbox(on, {}, undefined, undefined, undefined, () => {
+    if (++removals < 3) throw new Error('EIO')
+  })
   const toasts: string[] = []
   on('ui.toast', (_, e) => (toasts.push(String(e.text ?? e)), { value: undefined }))
-  const box = mailbox(on, {}, undefined, undefined, undefined, () => {
-    if (++removals === 1) throw new Error('EIO')
-  })
   on('session.state', (_, e) => ({ status: e.status }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await clock.advance(1000)
   await $.session.state({ status: 'idle' })
+  await clock.advance(2000)
   expect(box.has('dialog')).toBe(true)
-  await clock.settle()
+  // One problem is shown once, however often it is met.
   expect(toasts).toHaveLength(1)
-  await $.session.state({ status: 'busy' })
+  await clock.advance(1000)
   expect(box.has('dialog')).toBe(false)
 })
 
-test('a dialog marker whose removal never answers holds up later ones only until it is given up on', async ($, on) => {
+test('a marker removal that lands late does not free a cook on its next dialog', async ($, on) => {
   const clock = mock.clock(on)
   let removals = 0
+  let land = () => {}
   const box = mailbox(on, {}, undefined, undefined, undefined, () => {
-    if (++removals === 1) return new Promise<void>(() => {})
+    if (++removals === 1) return new Promise<void>(resolve => (land = resolve))
   })
-  const toasts: string[] = []
-  on('ui.toast', (_, e) => (toasts.push(String(e.text ?? e)), { value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
   on('session.state', (_, e) => ({ status: e.status }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
-  void $.session.state({ status: 'idle' })
-  await clock.settle()
-  void $.session.state({ status: 'busy' })
-  await clock.advance(19_000)
-  expect(box.has('dialog')).toBe(true)
-  await clock.advance(2000)
+  await clock.advance(1000)
+  await $.session.state({ status: 'idle' })
+  // Given up on after 20 seconds, the removal is tried again.
+  await clock.advance(22_000)
   expect(box.has('dialog')).toBe(false)
-  expect(toasts).toHaveLength(1)
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await clock.advance(1000)
+  const marked = box.get('dialog')
+  expect(marked).toBeDefined()
+  land()
+  await clock.settle()
+  expect(box.has('dialog')).toBe(false)
+  await clock.advance(1000)
+  // The same dialog, so the same marker: kitchen reports it once.
+  expect(box.get('dialog')).toBe(marked)
 })
