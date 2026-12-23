@@ -2115,12 +2115,12 @@ impl Supervisor {
                     reason: "stopped; Claude takes no tickets until someone types at it".into(),
                     since: crate::pause::now(),
                     reported: true,
+                    behind: None,
                 });
                 self.state
                     .untracked(name, format!("stopped:{mark}"), text, "blocked");
             }
             Lifecycle::Stopped(None) => a.blocked = None,
-            // Behind another block (a permission prompt) the dialog waits: that one is reported.
             Lifecycle::Dialog(Some(mark)) => {
                 let text = format!(
                     "Cook {name} is held by a Claude dialog (an account choice after a login change, or the usage-limit menu, for example), so its queue waits until the dialog closes. Read it with kitchen peek {name} before pressing any key, since Enter takes the highlighted choice, then answer it with kitchen press {name} KEY --expect TEXT."
@@ -2131,9 +2131,9 @@ impl Supervisor {
                 self.state
                     .block_with(name, kind, id, reason.into(), text, key);
             }
-            // Told only while the block is the dialog's own.
+            // Told only while the block is the dialog's own. A Stop comes back from its marker.
             Lifecycle::Dialog(None) => {
-                a.blocked = None;
+                a.blocked = a.blocked.take().and_then(|b| b.behind).map(|b| *b);
                 if let Some(ticket) = &a.active {
                     claude::restart_wait(&self.home, a, ticket);
                 }

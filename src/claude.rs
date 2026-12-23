@@ -1,5 +1,5 @@
 use crate::session::{Adapter, Backend, Events, Lifecycle};
-use crate::state::{Agent, State, Ticket};
+use crate::state::{Agent, BlockKind, State, Ticket};
 use crate::{platform, session::Launch, settings::Permissions};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -192,7 +192,8 @@ impl Adapter for Claude {
             .values()
             .filter(|a| a.backend == Backend::Claude)
         {
-            if a.startup_deadline.is_some() && mod_ready(home, a) {
+            let checked_in = a.startup_deadline.is_some() && mod_ready(home, a);
+            if checked_in {
                 facts.push((a.name.clone(), Lifecycle::CheckedIn));
             }
             // The sous is never blocked by a Stop or a dialog: its mod still holds its deliveries.
@@ -200,20 +201,26 @@ impl Adapter for Claude {
                 let mark = |id: &str| fs::read_to_string(mailbox(home, a).join(id)).ok();
                 let blocked = |id: &str| a.blocked.as_ref().is_some_and(|b| b.id == id);
                 let (stopped, dialog) = (mark(STOPPED), mark(DIALOG));
-                // Each is told only when it differs from the block in place, so a hold that ends
-                // behind another's block says nothing and leaves that block alone.
+                // A cook that never checked in, or whose restart failed, has no dialog to answer.
+                let unstarted = a.blocked.as_ref().and_then(|b| b.kind) == Some(BlockKind::Startup)
+                    && !checked_in;
+                // Each is told only when the block in place differs, and a hold that ended goes
+                // first, so the other takes over in the same poll and no ticket is sent between
+                // them. A dialog shows over a Stop: the Stop's advice is to type and press Enter,
+                // which could answer the dialog.
                 let mut holds = Vec::new();
-                if stopped.is_some() != blocked(STOPPED) {
-                    holds.push(Lifecycle::Stopped(stopped));
+                if blocked(STOPPED) && stopped.is_none() {
+                    holds.push(Lifecycle::Stopped(None));
                 }
-                if dialog.is_some() != blocked(DIALOG) {
-                    let closed = dialog.is_none();
-                    holds.push(Lifecycle::Dialog(dialog));
-                    // The hold that ended goes first, so the other takes over in the same poll
-                    // and no ticket is sent between them.
-                    if closed {
-                        holds.reverse();
+                if blocked(DIALOG) && dialog.is_none() {
+                    holds.push(Lifecycle::Dialog(None));
+                }
+                if dialog.is_some() {
+                    if !blocked(DIALOG) && !unstarted {
+                        holds.push(Lifecycle::Dialog(dialog));
                     }
+                } else if stopped.is_some() && !blocked(STOPPED) {
+                    holds.push(Lifecycle::Stopped(stopped));
                 }
                 facts.extend(holds.into_iter().map(|hold| (a.name.clone(), hold)));
             }

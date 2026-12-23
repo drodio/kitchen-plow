@@ -94,10 +94,14 @@ export const register: Register = on => {
         const file = `${box}/dialog`
         // Kept while the dialog is open: a marker put back is the same one, reported once.
         if (!dialog) opened = ''
-        else if (!opened) opened = String(await $.clock.now())
+        else if (!opened) opened = String(await within('reading the clock', Promise.resolve($.clock.now())))
         const marked = await within('looking for a dialog marker', $.fs.exists(file))
-        if (dialog && opened && !marked) await within('marking a dialog', $.fs.write(file, opened))
-        else if (!dialog && marked) await within('clearing a dialog marker', $.fs.remove(file))
+        if (dialog && opened && !marked) {
+          // Written aside, then moved into place: a write isn't atomic, and kitchen polls the file.
+          await within('marking a dialog', $.fs.write(`${file}.new`, opened))
+          const placed = await within('placing a dialog marker', $.process.run(['/bin/mv', `${file}.new`, file]))
+          if (placed.exitCode !== 0) throw new Error(`kitchen delivery: placing a dialog marker failed: ${placed.stderr}`)
+        } else if (!dialog && marked) await within('clearing a dialog marker', $.fs.remove(file))
         unmarked = ''
       } catch (error) {
         if (String(error) !== unmarked) {

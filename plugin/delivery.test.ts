@@ -10,6 +10,7 @@ function mailbox(
   list?: (box: Map<string, string>) => Promise<void> | void,
   run?: (argv: string[]) => Promise<void> | void,
   remove?: () => Promise<void> | void,
+  write?: (name: string, box: Map<string, string>) => Promise<void> | void,
 ) {
   const box = new Map(Object.entries(files))
   mock.env(on, { KITCHEN_INSTANCE: '/k', KITCHEN_EXECUTION: 'x' })
@@ -22,7 +23,12 @@ function mailbox(
     return { value }
   })
   on('fs.read', (_, e) => ({ value: box.get(e.path.slice(BOX.length + 1)) ?? '' }))
-  on('fs.write', (_, e) => (box.set(e.path.slice(BOX.length + 1), e.text), { value: undefined }))
+  on('fs.write', async (_, e) => {
+    const name = e.path.slice(BOX.length + 1)
+    await write?.(name, box)
+    box.set(name, e.text)
+    return { value: undefined }
+  })
   on('fs.exists', (_, e) => ({ value: box.has(e.path.slice(BOX.length + 1)) }))
   on('fs.remove', async (_, e) => (await remove?.(), box.delete(e.path.slice(BOX.length + 1)), { value: undefined }))
   on('process.run', async (_, e) => {
@@ -311,4 +317,49 @@ test('a marker removal that lands late does not free a cook on its next dialog',
   await clock.advance(1000)
   // The same dialog, so the same marker: kitchen reports it once.
   expect(box.get('dialog')).toBe(marked)
+})
+
+test('kitchen never finds a dialog marker empty, even when its write fails halfway', async ($, on) => {
+  const clock = mock.clock(on)
+  let writes = 0
+  // As a full disk leaves it: the file is there, with nothing in it.
+  const box = mailbox(on, {}, undefined, undefined, undefined, undefined, (name, box) => {
+    if (!name.startsWith('dialog') || ++writes > 1) return
+    box.set(name, '')
+    throw new Error('ENOSPC')
+  })
+  on('ui.toast', () => ({ value: undefined }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await clock.advance(1000)
+  expect(writes).toBe(1)
+  expect(box.has('dialog')).toBe(false)
+  await clock.advance(1000)
+  expect(box.get('dialog')).toBeTruthy()
+})
+
+test('a clock that never answers does not stop the dialog marker for good', async ($, on) => {
+  let hang = false
+  let asked = 0
+  // The mock clock with one reading that never comes.
+  const hanging = ((event: string, hook: (...args: unknown[]) => unknown) =>
+    (on as (event: string, hook: (...args: unknown[]) => unknown) => void)(event, (...args) => {
+      if (event !== 'clock.now' || !hang) return hook(...args)
+      asked++
+      hang = false
+      return new Promise(() => {})
+    })) as typeof on
+  const clock = mock.clock(hanging)
+  const box = mailbox(on, {})
+  on('ui.toast', () => ({ value: undefined }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  hang = true
+  await clock.advance(1000)
+  expect(asked).toBe(1)
+  expect(box.has('dialog')).toBe(false)
+  await clock.advance(22_000)
+  expect(box.has('dialog')).toBe(true)
 })

@@ -147,6 +147,10 @@ pub struct Blocked {
     pub since: u64,
     /// Always true: a block is reported when it starts. Version 2 readers require the field.
     pub reported: bool,
+    /// The permission prompt one of Claude's dialogs is shown in front of. It shows again when the
+    /// dialog closes: kitchen isn't told when a prompt is answered, so it may still wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind: Option<Box<Blocked>>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Ticket {
@@ -274,16 +278,36 @@ impl State {
             return;
         }
         let a = self.agents.get_mut(name).unwrap();
-        if a.blocked.is_some() && (!a.is_stalled() || kind == BlockKind::Unclaimed) {
-            return;
-        }
-        a.blocked = Some(Blocked {
+        let stalled = a.is_stalled();
+        let dialog = id == crate::claude::DIALOG;
+        let mut block = Blocked {
             id,
             kind: Some(kind),
             reason,
             since: crate::pause::now(),
             reported: true,
-        });
+            behind: None,
+        };
+        match &mut a.blocked {
+            // A permission prompt waits behind an open dialog, and is reported all the same.
+            Some(shown)
+                if shown.id == crate::claude::DIALOG
+                    && kind == BlockKind::Approval
+                    && !dialog
+                    && shown.behind.is_none() =>
+            {
+                shown.behind = Some(Box::new(block));
+            }
+            // A dialog takes over from any block, since it is what someone must answer first.
+            Some(shown) if dialog && shown.id != crate::claude::DIALOG => {
+                if shown.kind == Some(BlockKind::Approval) {
+                    block.behind = Some(Box::new(shown.clone()));
+                }
+                a.blocked = Some(block);
+            }
+            Some(_) if !stalled || kind == BlockKind::Unclaimed => return,
+            _ => a.blocked = Some(block),
+        }
         if name == "sous" {
             return;
         }
