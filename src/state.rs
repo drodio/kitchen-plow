@@ -142,6 +142,9 @@ pub struct Ticket {
     /// When the ticket was queued, unix seconds; absent on tickets saved before it was recorded.
     #[serde(default)]
     pub queued_at: Option<u64>,
+    /// When the ticket stopped being pending, unix seconds; a prune ages a finished ticket from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Report {
@@ -176,7 +179,7 @@ pub struct State {
     pub schedules: Vec<crate::schedule::Schedule>,
 }
 impl State {
-    /// A new ticket's id, unlike any ticket's before it: lookups by id take the first match.
+    /// A new ticket's id, unlike any ticket's still in the state: lookups by id take the first match.
     pub fn ticket_id(&self) -> String {
         self.unused_id(short_id)
     }
@@ -301,6 +304,7 @@ impl State {
         }
         if let Some(t) = self.tickets.iter_mut().find(|t| t.id == ticket) {
             t.status = outcome.into();
+            t.finished_at = Some(crate::pause::now());
             self.reports.push(Report {
                 id: uuid::Uuid::new_v4().simple().to_string(),
                 cook: t.cook.clone(),
@@ -315,6 +319,68 @@ impl State {
                 received_at: Some(crate::pause::now()),
             });
         }
+    }
+}
+
+/// How long a finished ticket and a read report stay in the saved state. The supervisor rewrites
+/// the whole state on every change, so everything kept is written again many times a minute.
+pub const RETENTION_SECS: u64 = 6 * 3600;
+/// What `State::prune` took out, and which of the tickets and reports before it each kept.
+#[derive(Debug, Default)]
+pub struct Pruned {
+    pub tickets: Vec<Ticket>,
+    pub reports: Vec<Report>,
+    pub kept_tickets: Vec<bool>,
+    pub kept_reports: Vec<bool>,
+}
+impl State {
+    /// Which tickets and reports outlive a prune as of `now`, with nothing taken out yet. Read
+    /// reports and finished tickets older than `RETENTION_SECS` go. A ticket stays while it has an
+    /// unread or recent report, an agent holds it, or a schedule names it. A ticket is aged from
+    /// when it finished, or when it was queued if it finished before that was recorded; one saved
+    /// before either was recorded counts as old.
+    pub fn prunable(&self, now: u64) -> Pruned {
+        let old = |at: Option<u64>| at.is_none_or(|at| now.saturating_sub(at) > RETENTION_SECS);
+        let kept_reports: Vec<bool> = self
+            .reports
+            .iter()
+            .map(|r| !r.acknowledged || !old(r.received_at))
+            .collect();
+        let reported: std::collections::HashSet<&String> = (self.reports.iter().zip(&kept_reports))
+            .filter(|(_, kept)| **kept)
+            .filter_map(|(r, _)| r.ticket.as_ref())
+            .collect();
+        let held = |id: &String| {
+            self.agents.values().any(|a| a.active.as_ref() == Some(id))
+                || self
+                    .schedules
+                    .iter()
+                    .any(|s| s.last_ticket.as_ref() == Some(id) || s.counted.as_ref() == Some(id))
+                || reported.contains(id)
+        };
+        let kept_tickets = (self.tickets.iter())
+            .map(|t| t.is_pending() || !old(t.finished_at.or(t.queued_at)) || held(&t.id))
+            .collect();
+        Pruned {
+            kept_tickets,
+            kept_reports,
+            ..Pruned::default()
+        }
+    }
+    /// Takes out what `prunable` would, returning it.
+    pub fn prune(&mut self, now: u64) -> Pruned {
+        fn split<T>(items: &mut Vec<T>, kept: &[bool]) -> Vec<T> {
+            let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(items)
+                .into_iter()
+                .zip(kept)
+                .partition(|(_, kept)| **kept);
+            *items = keep.into_iter().map(|(item, _)| item).collect();
+            gone.into_iter().map(|(item, _)| item).collect()
+        }
+        let mut pruned = self.prunable(now);
+        pruned.tickets = split(&mut self.tickets, &pruned.kept_tickets);
+        pruned.reports = split(&mut self.reports, &pruned.kept_reports);
+        pruned
     }
 }
 
@@ -394,6 +460,125 @@ mod tests {
             })
             .collect();
         assert_eq!(shown_ids(&reports), expected);
+    }
+
+    fn ticket(id: &str, status: &str, queued_at: Option<u64>) -> Ticket {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "cook": "eng", "text": "work", "status": status, "queued_at": queued_at
+        }))
+        .unwrap()
+    }
+    fn report(ticket: Option<&str>, acknowledged: bool, received_at: Option<u64>) -> Report {
+        serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::new_v4().simple().to_string(), "cook": "eng", "ticket": ticket,
+            "text": "done", "outcome": "completed", "acknowledged": acknowledged,
+            "sent_to": null, "received_at": received_at
+        }))
+        .unwrap()
+    }
+    #[test]
+    fn prune_drops_only_finished_tickets_and_read_reports_past_retention() {
+        let now = 1_000_000;
+        let old = Some(now - RETENTION_SECS - 1);
+        let new = Some(now - 60);
+        let mut state = State {
+            tickets: vec![
+                ticket("done-old", "completed", old),
+                ticket("done-new", "completed", new),
+                ticket("queued-old", "queued", old),
+                ticket("delivered-old", "delivered", old),
+                ticket("unread-old", "completed", old),
+                ticket("untimed", "interrupted", None),
+                ticket("scheduled", "completed", old),
+            ],
+            reports: vec![
+                report(Some("done-old"), true, old),
+                report(Some("done-new"), true, new),
+                report(Some("unread-old"), false, old),
+                report(None, true, old),
+                report(None, false, old),
+                report(None, true, None),
+                report(Some("untimed"), true, None),
+            ],
+            ..State::default()
+        };
+        let schedule: crate::schedule::Schedule = serde_json::from_value(serde_json::json!({
+            "name": "nightly", "when": {"every": 3600}, "to": "eng", "text": "go",
+            "next_run": now, "last_ticket": "scheduled", "failures": 0
+        }))
+        .unwrap();
+        state.schedules.push(schedule);
+        let pruned = state.prune(now);
+        let ids: Vec<_> = state.tickets.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "done-new",
+                "queued-old",
+                "delivered-old",
+                "unread-old",
+                "scheduled"
+            ]
+        );
+        assert_eq!(
+            pruned.kept_tickets,
+            [false, true, true, true, true, false, true]
+        );
+        assert_eq!(
+            pruned.kept_reports,
+            [false, true, true, false, true, false, false]
+        );
+        let gone: Vec<_> = pruned.tickets.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(gone, ["done-old", "untimed"]);
+        assert_eq!(pruned.reports.len(), 4);
+        assert_eq!(state.reports.len(), 3);
+        assert!(
+            state
+                .reports
+                .iter()
+                .all(|r| !r.acknowledged || r.received_at == new)
+        );
+        // Nothing is left to prune a second time.
+        let again = state.prune(now);
+        assert!(again.tickets.is_empty() && again.reports.is_empty());
+    }
+    #[test]
+    fn a_ticket_is_aged_from_when_it_finished() {
+        let now = 1_000_000;
+        let mut state = State {
+            tickets: vec![
+                ticket("late", "queued", Some(0)),
+                ticket("quiet", "completed", Some(0)),
+            ],
+            ..State::default()
+        };
+        state.report("late", "done".into(), "completed");
+        state.reports[0].acknowledged = true;
+        state.tickets[1].finished_at = Some(now - 60);
+        for r in &mut state.reports {
+            r.received_at = Some(now - 60);
+        }
+        assert!(state.tickets[0].finished_at.is_some());
+        assert!(state.prune(now).tickets.is_empty());
+        assert_eq!(state.tickets.len(), 2);
+    }
+    #[test]
+    fn a_ticket_an_agent_still_holds_is_kept() {
+        let now = 1_000_000;
+        let mut state = State {
+            tickets: vec![ticket("held", "paused", Some(0))],
+            ..State::default()
+        };
+        state.agents.insert(
+            "eng".into(),
+            serde_json::from_value(serde_json::json!({
+                "name": "eng", "role": "eng", "cwd": "/", "execution": "e", "handle": "Starting",
+                "ready": true, "busy": false, "prompt": null, "active": "held"
+            }))
+            .unwrap(),
+        );
+        assert!(state.prune(now).tickets.is_empty());
+        assert_eq!(state.tickets.len(), 1);
     }
 
     #[test]

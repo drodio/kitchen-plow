@@ -47,7 +47,11 @@ pub struct Supervisor {
     changes: Changes,
     /// Command schedules' runs in progress, by schedule name.
     runs: HashMap<String, schedule::Run>,
+    /// When finished work was last moved out of the saved state; `None` until the first tick.
+    last_prune: Option<std::time::Instant>,
 }
+/// How often a running supervisor moves finished work out of the saved state.
+const PRUNE_EVERY: Duration = Duration::from_secs(600);
 /// A relaunch on the delivery mod in progress. Its slow steps are polled from tick to tick, so the
 /// supervisor keeps answering requests meanwhile.
 struct Relaunch {
@@ -63,8 +67,9 @@ struct Relaunch {
     moved: bool,
 }
 /// What `status --since` counts as changed: each ticket and report as the last status read saw it,
-/// with the read that first saw it that way. Tickets and reports are only ever appended, so an
-/// index names the same one between reads. Kept in memory only: each supervisor run has its own
+/// with the read that first saw it that way. Tickets and reports are appended, and a prune takes
+/// the same ones out of both lists, so an index names the same one between reads. Kept in memory
+/// only: each supervisor run has its own
 /// epoch, so a cursor from an earlier run is refused rather than trusted against a state it
 /// never saw.
 #[derive(Default)]
@@ -108,6 +113,17 @@ impl Changes {
         if changed || self.seq == 0 {
             self.seq = next;
         }
+    }
+    /// Drops what a prune took out of the state, so the indexes still line up. Anything appended
+    /// since the last read is not seen yet, and has no entry to drop.
+    fn retain(&mut self, pruned: &crate::state::Pruned) {
+        fn keep<T>(seen: &mut Vec<T>, kept: &[bool]) {
+            let mut kept = kept.iter();
+            seen.retain(|_| kept.next().copied().unwrap_or(true));
+        }
+        keep(&mut self.tickets, &pruned.kept_tickets);
+        keep(&mut self.reports, &pruned.kept_reports);
+        keep(&mut self.shown, &pruned.kept_reports);
     }
     /// The read a cursor names, refused unless this run gave it out.
     fn after(&self, cursor: &str, kitchen: &str) -> Result<u64> {
@@ -174,6 +190,7 @@ impl Supervisor {
             codex: codex::Runtime::default(),
             agy: agy::Agy::default(),
             runs: HashMap::new(),
+            last_prune: None,
             changes: Changes {
                 epoch: crate::state::short_id(),
                 ..Changes::default()
@@ -196,6 +213,40 @@ impl Supervisor {
             &self.home.join("state.json"),
             &serde_json::to_vec_pretty(&protocol::stamp_state(&self.state)?)?,
         )
+    }
+    /// Moves read reports and finished tickets past their retention into `archive.jsonl`, one JSON
+    /// line each, and saves the smaller state. The archive is written before anything leaves the
+    /// state, so a failed write loses nothing.
+    fn prune_state(&mut self, now: u64) -> Result<()> {
+        let plan = self.state.prunable(now);
+        let gone = |kept: &[bool], i: usize| !kept[i];
+        let mut lines = Vec::new();
+        for (i, t) in self.state.tickets.iter().enumerate() {
+            if gone(&plan.kept_tickets, i) {
+                serde_json::to_writer(&mut lines, &json!({"archived_at": now, "ticket": t}))?;
+                lines.push(b'\n');
+            }
+        }
+        for (i, r) in self.state.reports.iter().enumerate() {
+            if gone(&plan.kept_reports, i) {
+                serde_json::to_writer(&mut lines, &json!({"archived_at": now, "report": r}))?;
+                lines.push(b'\n');
+            }
+        }
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let path = self.home.join("archive.jsonl");
+        let mut archive = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        std::io::Write::write_all(&mut archive, &lines)
+            .and_then(|()| archive.sync_data())
+            .with_context(|| format!("archiving finished work to {}", path.display()))?;
+        let pruned = self.state.prune(now);
+        self.changes.retain(&pruned);
+        self.save()
     }
     fn attach_command(&mut self) -> Option<String> {
         self.host.attach_kitchen().ok().map(|args| {
@@ -1299,6 +1350,7 @@ impl Supervisor {
                     from: from.clone(),
                     notice: *notice,
                     queued_at: Some(crate::pause::now()),
+                    finished_at: None,
                 });
                 self.save()?;
                 Ok(json!({"ticket":id,"status":"queued"}))
@@ -1421,7 +1473,9 @@ impl Supervisor {
                     }
                     match named.as_slice() {
                         [] => bail!(
-                            "No ticket with ID {id} in this kitchen. Run `kitchen status --full` to find ticket IDs."
+                            "No ticket with ID {id} in this kitchen. Run `kitchen status --full` to find ticket IDs. Tickets finished over {} hours ago are in {}.",
+                            crate::state::RETENTION_SECS / 3600,
+                            self.home.join("archive.jsonl").display()
                         ),
                         [t] => ids.push(&t.id),
                         _ => bail!(
@@ -1722,6 +1776,7 @@ impl Supervisor {
                     from: Some(CUTOVER_NOTICE_SENDER.into()),
                     notice: true,
                     queued_at: Some(crate::pause::now()),
+                    finished_at: None,
                 };
                 self.state.tickets.push(ticket);
             }
@@ -1901,7 +1956,10 @@ impl Supervisor {
                     a.blocked = None;
                 }
                 match refused {
-                    None if name == "sous" => (t.status, a.active) = ("completed".into(), None),
+                    None if name == "sous" => {
+                        (t.status, a.active) = ("completed".into(), None);
+                        t.finished_at = Some(crate::pause::now());
+                    }
                     None => t.status = "delivered".into(),
                     Some(why) => {
                         (a.active, a.busy, a.prompt, a.ticket_prompt) = (None, false, None, None);
@@ -2250,11 +2308,19 @@ impl Supervisor {
             from: Some(format!("schedule:{schedule}")),
             notice,
             queued_at: Some(now),
+            finished_at: None,
         });
         id
     }
     fn tick(&mut self) -> Result<()> {
         self.drain_events()?;
+        if self.last_prune.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
+            self.last_prune = Some(std::time::Instant::now());
+            // Housekeeping: a failed prune leaves the state whole and is tried again later.
+            if let Err(e) = self.prune_state(crate::pause::now()) {
+                eprintln!("{e:#}");
+            }
+        }
         self.relaunch_without_mod()?;
         self.fire_schedules(crate::pause::now())?;
         let now = crate::pause::now();
