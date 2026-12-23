@@ -2389,6 +2389,28 @@ fn time_behind_a_dialog_does_not_count_as_a_stall_or_a_lost_claim() {
         assert_ne!(blocked_kind(&mut s), Value::Null, "{held}");
     }
 }
+/// When the first of two holds ended, the cook read as free for one poll and was sent a ticket.
+#[test]
+fn a_stop_and_a_dialog_together_hold_the_queue_until_both_end() {
+    for (first, second) in [("stopped", "dialog"), ("dialog", "stopped")] {
+        let (_home, mut s) = active();
+        let mailbox = idle_with_queued_ticket(&mut s);
+        fs::write(mailbox.join(first), "1000").unwrap();
+        s.tick().unwrap();
+        fs::write(mailbox.join(second), "2000").unwrap();
+        s.tick().unwrap();
+        assert_eq!(s.state.agents["eng"].blocked.as_ref().unwrap().id, first);
+        fs::remove_file(mailbox.join(first)).unwrap();
+        s.tick().unwrap();
+        let blocked = s.state.agents["eng"].blocked.as_ref();
+        assert_eq!(blocked.map(|b| b.id.as_str()), Some(second));
+        assert!(!mailbox.join("t1.json").exists());
+        fs::remove_file(mailbox.join(second)).unwrap();
+        s.tick().unwrap();
+        assert!(s.state.agents["eng"].blocked.is_none());
+        assert!(mailbox.join("t1.json").exists());
+    }
+}
 /// A stall is reported as a cook to restart; a dialog in front of it is what someone must answer.
 #[test]
 fn a_dialog_during_a_stall_takes_over_until_it_closes() {

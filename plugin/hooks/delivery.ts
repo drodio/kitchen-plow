@@ -39,10 +39,11 @@ export const register: Register = on => {
   let marking = Promise.resolve()
   on('session.state', async ($, e, next) => {
     const open = e.status === 'waiting' && e.waitingFor === 'dialog open'
-    if (box && open !== dialog) {
-      dialog = open
-      await (marking = marking.then(() => markDialog($, box, open)))
-    }
+    // A dialog still open keeps its marker, so it is reported once; any other state clears one, also
+    // one whose removal failed before.
+    const same = open && dialog
+    dialog = open
+    if (box && !same) await (marking = marking.then(() => markDialog($, box, open)))
     return next(e)
   })
   on('session.stop', async ($, e, next) => {
@@ -66,14 +67,13 @@ export const register: Register = on => {
     const execution = await $.env.get('KITCHEN_EXECUTION')
     if (!home || !execution) return result
     box = `${home}/agents/${execution}/mailbox`
-    // A marker left by an earlier load would hold the queue until a state change no one sends.
-    // A reload during an open dialog drops the hold until Claude's next state change; the
-    // delivery's submit still waits for the session to be idle. Cleared before any await, so a
-    // dialog that opens from here on is marked after it.
-    dialog = false
-    const cleared = (marking = marking.then(() => markDialog($, box, false)))
+    // An earlier load may have left a marker for a dialog that has closed since. Claude raises a
+    // state other than idle again for a mod that reloads, perhaps before this, so the marker is
+    // set to what this load has heard. Queued before any await, so later changes come after it.
+    const open = dialog
+    const marked = (marking = marking.then(() => markDialog($, box, open)))
     stopped = await $.fs.exists(`${box}/stopped`)
-    await cleared
+    await marked
     const { version } = await $.session.version()
     await $.fs.write(`${box}/ready`, version)
     const deliver = async (key: string) => {

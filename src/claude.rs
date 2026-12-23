@@ -195,16 +195,25 @@ impl Adapter for Claude {
             if a.startup_deadline.is_some() && mod_ready(home, a) {
                 facts.push((a.name.clone(), Lifecycle::CheckedIn));
             }
-            let stopped = fs::read_to_string(mailbox(home, a).join("stopped")).ok();
-            let blocked = a.blocked.as_ref().is_some_and(|b| b.id == STOPPED);
-            if a.name != "sous" && stopped.is_some() != blocked {
-                facts.push((a.name.clone(), Lifecycle::Stopped(stopped)));
-            }
-            let dialog = fs::read_to_string(mailbox(home, a).join("dialog")).ok();
-            let on_dialog = a.blocked.as_ref().is_some_and(|b| b.id == DIALOG);
-            // As with a Stop, the sous is never blocked: its mod still holds its deliveries.
-            if a.name != "sous" && dialog.is_some() != on_dialog {
-                facts.push((a.name.clone(), Lifecycle::Dialog(dialog)));
+            // The sous is never blocked by a Stop or a dialog: its mod still holds its deliveries.
+            if a.name != "sous" {
+                let mark = |id: &str| fs::read_to_string(mailbox(home, a).join(id)).ok();
+                let blocked = |id: &str| a.blocked.as_ref().is_some_and(|b| b.id == id);
+                let (stopped, dialog) = (mark(STOPPED), mark(DIALOG));
+                let mut holds = Vec::new();
+                if stopped.is_some() != blocked(STOPPED) {
+                    holds.push(Lifecycle::Stopped(stopped));
+                }
+                if dialog.is_some() != blocked(DIALOG) {
+                    let closed = dialog.is_none();
+                    holds.push(Lifecycle::Dialog(dialog));
+                    // The hold that ended goes first, so the other takes over in the same poll
+                    // and no ticket is sent between them.
+                    if closed {
+                        holds.reverse();
+                    }
+                }
+                facts.extend(holds.into_iter().map(|hold| (a.name.clone(), hold)));
             }
             let Some(t) = state.tickets.iter().find(|t| t.is_posted_to(a)) else {
                 continue;

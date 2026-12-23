@@ -9,6 +9,7 @@ function mailbox(
   listed = (_: Map<string, string>) => {},
   list?: (box: Map<string, string>) => Promise<void> | void,
   run?: (argv: string[]) => Promise<void> | void,
+  remove?: () => void,
 ) {
   const box = new Map(Object.entries(files))
   mock.env(on, { KITCHEN_INSTANCE: '/k', KITCHEN_EXECUTION: 'x' })
@@ -23,7 +24,7 @@ function mailbox(
   on('fs.read', (_, e) => ({ value: box.get(e.path.slice(BOX.length + 1)) ?? '' }))
   on('fs.write', (_, e) => (box.set(e.path.slice(BOX.length + 1), e.text), { value: undefined }))
   on('fs.exists', (_, e) => ({ value: box.has(e.path.slice(BOX.length + 1)) }))
-  on('fs.remove', (_, e) => (box.delete(e.path.slice(BOX.length + 1)), { value: undefined }))
+  on('fs.remove', (_, e) => (remove?.(), box.delete(e.path.slice(BOX.length + 1)), { value: undefined }))
   on('process.run', async (_, e) => {
     await run?.(e.argv)
     const [command, ...paths] = e.argv
@@ -216,6 +217,10 @@ test('while a Claude dialog holds the session the mod claims nothing, and goes o
   await clock.advance(1000)
   expect(submitted).toEqual([])
   expect(box.has('t1.json') && box.has('dialog')).toBe(true)
+  // Heard again while it is still open, it keeps its marker, which kitchen reports once.
+  const marked = box.get('dialog')
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  expect(box.get('dialog')).toBe(marked)
   // A permission prompt is kitchen's to report through its hook, not a dialog.
   await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
   expect(box.has('dialog')).toBe(false)
@@ -236,4 +241,41 @@ test('a dialog marker left by an earlier load does not hold the queue', async ($
   await clock.advance(1000)
   expect(box.has('dialog')).toBe(false)
   expect(submitted).toEqual(['queued'])
+})
+
+test('a dialog Claude reports before the mod has its mailbox still holds the queue', async ($, on) => {
+  const clock = mock.clock(on)
+  // As after a reload during a dialog: the old load's marker is there, and the state is raised again.
+  const box = mailbox(on, { 't1.json': delivery('queued'), dialog: '1000' })
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => (submitted.push(e.text), { text: e.text }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(1000)
+  expect(submitted).toEqual([])
+  expect(box.has('t1.json') && box.has('dialog')).toBe(true)
+  await $.session.state({ status: 'idle' })
+  await clock.advance(1000)
+  expect(box.has('dialog')).toBe(false)
+  expect(submitted).toEqual(['queued'])
+})
+
+test('a dialog marker that could not be removed goes at the next state change', async ($, on) => {
+  const clock = mock.clock(on)
+  let removals = 0
+  const toasts: string[] = []
+  on('ui.toast', (_, e) => (toasts.push(String(e.text ?? e)), { value: undefined }))
+  const box = mailbox(on, {}, undefined, undefined, undefined, () => {
+    if (++removals === 1) throw new Error('EIO')
+  })
+  on('session.state', (_, e) => ({ status: e.status }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await $.session.state({ status: 'idle' })
+  expect(box.has('dialog')).toBe(true)
+  await clock.settle()
+  expect(toasts).toHaveLength(1)
+  await $.session.state({ status: 'busy' })
+  expect(box.has('dialog')).toBe(false)
 })
