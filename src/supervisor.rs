@@ -2627,10 +2627,18 @@ impl Supervisor {
                             || a.backend != Backend::Claude
                             || t.is_posted_to(a))
                 });
+                // A ticket held behind a dialog or a Stop was never posted, so an exit Claude announced
+                // is looked for here too, if the cook had checked in, until it is told and the mailbox
+                // goes. One kitchen is restarting exits by design.
+                let held = a.backend == Backend::Claude
+                    && name != "sous"
+                    && self.relaunch.as_ref().is_none_or(|r| r.name != *name)
+                    && claude::mod_ready(&self.home, a)
+                    && (self.state.tickets.iter()).any(|t| t.cook == *name && t.status == "queued");
                 if matches!(a.handle, Handle::Starting) {
                     continue;
                 }
-                if (a.ready || outstanding || a.startup_deadline.is_some())
+                if (a.ready || outstanding || held || a.startup_deadline.is_some())
                     && !a.handle.alive_in(living.as_ref(), &mut *self.host)
                 {
                     // The turn keeps running in the backend; only its UI is gone.

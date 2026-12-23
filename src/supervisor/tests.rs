@@ -244,6 +244,7 @@ fn dead_claude_before_checkin_keeps_its_queue() {
     a.ready = false;
     a.active = None;
     s.state.tickets[0].status = "queued".into();
+    fs::remove_file(s.home.join("agents/main-session/mailbox/ready")).unwrap();
     s.tick().unwrap();
     assert_eq!(s.state.tickets[0].status, "queued");
     assert!(s.state.reports.is_empty());
@@ -2602,6 +2603,72 @@ fn a_restart_that_fails_is_reported_and_shown_whatever_already_blocks_the_cook()
             }
         }
     }
+}
+/// Claude tells kitchen when its session ends, and a ticket held behind a dialog or a Stop was never
+/// posted to it. The exit then went unreported: the queue still seemed to wait for the dialog.
+#[test]
+fn a_cook_that_exits_while_its_queue_is_held_is_reported_once() {
+    // The last closes its dialog in the moment it exits, as quitting from one may.
+    for (hold, closes) in [("dialog", false), ("stopped", false), ("dialog", true)] {
+        let (_home, mut s) = active();
+        let mailbox = idle_with_queued_ticket(&mut s);
+        let mut claude = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let process = platform::Process::capture(claude.id()).unwrap();
+        s.state.agents.get_mut("eng").unwrap().handle = Handle::Terminal(process);
+        fs::write(mailbox.join(hold), "1000").unwrap();
+        s.tick().unwrap();
+        assert_eq!(reports_saying(&s, "Claude exited"), 0, "{hold}");
+        claude.kill().unwrap();
+        claude.wait().unwrap();
+        if closes {
+            fs::remove_file(mailbox.join(hold)).unwrap();
+        }
+        s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"SessionEnd"}}), "end");
+        for _check in 0..3 {
+            s.last_liveness = None;
+            s.tick().unwrap();
+        }
+        assert_eq!(reports_saying(&s, "1 queued ticket(s) wait"), 1, "{hold}");
+        assert_eq!(blocked_id(&s), None, "{hold}");
+        assert_eq!(s.state.tickets[0].status, "queued", "{hold}");
+        // Nothing is left to save on later checks.
+        let saved = s.home.join("state.json");
+        fs::remove_file(&saved).unwrap();
+        s.last_liveness = None;
+        s.tick().unwrap();
+        assert!(!saved.exists(), "{hold}");
+    }
+}
+/// A move stops the cook's Claude itself and starts it again, so that exit is no news.
+#[test]
+fn a_cook_kitchen_is_restarting_is_not_reported_as_exited() {
+    let (_home, mut s, pid) = slow_relaunch(|| Ok(()));
+    let mailbox = s.home.join("agents/main-session/mailbox");
+    fs::create_dir_all(&mailbox).unwrap();
+    fs::write(mailbox.join("ready"), "test").unwrap();
+    s.state.tickets[0].status = "queued".into();
+    s.state.agents.get_mut("eng").unwrap().moving = true;
+    relaunch(&mut s);
+    // Gone by the time of the liveness check, just after the relaunch saw it still running.
+    let running = platform::Process::capture(std::process::id()).unwrap();
+    s.relaunch.as_mut().unwrap().process = Some(running);
+    let mut gone = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let process = platform::Process::capture(gone.id()).unwrap();
+    s.state.agents.get_mut("eng").unwrap().handle = Handle::Terminal(process);
+    gone.kill().unwrap();
+    gone.wait().unwrap();
+    s.last_liveness = None;
+    s.tick().unwrap();
+    assert!(s.relaunch.is_some());
+    assert_eq!(reports_saying(&s, "Claude exited"), 0);
+    assert!(mailbox.exists());
+    platform::kill(pid);
 }
 /// Behind a failed restart a dialog waits its turn, since the failure is what someone must act on;
 /// it is reported once that is dealt with.
