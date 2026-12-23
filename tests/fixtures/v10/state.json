@@ -1,0 +1,132 @@
+{
+  "agents": {
+    "reviewer": {
+      "active": null,
+      "backend": "codex",
+      "blocked": null,
+      "busy": false,
+      "context": null,
+      "cwd": "/fixture/project",
+      "effort": null,
+      "execution": "d370893a-450b-4715-b0f6-4f4adb2d3b5b",
+      "handle": {
+        "Hosted": "15931"
+      },
+      "last_observed_turn": "thread-1-turn-0",
+      "model": null,
+      "name": "reviewer",
+      "paused": null,
+      "permissions": "auto",
+      "prompt": null,
+      "ready": false,
+      "role": "reviewer",
+      "session": "thread-1",
+      "startup_deadline": null,
+      "ticket_prompt": null,
+      "transcript": null
+    },
+    "sous": {
+      "active": null,
+      "backend": "claude",
+      "blocked": null,
+      "busy": false,
+      "context": null,
+      "cutover": {
+        "account": "claude-work",
+        "interrupted": false,
+        "phase": "requested"
+      },
+      "cwd": "/fixture/project",
+      "effort": null,
+      "execution": "9b12e567-c961-4a35-9105-5df1e05eac01",
+      "handle": {
+        "Hosted": "15861"
+      },
+      "last_observed_turn": null,
+      "model": null,
+      "name": "sous",
+      "paused": null,
+      "permissions": "auto",
+      "prompt": null,
+      "ready": false,
+      "role": "sous",
+      "session": "9b12e567-c961-4a35-9105-5df1e05eac01",
+      "startup_deadline": null,
+      "ticket_prompt": null,
+      "transcript": "/fixture/home/kitchens/06bf8c3610a2f0ed/agents/9b12e567-c961-4a35-9105-5df1e05eac01/saved-transcript.jsonl"
+    },
+    "worker": {
+      "account": "claude-work",
+      "active": "3030f209",
+      "backend": "claude",
+      "blocked": null,
+      "busy": true,
+      "carry": true,
+      "context": null,
+      "cwd": "/fixture/project",
+      "effort": null,
+      "execution": "2b458e1c-b493-41c3-bdd6-fd3cda23df7d",
+      "handle": {
+        "Hosted": "15908"
+      },
+      "last_observed_turn": null,
+      "model": null,
+      "moving": true,
+      "name": "worker",
+      "paused": null,
+      "permissions": "auto",
+      "prompt": "a276552f-e0aa-49dc-a324-0f88399750e3",
+      "ready": false,
+      "role": "_default",
+      "session": "2b458e1c-b493-41c3-bdd6-fd3cda23df7d",
+      "startup_deadline": null,
+      "ticket_prompt": "a276552f-e0aa-49dc-a324-0f88399750e3",
+      "transcript": "/fixture/home/kitchens/06bf8c3610a2f0ed/agents/2b458e1c-b493-41c3-bdd6-fd3cda23df7d/saved-transcript.jsonl"
+    }
+  },
+  "reports": [
+    {
+      "acknowledged": false,
+      "context": null,
+      "cook": "worker",
+      "execution": "2b458e1c-b493-41c3-bdd6-fd3cda23df7d",
+      "id": "01fb2d253abd4ae09161d519a57aad8e",
+      "outcome": "completed",
+      "prompt": null,
+      "screen": null,
+      "sent_to": "9b12e567-c961-4a35-9105-5df1e05eac01",
+      "text": "Completed by worker: <cross-session-message from-name=\"sous\" from-mode=\"prompting\">\nKitchen ticket 6bff3140\nfirst task\n</cross-session-message>",
+      "ticket": "6bff3140"
+    }
+  ],
+  "schedules": [],
+  "suspended": true,
+  "tickets": [
+    {
+      "cook": "worker",
+      "finished_at": 1700000000,
+      "id": "6bff3140",
+      "origin": null,
+      "reply_to": null,
+      "status": "completed",
+      "text": "first task"
+    },
+    {
+      "cook": "worker",
+      "id": "3030f209",
+      "origin": null,
+      "reply_to": null,
+      "status": "delivered",
+      "text": "sleep=30 second task"
+    },
+    {
+      "cook": "worker",
+      "id": "35337e33",
+      "origin": null,
+      "reply_to": null,
+      "status": "queued",
+      "text": "third task"
+    }
+  ],
+  "version": 10
+}

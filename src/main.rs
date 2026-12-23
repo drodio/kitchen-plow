@@ -97,7 +97,7 @@ enum Action {
         /// Reasoning effort; Claude Code maps ultra to max.
         #[arg(long)]
         effort: Option<String>,
-        /// Run a Claude cook under an account named in kitchen.json's accounts.
+        /// Run a Claude or Codex cook under an account named in kitchen.json's accounts.
         #[arg(long)]
         account: Option<String>,
     },
@@ -700,6 +700,13 @@ fn main() {
         for name in session::inherited_vars() {
             // SAFETY: no other thread exists yet to read the environment concurrently.
             unsafe { env::remove_var(name) };
+        }
+        if let Some(home) = env::var_os(codex::DEFAULT_HOME) {
+            // SAFETY: as above.
+            unsafe {
+                env::set_var("CODEX_HOME", home);
+                env::remove_var(codex::DEFAULT_HOME);
+            }
         }
     }
     match command.as_deref() {
