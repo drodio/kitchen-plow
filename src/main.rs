@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod acp;
 mod agy;
 mod claude;
 mod codex;

@@ -223,6 +223,23 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::rename(tmp, path)?;
     Ok(())
 }
+/// Whether `child` has exited, leaving it unreaped so the group it leads keeps its id.
+pub fn exited(child: &std::process::Child) -> bool {
+    // SAFETY: waitid only fills `info`; WNOWAIT leaves the child to be reaped by `kill_group`.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        libc::waitid(libc::P_PID, child.id(), &mut info, flags) != 0 || info.si_pid() != 0
+    }
+}
+/// Kills the process group `child` leads, then reaps it. Call it once: after that the group's id
+/// may belong to another process.
+pub fn kill_group(child: &mut std::process::Child) -> std::io::Result<std::process::ExitStatus> {
+    // SAFETY: kill only sends a signal. The child is not reaped yet, so the group id is still the
+    // one made at spawn.
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    child.wait()
+}
 pub fn request(home: &Path, request: &Request) -> Result<Value> {
     request_timeout(home, request, Duration::from_secs(20))
 }
@@ -734,17 +751,16 @@ mod tests {
     fn reads_a_live_process_arguments() {
         let ours: Vec<_> = std::env::args_os().collect();
         assert_eq!(process_args(std::process::id()), Some(ours));
-        let mut sleeper = Command::new("sleep")
-            .args(["30", "two words"])
-            .spawn()
-            .unwrap();
-        let args = process_args(sleeper.id());
+        // Both are valid lengths: Linux's sleep exits at once on anything else.
+        let mut sleeper = Command::new("sleep").args(["30", " 0"]).spawn().unwrap();
+        // On Linux they read as empty until the child's exec has finished.
+        let args = (0..500).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            process_args(sleeper.id())
+        });
         sleeper.kill().unwrap();
         sleeper.wait().unwrap();
-        assert_eq!(
-            args,
-            Some(vec!["sleep".into(), "30".into(), "two words".into()])
-        );
+        assert_eq!(args, Some(vec!["sleep".into(), "30".into(), " 0".into()]));
     }
     #[test]
     fn pids_that_name_a_group_or_every_process_are_never_signalled() {
