@@ -12,6 +12,10 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 pub const PROTOCOL_VERSION: u64 = 1;
+/// How often a wait for a message checks that the agent is still running.
+const EXIT_CHECK: Duration = Duration::from_millis(100);
+/// How long an exited agent's last output may take to be read.
+const LAST_OUTPUT: Duration = Duration::from_secs(1);
 
 /// What the agent said about itself in `initialize`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,11 +211,6 @@ impl Client {
     /// Events since the last call, waiting up to `wait` for the first one. After `Closed` it
     /// returns nothing, at once.
     pub fn poll(&mut self, wait: Duration) -> Vec<Event> {
-        // A tool the agent left running can hold its stdout open, which would hide that the agent
-        // is gone; ending the group closes it.
-        if !self.reaped && self.exited() {
-            self.kill();
-        }
         let mut events: Vec<Event> = self.held.drain(..).collect();
         let deadline = Instant::now() + wait;
         while !self.closed {
@@ -221,7 +220,7 @@ impl Client {
             } else {
                 Duration::ZERO
             };
-            match self.incoming.recv_timeout(timeout) {
+            match self.receive(timeout) {
                 Ok(message) => events.extend(self.handle(message)),
                 Err(RecvTimeoutError::Timeout) => break,
                 Err(RecvTimeoutError::Disconnected) => events.extend(self.close()),
@@ -232,21 +231,31 @@ impl Client {
 
     /// End the agent process and everything in its group.
     pub fn kill(&mut self) {
-        if self.reaped {
-            return;
+        if !self.reaped {
+            self.reaped = true;
+            let _ = crate::platform::kill_group(&mut self.child);
         }
-        // SAFETY: killpg has no memory effects. The agent isn't reaped yet, so the group is its own.
-        unsafe { libc::killpg(self.child.id() as libc::pid_t, libc::SIGKILL) };
-        self.reaped = self.child.wait().is_ok();
     }
 
-    /// Whether the agent has exited, leaving it unreaped so its group id stays its own.
-    fn exited(&self) -> bool {
-        // SAFETY: waitid only fills `info`; WNOWAIT leaves the agent to be reaped by `kill`.
-        unsafe {
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-            libc::waitid(libc::P_PID, self.child.id(), &mut info, flags) != 0 || info.si_pid() != 0
+    /// The next message, waiting up to `wait`. A tool the agent left running can hold its stdout
+    /// open, so the agent's exit ends the connection too, once its last output has been read.
+    fn receive(&mut self, wait: Duration) -> Result<Value, RecvTimeoutError> {
+        let deadline = Instant::now() + wait;
+        loop {
+            if !self.reaped && crate::platform::exited(&self.child) {
+                self.kill();
+            }
+            if self.reaped {
+                return self
+                    .incoming
+                    .recv_timeout(LAST_OUTPUT)
+                    .map_err(|_| RecvTimeoutError::Disconnected);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.incoming.recv_timeout(left.min(EXIT_CHECK)) {
+                Err(RecvTimeoutError::Timeout) if left > EXIT_CHECK => {}
+                other => return other,
+            }
         }
     }
 
@@ -341,10 +350,7 @@ impl Client {
     fn response(&mut self, id: u64, method: &str, wait: Duration) -> Result<Value> {
         let deadline = Instant::now() + wait;
         loop {
-            let message = match self
-                .incoming
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            {
+            let message = match self.receive(deadline.saturating_duration_since(Instant::now())) {
                 Ok(message) => message,
                 Err(RecvTimeoutError::Timeout) => bail!("no answer to {method} in {wait:?}"),
                 Err(RecvTimeoutError::Disconnected) => {
@@ -427,9 +433,11 @@ fn response_id(message: &Value) -> Option<u64> {
 /// What a JSON-RPC error says. ACP libraries put the cause of an "Internal error" in its data.
 fn error_text(error: &Value) -> String {
     let message = error["message"].as_str().unwrap_or("error");
-    match error["data"]["details"].as_str() {
-        Some(details) => format!("{message}: {details}"),
-        None => message.to_string(),
+    let data = &error["data"];
+    match data["details"].as_str().or(data.as_str()) {
+        Some(cause) => format!("{message}: {cause}"),
+        None if data.is_null() => message.to_string(),
+        None => format!("{message}: {data}"),
     }
 }
 
@@ -505,6 +513,14 @@ mod tests {
             }
         }
         panic!("timed out; saw {seen:?}");
+    }
+
+    fn wait_for_exit(client: &Client) {
+        let deadline = Instant::now() + WAIT;
+        while !crate::platform::exited(&client.child) {
+            assert!(Instant::now() < deadline, "the agent never exited");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn received(log: &Path) -> Vec<Value> {
@@ -641,14 +657,32 @@ mod tests {
 
     #[test]
     fn a_tool_the_agent_left_running_doesnt_hide_that_it_is_gone() {
+        // One tool stays in the agent's process group; the other has a session of its own, so
+        // ending the group doesn't reach it.
+        for input in ["orphan", "orphan elsewhere"] {
+            let mut f = fake(true, Permission::AllowOnce);
+            f.client.initialize(WAIT).unwrap();
+            let session = f.client.new_session(f._dir.path(), WAIT).unwrap();
+            let lost = f.client.prompt(&session, input).unwrap();
+            // What it said before it exited still counts.
+            wait_for_exit(&f.client);
+            let events = until(&mut f.client, |e| *e == Event::Closed);
+            assert!(
+                matches!(&events[..], [said, Event::Failed { prompt, .. }, Event::Closed]
+                    if *said == text("sess-1", "last words") && *prompt == lost),
+                "{input}: {events:?}"
+            );
+        }
+        // The agent exits while a single long wait is under way, which then ends early.
         let mut f = fake(true, Permission::AllowOnce);
         f.client.initialize(WAIT).unwrap();
-        let session = f.client.new_session(f._dir.path(), WAIT).unwrap();
-        let lost = f.client.prompt(&session, "orphan").unwrap();
-        let events = until(&mut f.client, |e| *e == Event::Closed);
+        f.client.prompt("sess-1", "orphan elsewhere").unwrap();
+        let started = Instant::now();
+        let error = f.client.new_session(f._dir.path(), WAIT).unwrap_err();
+        assert!(started.elapsed() < WAIT / 2, "{:?}", started.elapsed());
         assert!(
-            matches!(&events[..], [Event::Failed { prompt, .. }, Event::Closed] if *prompt == lost),
-            "{events:?}"
+            error.to_string().contains("closed the connection"),
+            "{error}"
         );
     }
 
@@ -677,11 +711,7 @@ mod tests {
         f.client.initialize(WAIT).unwrap();
         let session = f.client.new_session(f._dir.path(), WAIT).unwrap();
         let lost = f.client.prompt(&session, "exit").unwrap();
-        let deadline = Instant::now() + WAIT;
-        while !f.client.exited() {
-            assert!(Instant::now() < deadline, "the agent never exited");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_for_exit(&f.client);
         // Nothing has polled yet, so only the write can tell.
         assert!(f.client.prompt(&session, "more").is_err());
         assert!(f.client.cancel(&session).is_err());
@@ -728,6 +758,18 @@ mod tests {
         assert_eq!(response_id(&json!({"id": 4, "result": null})), Some(4));
         assert_eq!(response_id(&json!({"id": 4, "error": {}})), Some(4));
         assert_eq!(response_id(&json!({"id": 4, "params": {}})), None);
+    }
+
+    #[test]
+    fn an_error_keeps_whatever_cause_its_data_gives() {
+        for (data, said) in [
+            (json!(null), "bad"),
+            (json!({"details": "why"}), "bad: why"),
+            (json!("why"), "bad: why"),
+            (json!({"errors": [1]}), r#"bad: {"errors":[1]}"#),
+        ] {
+            assert_eq!(error_text(&json!({"message": "bad", "data": data})), said);
+        }
     }
 
     #[test]
@@ -781,9 +823,7 @@ mod tests {
         let Event::Text { text, .. } = &events[0] else {
             panic!("{events:?}")
         };
-        // Cargo sets this one for every test run.
-        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
-        assert!(!text.split(' ').any(|name| name == "CARGO_MANIFEST_DIR"));
+        assert!(!text.split(' ').any(|name| name == "HOME"), "{text}");
     }
 
     #[test]

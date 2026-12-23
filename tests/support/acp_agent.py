@@ -5,7 +5,8 @@ One JSON-RPC message per line. Prompts decide what the agent does:
   "edit"    asks session/request_permission and says which option was picked
   "refuse"  ends the turn with stopReason "refusal"
   "exit"    closes stdout mid-turn
-  "orphan"  exits mid-turn, leaving a child that holds its stdout open
+  "orphan"  says something and exits mid-turn, leaving a child that holds its stdout open;
+            "orphan elsewhere" puts that child in a session of its own
   "error"   answers the prompt with a JSON-RPC error
   "junk"    writes a non-JSON line and a non-UTF-8 line, then echoes
   "stray"   writes JSON lines carrying the prompt's id that aren't responses, then echoes
@@ -94,8 +95,9 @@ def prompt(rid, params):
         return {"stopReason": "refusal"}
     if text == "exit":
         sys.exit(0)
-    if text == "orphan":
-        subprocess.Popen(["sleep", "20"])
+    if text.startswith("orphan"):
+        subprocess.Popen(["sleep", "20"], stderr=subprocess.DEVNULL, start_new_session=text != "orphan")
+        say(session, "last words")
         os._exit(0)
     if text == "error":
         send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "Internal error",

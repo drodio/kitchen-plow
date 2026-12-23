@@ -223,6 +223,23 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::rename(tmp, path)?;
     Ok(())
 }
+/// Whether `child` has exited, leaving it unreaped so the group it leads keeps its id.
+pub fn exited(child: &std::process::Child) -> bool {
+    // SAFETY: waitid only fills `info`; WNOWAIT leaves the child to be reaped by `kill_group`.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        libc::waitid(libc::P_PID, child.id(), &mut info, flags) != 0 || info.si_pid() != 0
+    }
+}
+/// Kills the process group `child` leads, then reaps it. Call it once: after that the group's id
+/// may belong to another process.
+pub fn kill_group(child: &mut std::process::Child) -> std::io::Result<std::process::ExitStatus> {
+    // SAFETY: kill only sends a signal. The child is not reaped yet, so the group id is still the
+    // one made at spawn.
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    child.wait()
+}
 pub fn request(home: &Path, request: &Request) -> Result<Value> {
     request_timeout(home, request, Duration::from_secs(20))
 }
