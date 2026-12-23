@@ -125,7 +125,8 @@ impl Agent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockKind {
-    /// Its session waits for someone to allow or refuse something.
+    /// Its session waits for someone to allow or refuse something, or to answer one of Claude's
+    /// dialogs (the block's id is then `dialog`).
     Approval,
     /// It has not checked in, or could not be restarted.
     Startup,

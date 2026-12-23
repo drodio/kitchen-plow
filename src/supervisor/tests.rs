@@ -2314,6 +2314,90 @@ fn a_stopped_cook_is_reported_once_and_its_queue_waits_until_it_takes_input() {
     assert!(s.state.agents["eng"].blocked.is_none());
     assert!(mailbox.join("t1.json").exists());
 }
+/// After a login change Claude holds a cook on its account dialog, then its usage-limit menu, while
+/// its turn still looks busy; a ticket submitted meanwhile can't reach the prompt.
+#[test]
+fn a_cook_held_by_a_claude_dialog_shows_blocked_and_its_queue_waits_until_it_closes() {
+    let (_home, mut s) = active();
+    let mailbox = idle_with_queued_ticket(&mut s);
+    fs::write(mailbox.join("dialog"), "1000").unwrap();
+    // Behind a reported permission prompt the dialog adds no block or report of its own.
+    s.state.block(
+        "eng",
+        BlockKind::Approval,
+        "permission".into(),
+        "needs approval".into(),
+    );
+    s.tick().unwrap();
+    assert_eq!(
+        s.state.agents["eng"].blocked.as_ref().unwrap().id,
+        "permission"
+    );
+    assert_eq!(s.state.reports.len(), 1);
+    s.state.agents.get_mut("eng").unwrap().blocked = None;
+    s.state.reports.clear();
+    s.tick().unwrap();
+    assert!(!mailbox.join("t1.json").exists());
+    let status = s.command(&request(json!({"op":"status"}))).unwrap();
+    assert_eq!(status["agents"][0]["state"], "blocked", "{status}");
+    // A turn ending clears the block, and the next poll restores it without a second report.
+    s.state.agents.get_mut("eng").unwrap().blocked = None;
+    s.tick().unwrap();
+    assert!(!mailbox.join("t1.json").exists());
+    assert_eq!(s.state.reports.len(), 1);
+    let (outcome, text) = (&s.state.reports[0].outcome, &s.state.reports[0].text);
+    assert!(
+        outcome == "blocked"
+            && text.contains("kitchen peek eng")
+            && text.contains("before pressing any key"),
+        "{text}"
+    );
+    fs::remove_file(mailbox.join("dialog")).unwrap();
+    s.tick().unwrap();
+    s.tick().unwrap();
+    assert!(s.state.agents["eng"].blocked.is_none());
+    assert!(mailbox.join("t1.json").exists());
+    // A later dialog is a new hold, reported again.
+    fs::write(mailbox.join("dialog"), "2000").unwrap();
+    s.tick().unwrap();
+    assert_eq!(s.state.reports.len(), 2);
+}
+/// A ticket held behind a dialog is older than the two minutes that make a stall, so the poll
+/// between the dialog closing and the mod's next step reported a stall that wasn't one.
+#[test]
+fn time_behind_a_dialog_does_not_count_as_a_stall_or_a_lost_claim() {
+    for held in ["t1.json", "t1.claimed"] {
+        let (_home, mut s) = active();
+        let mailbox = idle_with_queued_ticket(&mut s);
+        s.tick().unwrap();
+        fs::write(mailbox.join("dialog"), "1000").unwrap();
+        if held == "t1.claimed" {
+            fs::rename(mailbox.join("t1.json"), mailbox.join(held)).unwrap();
+        }
+        s.tick().unwrap();
+        backdate(&mailbox.join(held), 300);
+        s.tick().unwrap();
+        assert_eq!(s.state.agents["eng"].blocked.as_ref().unwrap().id, "dialog");
+        fs::remove_file(mailbox.join("dialog")).unwrap();
+        s.tick().unwrap();
+        s.tick().unwrap();
+        assert_eq!(blocked_kind(&mut s), Value::Null, "{held}");
+        assert_eq!(s.state.reports.len(), 1, "{held}");
+        // From here it has two minutes again.
+        backdate(&mailbox.join(held), 121);
+        s.tick().unwrap();
+        assert_ne!(blocked_kind(&mut s), Value::Null, "{held}");
+    }
+}
+/// A stall is reported as a cook to restart; a dialog in front of it is what someone must answer.
+#[test]
+fn a_dialog_during_a_stall_takes_over_until_it_closes() {
+    let (_home, mut s, mailbox) = stalled();
+    fs::write(mailbox.join("dialog"), "1000").unwrap();
+    s.tick().unwrap();
+    assert_eq!(s.state.agents["eng"].blocked.as_ref().unwrap().id, "dialog");
+    assert_eq!(s.state.reports.len(), 2);
+}
 #[test]
 fn a_move_whose_relaunch_fails_still_owes_its_transcript_copy() {
     let (_home, mut s, pid) = slow_relaunch(|| Err(anyhow::anyhow!("logged out")));

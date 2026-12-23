@@ -200,6 +200,12 @@ impl Adapter for Claude {
             if a.name != "sous" && stopped.is_some() != blocked {
                 facts.push((a.name.clone(), Lifecycle::Stopped(stopped)));
             }
+            let dialog = fs::read_to_string(mailbox(home, a).join("dialog")).ok();
+            let on_dialog = a.blocked.as_ref().is_some_and(|b| b.id == DIALOG);
+            // As with a Stop, the sous is never blocked: its mod still holds its deliveries.
+            if a.name != "sous" && dialog.is_some() != on_dialog {
+                facts.push((a.name.clone(), Lifecycle::Dialog(dialog)));
+            }
             let Some(t) = state.tickets.iter().find(|t| t.is_posted_to(a)) else {
                 continue;
             };
@@ -626,6 +632,8 @@ pub fn post(home: &Path, agent: &Agent, key: &str, text: &str) -> Result<()> {
 
 /// The block id of a cook whose Claude was stopped; its delivery mod marks the stop in the mailbox.
 pub const STOPPED: &str = "stopped";
+/// The block id of a cook held by one of Claude's dialogs; its delivery mod marks it in the mailbox.
+pub const DIALOG: &str = "dialog";
 
 /// What the delivery mod did with a posted delivery.
 #[derive(Debug, PartialEq)]
@@ -667,11 +675,14 @@ fn posted_at(home: &Path, agent: &Agent, key: &str) -> u64 {
     at.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |at| at.as_secs())
 }
-/// Counts a claim from now. A claim is the renamed post, so until the mod touches it, it carries
-/// the time of a post that may already have waited longer than `UNCONFIRMED`.
-pub fn restart_claim(home: &Path, agent: &Agent, key: &str) {
-    if let Ok(file) = fs::File::open(mailbox(home, agent).join(format!("{key}.claimed"))) {
-        let _ = file.set_modified(std::time::SystemTime::now());
+/// Counts the wait of a post or its claim from now. A claim is the renamed post, so until the mod
+/// touches it, it carries the time of a post that may already have waited longer than
+/// `UNCONFIRMED`; time spent behind a dialog is no sign of trouble either.
+pub fn restart_wait(home: &Path, agent: &Agent, key: &str) {
+    for end in ["json", "claimed"] {
+        if let Ok(file) = fs::File::open(mailbox(home, agent).join(format!("{key}.{end}"))) {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
     }
 }
 fn age(path: &Path) -> Option<std::time::Duration> {

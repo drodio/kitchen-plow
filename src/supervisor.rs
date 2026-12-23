@@ -2120,6 +2120,23 @@ impl Supervisor {
                     .untracked(name, format!("stopped:{mark}"), text, "blocked");
             }
             Lifecycle::Stopped(None) => a.blocked = None,
+            // Behind another block (a permission prompt) the dialog waits: that one is reported.
+            Lifecycle::Dialog(Some(mark)) => {
+                let text = format!(
+                    "Cook {name} is held by a Claude dialog (an account choice after a login change, or the usage-limit menu, for example), so its queue waits until the dialog closes. Read it with kitchen peek {name} before pressing any key, since Enter takes the highlighted choice, then answer it with kitchen press {name} KEY --expect TEXT."
+                );
+                let reason = "held by a Claude dialog; tickets wait until it closes";
+                let (id, key) = (claude::DIALOG.into(), format!("dialog:{mark}"));
+                let kind = BlockKind::Approval;
+                self.state
+                    .block_with(name, kind, id, reason.into(), text, key);
+            }
+            Lifecycle::Dialog(None) => {
+                a.blocked = None;
+                if let Some(ticket) = &a.active {
+                    claude::restart_wait(&self.home, a, ticket);
+                }
+            }
             Lifecycle::Delivery { ticket, refused } => {
                 let Some(t) = self.state.tickets.iter_mut().find(|t| t.id == ticket) else {
                     return;
@@ -2200,7 +2217,7 @@ impl Supervisor {
                 self.state.block_with(name, kind, ticket, reason, text, key);
             }
             Lifecycle::Claimed { ticket } => {
-                claude::restart_claim(&self.home, a, &ticket);
+                claude::restart_wait(&self.home, a, &ticket);
                 if a.is_stalled() {
                     a.blocked = None;
                 }
