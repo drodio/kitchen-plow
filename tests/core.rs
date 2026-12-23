@@ -3074,6 +3074,35 @@ fn codex_recovery_cases() {
 }
 
 #[test]
+fn idle_only_clock_out_returns_a_refusal_from_the_cli() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+
+    let queued = k.call(&["ticket", "worker", "sleep=30 review"]);
+    let refusal = k
+        .command()
+        .args(["clock-out", "--idle-only", "--", "worker"])
+        .output()
+        .unwrap();
+    assert_eq!(refusal.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refusal.stderr).starts_with("ERR_KITCHEN not_idle: "));
+    let status = k.call(&["status", "--full"]);
+    assert_eq!(agent(&status, "worker")["name"], "worker");
+    let review = status["tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == queued["ticket"])
+        .unwrap();
+    assert!(matches!(
+        review["status"].as_str(),
+        Some("queued" | "delivering" | "delivered")
+    ));
+}
+
+#[test]
 fn codex_rehire_refuses_a_live_turn_after_ui_exit() {
     let k = Kitchen::new();
     let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));

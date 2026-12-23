@@ -1700,7 +1700,7 @@ impl Supervisor {
             Request::Cutover { name, account } => self
                 .cutover_lead(name, account.clone())
                 .context("lead cutover refused"),
-            Request::ClockOut { name } => {
+            Request::ClockOut { name } | Request::ClockOutIdle { name } => {
                 if name == "sous" {
                     bail!("use close to stop the sous");
                 }
@@ -1710,6 +1710,17 @@ impl Supervisor {
                     .agents
                     .get(name)
                     .with_context(|| self.unknown_agent(name))?;
+                if matches!(request, Request::ClockOutIdle { .. })
+                    && (a.released.is_some()
+                        || self
+                            .state
+                            .tickets
+                            .iter()
+                            .any(|t| t.cook == *name && t.is_pending())
+                        || a.state(a.handle.alive(&mut *self.host)) != "idle")
+                {
+                    bail!("not_idle: cook {name} is not idle or has unfinished work");
+                }
                 let warnings = self.codex.retire(a);
                 self.drain_events()?;
                 self.state.agents[name].handle.stop(&mut *self.host)?;

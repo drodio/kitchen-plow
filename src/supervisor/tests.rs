@@ -475,6 +475,71 @@ impl Host for CountingHost {
         Ok(())
     }
 }
+
+fn idle_cook() -> (TestHome, Supervisor) {
+    let (home, mut s) = active();
+    s.host = Box::new(CountingHost(Default::default(), true));
+    let a = s.state.agents.get_mut("eng").unwrap();
+    a.handle = Handle::Hosted("fake-eng".into());
+    (a.busy, a.active, a.prompt, a.ticket_prompt) = (false, None, None, None);
+    s.state.tickets.clear();
+    (home, s)
+}
+
+#[test]
+fn idle_only_clock_out_preserves_work_queued_after_selection() {
+    let (_home, mut s) = idle_cook();
+    let selected = s.command(&request(json!({"op":"status"}))).unwrap();
+    assert_eq!(selected["agents"][0]["state"], "idle");
+    assert_eq!(selected["agents"][0]["queued"], 0);
+    let queued = s
+        .command(&request(
+            json!({"op":"ticket","name":"eng","text":"New review"}),
+        ))
+        .unwrap();
+    assert_eq!(queued["status"], "queued");
+
+    let refused = s
+        .command(&request(json!({"op":"clock-out-idle","name":"eng"})))
+        .unwrap_err();
+    assert!(refused.to_string().starts_with("not_idle:"));
+    assert_eq!(s.state.agents["eng"].execution, "main-session");
+    assert_eq!(s.state.tickets[0].id, queued["ticket"].as_str().unwrap());
+    assert_eq!(s.state.tickets[0].status, "queued");
+    assert!(s.state.reports.is_empty());
+}
+
+#[test]
+fn idle_only_clock_out_waits_for_a_released_turn_that_still_runs() {
+    let (_home, mut s) = idle_cook();
+    s.state.agents.get_mut("eng").unwrap().released = Some("p1".into());
+    let retire = request(json!({"op":"clock-out-idle","name":"eng"}));
+    let refused = s.command(&retire).unwrap_err();
+    assert!(refused.to_string().starts_with("not_idle:"));
+    assert!(s.state.agents.contains_key("eng"));
+}
+
+#[test]
+fn idle_only_clock_out_checks_the_prompt_reported_by_a_buffered_event() {
+    let (home, mut s) = idle_cook();
+    let event = home.path().join("events/prompt.json");
+    fs::write(&event, json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"UserPromptSubmit","prompt_id":"manual","prompt":"Manual work"}}).to_string()).unwrap();
+
+    let retire = request(json!({"op":"clock-out-idle","name":"eng"}));
+    assert!(
+        s.command(&retire)
+            .unwrap_err()
+            .to_string()
+            .starts_with("not_idle:")
+    );
+    assert!(!event.exists(), "clock-out checked the drained event");
+    assert_eq!(s.state.agents["eng"].prompt.as_deref(), Some("manual"));
+
+    fs::write(home.path().join("events/stop.json"), json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"Stop","prompt_id":"manual","last_assistant_message":"done"}}).to_string()).unwrap();
+    assert_eq!(s.command(&retire).unwrap()["clocked_out"], "eng");
+    assert!(!s.state.agents.contains_key("eng"));
+}
+
 #[test]
 fn liveness_checks_run_on_slow_beat() {
     let (_home, mut s) = active();

@@ -105,7 +105,12 @@ enum Action {
         account: Option<String>,
     },
     /// Stop a cook and mark its outstanding work interrupted.
-    ClockOut { name: String },
+    ClockOut {
+        name: String,
+        /// Refuse if the cook is not idle or has unfinished work.
+        #[arg(long)]
+        idle_only: bool,
+    },
     /// Move a Claude cook to another kitchen.json account, keeping its conversation: it relaunches
     /// there once its current turn ends (a paused cook moves at once). Without --account it moves
     /// back to your own login.
@@ -450,7 +455,13 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
                 account,
             }
         }
-        Action::ClockOut { name } => Request::ClockOut { name },
+        Action::ClockOut { name, idle_only } => {
+            if idle_only {
+                Request::ClockOutIdle { name }
+            } else {
+                Request::ClockOut { name }
+            }
+        }
         Action::Move {
             name,
             account,
