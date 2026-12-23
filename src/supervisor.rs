@@ -4,7 +4,7 @@ use crate::{
     schedule::{self, Schedule},
     session::{Adapter, Backend, Handle, Host, Lifecycle},
     settings::{self, Permissions},
-    state::{Agent, CutoverPhase, LeadCutover, LifecycleKind, State, Ticket, short},
+    state::{Agent, BlockKind, CutoverPhase, LeadCutover, LifecycleKind, State, Ticket, short},
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -21,15 +21,30 @@ const CUTOVER_NOTICE_SENDER: &str = "kitchen-supervisor";
 /// Seconds since kitchen posted the agent's Claude ticket, once it has waited unclaimed longer
 /// than `claude::UNCONFIRMED`.
 fn delivering_seconds(home: &Path, state: &State, a: &Agent) -> Option<u64> {
-    let t = state
-        .tickets
-        .iter()
-        .find(|t| a.active.as_ref() == Some(&t.id))?;
-    if t.status != "delivering" || a.backend != Backend::Claude {
+    let t = state.tickets.iter().find(|t| t.is_posted_to(a))?;
+    if a.backend != Backend::Claude {
         return None;
     }
     let age = claude::posted_for(home, a, &t.id)?;
     (age > claude::UNCONFIRMED).then_some(age.as_secs())
+}
+
+/// Puts the agent's Claude ticket back in the queue if its delivery mod has not claimed it; true
+/// if it did. The post is withdrawn first, so the ticket can't also run from the mailbox.
+fn requeue_unclaimed(home: &Path, a: &mut Agent, tickets: &mut [Ticket]) -> bool {
+    let posted = |t: &&mut Ticket| a.backend == Backend::Claude && t.is_posted_to(a);
+    let Some(t) = tickets.iter_mut().find(posted) else {
+        return false;
+    };
+    if !claude::withdraw(home, a, &t.id) {
+        return false;
+    }
+    t.status = "queued".into();
+    a.active = None;
+    if a.is_stalled() {
+        a.blocked = None;
+    }
+    true
 }
 
 pub struct Supervisor {
@@ -338,19 +353,12 @@ impl Supervisor {
     fn settle(&mut self, name: &str, reason: &str) {
         let a = self.state.agents.get_mut(name).unwrap();
         let mut reason = reason.to_owned();
-        let delivering = a.active.clone().filter(|id| {
-            let t = self.state.tickets.iter().find(|t| t.id == *id);
-            t.is_some_and(|t| t.status == "delivering")
-        });
-        if let Some(id) = delivering {
-            claude::withdraw(&self.home, a, &id);
+        let posted = self.state.tickets.iter().find(|t| t.is_posted_to(a));
+        if let Some(id) = posted.map(|t| t.id.clone())
+            && !requeue_unclaimed(&self.home, a, &mut self.state.tickets)
+        {
             match claude::pickup(&self.home, a, &id) {
-                claude::Pickup::Waiting => {
-                    a.active = None;
-                    for t in self.state.tickets.iter_mut().filter(|t| t.id == id) {
-                        t.status = "queued".into();
-                    }
-                }
+                claude::Pickup::Waiting => {}
                 claude::Pickup::Claimed => reason.push_str("; Claude had taken the ticket but its turn was never seen to start, so it may not have run: check the cook's transcript before sending it again"),
                 claude::Pickup::Accepted => {}
                 claude::Pickup::Refused(why) => {
@@ -385,7 +393,8 @@ impl Supervisor {
         let Some(mut r) = self.relaunch.take() else {
             return match self.next_relaunch()? {
                 Some((name, why)) => {
-                    self.state.block(&name, "startup".into(), why);
+                    self.state
+                        .block(&name, BlockKind::Startup, "startup".into(), why);
                     self.save()
                 }
                 None => Ok(()),
@@ -508,7 +517,8 @@ impl Supervisor {
         if let Some(a) = self.state.agents.get_mut(&r.name) {
             a.moving = false;
         }
-        self.state.block(&r.name, "startup".into(), why);
+        self.state
+            .block(&r.name, BlockKind::Startup, "startup".into(), why);
         self.save()
     }
     /// Whether the agent is an idle session from before the delivery mod, waiting to be relaunched.
@@ -939,7 +949,8 @@ impl Supervisor {
         lead.ready = false;
         lead.context = None;
         lead.startup_deadline = None;
-        self.state.block("sous", "startup".into(), reason);
+        self.state
+            .block("sous", BlockKind::Startup, "startup".into(), reason);
     }
 
     /// Copies a moved cook's transcript into its new account's config folder, where `--resume`
@@ -1460,7 +1471,16 @@ impl Supervisor {
             }
             Request::Release { name } => {
                 let error = self.unknown_agent(name);
+                let a = self.state.agents.get(name);
+                // A stalled ticket goes back to the head of the queue; one just posted is given up.
+                let stalled = a.is_some_and(|a| {
+                    let mut tickets = self.state.tickets.iter();
+                    tickets.any(|t| t.is_posted_to(a) && t.status == "queued")
+                });
                 let a = self.state.agents.get_mut(name).context(error)?;
+                if stalled {
+                    requeue_unclaimed(&self.home, a, &mut self.state.tickets);
+                }
                 a.paused = None;
                 a.blocked = None;
                 let taken = a.active.clone();
@@ -1870,7 +1890,9 @@ impl Supervisor {
                     a.blocked = None;
                     a.ticket_prompt = None;
                     a.context = None;
-                    if let Some(id) = a.active.take() {
+                    if !requeue_unclaimed(&self.home, a, &mut self.state.tickets)
+                        && let Some(id) = a.active.take()
+                    {
                         self.state.report(&id,"conversation switched before the ticket finished; send a new ticket if needed".into(),"interrupted");
                     }
                 }
@@ -1908,7 +1930,8 @@ impl Supervisor {
             }
             Lifecycle::Blocked { prompt, text } => {
                 if Some(prompt) == a.prompt.as_deref() {
-                    self.state.block(name, prompt.into(), text);
+                    self.state
+                        .block(name, BlockKind::Approval, prompt.into(), text);
                 }
             }
             Lifecycle::UiRead => {
@@ -1916,7 +1939,9 @@ impl Supervisor {
                     self.check_in(name);
                 }
             }
-            Lifecycle::Approval { id, text } => self.state.block(name, id, text),
+            Lifecycle::Approval { id, text } => {
+                self.state.block(name, BlockKind::Approval, id, text)
+            }
             Lifecycle::Finished {
                 prompt,
                 text,
@@ -1992,8 +2017,12 @@ impl Supervisor {
                 let text = format!(
                     "Cook {name} was stopped (Esc or Ctrl+C). Its Claude takes no kitchen tickets until someone types at it, so its queue waits.\nTo resume, type any line and press Enter: `kitchen type {name} ok --expect ❯`, then `kitchen press {name} Enter --expect ok`. Its queued tickets then go out on their own."
                 );
+                if a.is_stalled() {
+                    a.blocked = None;
+                }
                 a.blocked.get_or_insert(crate::state::Blocked {
                     id: claude::STOPPED.into(),
+                    kind: Some(BlockKind::Stopped),
                     reason: "stopped; Claude takes no tickets until someone types at it".into(),
                     since: crate::pause::now(),
                     reported: true,
@@ -2017,7 +2046,12 @@ impl Supervisor {
                     }
                     None => t.status = "delivered".into(),
                     Some(why) => {
-                        (a.active, a.busy, a.prompt, a.ticket_prompt) = (None, false, None, None);
+                        // A turn someone typed at a cook goes on; only the refused prompt's own is
+                        // over. The sous's prompts aren't matched to its tickets.
+                        if name == "sous" || a.prompt == a.ticket_prompt || a.prompt.is_none() {
+                            (a.busy, a.prompt) = (false, None);
+                        }
+                        (a.active, a.ticket_prompt) = (None, None);
                         let why = format!("Claude refused the ticket: {why}");
                         self.state.report(&ticket, why, "failed");
                     }
@@ -2046,16 +2080,18 @@ impl Supervisor {
                     );
                     let reason =
                         format!("{lost} Run `kitchen peek {name}` before releasing the cook.");
-                    self.state.block_with(name, ticket, reason, text);
+                    let key = format!("attention:{}", uuid::Uuid::new_v4());
+                    let kind = BlockKind::Unconfirmed;
+                    self.state.block_with(name, kind, ticket, reason, text, key);
                 }
             }
-            // Never claimed, the ticket cannot have run, so it goes back to the head of the queue.
-            // A claim that wins the race keeps the ticket for the claimed path instead.
-            Lifecycle::Unclaimed { ticket } => {
-                if !claude::withdraw(&self.home, a, &ticket) {
+            // It cannot have run, so it counts as queued, but it stays posted: a mod that starts
+            // polling again takes it and ends the block. Any other prompt clears the block too; while the post still waits it comes
+            // back, and one wait is reported once.
+            Lifecycle::Unclaimed { ticket, posted } => {
+                if claude::pickup(&self.home, a, &ticket) != claude::Pickup::Waiting {
                     return;
                 }
-                a.active = None;
                 if a.prompt.is_none() {
                     a.busy = false;
                 }
@@ -2063,12 +2099,26 @@ impl Supervisor {
                     t.status = "queued".into();
                 }
                 let short = crate::state::short(&ticket);
-                let stalled = "Claude stopped picking up tickets; ticket requeued";
+                let stalled = "Claude stopped picking up tickets";
                 let text = format!(
-                    "Cook {name} did not take ticket {short} within two minutes. {stalled}. To restart only this cook, keeping its conversation and queue: quit its Claude with /exit in its window (`kitchen attach {name}`; close any open dialog first), then run `kitchen open --resume`."
+                    "Cook {name} did not take ticket {short} within two minutes. {stalled}. The ticket still waits, and goes out on its own if {name} starts taking tickets again. If it doesn't, restart only this cook, keeping its conversation and queue: quit its Claude with /exit in its window (`kitchen attach {name}`; close any open dialog first), then run `kitchen open --resume`."
                 );
-                let reason = format!("{stalled}; restart the cook.");
-                self.state.block_with(name, ticket, reason, text);
+                let reason = format!(
+                    "{stalled}; its ticket waits and goes out if it starts again. If it doesn't, restart the cook."
+                );
+                let key = format!("unclaimed:{ticket}:{posted}");
+                let kind = BlockKind::Unclaimed;
+                self.state.block_with(name, kind, ticket, reason, text, key);
+            }
+            Lifecycle::Claimed { ticket } => {
+                claude::restart_claim(&self.home, a, &ticket);
+                if a.is_stalled() {
+                    a.blocked = None;
+                }
+                a.busy = true;
+                if let Some(t) = self.state.tickets.iter_mut().find(|t| t.id == ticket) {
+                    t.status = "delivering".into();
+                }
             }
             Lifecycle::Notice { key, text, outcome } => {
                 if outcome == "blocked" {
@@ -2415,7 +2465,8 @@ impl Supervisor {
                     .into(),
             };
             a.ready = false;
-            self.state.block(&name, "startup".into(), reason);
+            self.state
+                .block(&name, BlockKind::Startup, "startup".into(), reason);
         }
         let names: Vec<_> = self.state.agents.keys().cloned().collect();
         if changed {
@@ -2431,11 +2482,14 @@ impl Supervisor {
                 if a.cutover.is_some() {
                     continue;
                 }
-                // A Claude cook's queued tickets wait for its next execution.
+                // A Claude cook's queued tickets wait for its next execution, one still posted to
+                // this execution aside.
                 let outstanding = self.state.tickets.iter().any(|t| {
                     t.cook == *name
                         && t.is_pending()
-                        && (t.status != "queued" || a.backend != Backend::Claude)
+                        && (t.status != "queued"
+                            || a.backend != Backend::Claude
+                            || t.is_posted_to(a))
                 });
                 if matches!(a.handle, Handle::Starting) {
                     continue;

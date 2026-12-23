@@ -507,8 +507,12 @@ fn session_switch_preserves_queued_work() {
     fs::write(home.path().join("agents/main-session/mailbox/ready"), "").unwrap();
     s.state.agents.get_mut("eng").unwrap().active = None;
     s.state.tickets[0].status = "queued".into();
-    s.state
-        .block("eng", "permission".into(), "waiting for approval".into());
+    s.state.block(
+        "eng",
+        BlockKind::Approval,
+        "permission".into(),
+        "waiting for approval".into(),
+    );
     s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"SessionStart"}}), "same-session");
     assert!(s.state.agents["eng"].blocked.is_some());
     s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"SessionEnd","reason":"clear"}}), "test-event");
@@ -678,8 +682,12 @@ fn promptless_failures_use_spool_identity_across_replay() {
 #[test]
 fn accepted_promptless_failure_clears_the_prompt_and_block() {
     let (_home, mut s) = active();
-    s.state
-        .block("eng", "permission".into(), "waiting for approval".into());
+    s.state.block(
+        "eng",
+        BlockKind::Approval,
+        "permission".into(),
+        "waiting for approval".into(),
+    );
     s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"StopFailure","prompt_id":"stale","error":"failed"}}), "stale-failure");
     assert!(s.state.agents["eng"].blocked.is_some());
     let failure = json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"StopFailure","error":"failed"}});
@@ -688,8 +696,12 @@ fn accepted_promptless_failure_clears_the_prompt_and_block() {
     assert!(s.state.agents["eng"].blocked.is_none());
     assert!(s.state.agents["eng"].paused.is_some());
     assert_eq!(s.state.reports.last().unwrap().outcome, "paused");
-    s.state
-        .block("eng", "new-permission".into(), "another approval".into());
+    s.state.block(
+        "eng",
+        BlockKind::Approval,
+        "new-permission".into(),
+        "another approval".into(),
+    );
     s.hook(&failure, "promptless-failure");
     assert!(s.state.agents["eng"].blocked.is_some());
 }
@@ -1874,50 +1886,235 @@ fn a_claimed_ticket_whose_outcome_was_lost_frees_the_sous_and_blocks_a_cook() {
     }
 }
 
-/// The overnight stall: the delivery mod stopped polling, so a posted ticket sat unclaimed for
-/// hours while the cook showed busy and nothing was reported.
-#[test]
-fn a_ticket_the_mod_never_takes_is_requeued_and_blocks_the_cook() {
-    let (_home, mut s) = active();
+/// eng, blocked because its delivery mod left t1 unclaimed, with t2 queued behind; its mailbox.
+fn stalled() -> (TestHome, Supervisor, PathBuf) {
+    let (home, mut s) = active();
     let mailbox = idle_with_queued_ticket(&mut s);
     let mut next = s.state.tickets[0].clone();
     next.id = "t2".into();
     s.state.tickets.push(next);
     s.tick().unwrap();
-    assert!(mailbox.join("t1.json").exists());
     backdate(&mailbox.join("t1.json"), 121);
     let status = s.command(&request(json!({"op":"status"}))).unwrap();
-    let row = &status["agents"].as_array().unwrap()[0];
+    let row = &status["agents"][0];
     assert!(row["delivering_seconds"].as_u64().unwrap() >= 121, "{row}");
     s.tick().unwrap();
+    assert_eq!(blocked_kind(&mut s), "unclaimed");
+    (home, s, mailbox)
+}
+/// Why eng is blocked, as `kitchen status` gives it; null when it isn't.
+fn blocked_kind(s: &mut Supervisor) -> Value {
+    let status = s.command(&request(json!({"op":"status"}))).unwrap();
+    status["agents"][0]["blocked"]["kind"].clone()
+}
+
+/// The overnight stall: the delivery mod stopped polling, so a posted ticket sat unclaimed for
+/// hours while the cook showed busy and nothing was reported.
+#[test]
+fn a_ticket_the_mod_never_takes_blocks_the_cook_and_goes_out_once_released() {
+    let (_home, mut s, mailbox) = stalled();
     s.tick().unwrap();
-    // A mod that listed the post before it was withdrawn finds nothing left to claim.
-    assert!(fs::rename(mailbox.join("t1.json"), mailbox.join("t1.claimed")).is_err());
-    assert!(!mailbox.join("t2.json").exists());
+    let status = s.command(&request(json!({"op":"status"}))).unwrap();
+    let row = &status["agents"][0];
+    assert!(row["delivering_seconds"].as_u64().unwrap() >= 121, "{row}");
+    // It can't have run, so it is queued to anyone reading status, though it is still posted.
+    assert_eq!(
+        (&row["state"], &row["queued"]),
+        (&json!("blocked"), &json!(2))
+    );
     assert_eq!(s.state.tickets[0].status, "queued");
-    let a = &s.state.agents["eng"];
-    assert!(a.active.is_none() && !a.busy);
-    assert_eq!(a.blocked.as_ref().unwrap().id, "t1");
+    assert!(mailbox.join("t1.json").exists() && !mailbox.join("t2.json").exists());
     assert_eq!(s.state.reports.len(), 1);
     let report = &s.state.reports[0];
     assert_eq!(report.outcome, "blocked");
     for part in [
         "Cook eng",
         "ticket t1",
-        "Claude stopped picking up tickets; ticket requeued. To restart only this cook, keeping its conversation and queue: quit its Claude with /exit in its window (`kitchen attach eng`; close any open dialog first), then run `kitchen open --resume`.",
+        "Claude stopped picking up tickets",
+        "quit its Claude with /exit in its window (`kitchen attach eng`; close any open dialog first), then run `kitchen open --resume`.",
     ] {
         assert!(report.text.contains(part), "{}", report.text);
     }
-    // Released, the requeued ticket goes first, ahead of the one queued behind it.
-    s.command(&request(json!({"op":"release","name":"eng"})))
-        .unwrap();
+    // Released, the unclaimed ticket goes first, ahead of the one queued behind it.
+    let released = s.command(&request(json!({"op":"release","name":"eng"})));
+    assert_eq!(released.unwrap()["still_running"], false);
+    assert_eq!(s.state.tickets[0].status, "queued");
+    assert!(!mailbox.join("t1.json").exists());
     s.tick().unwrap();
-    assert!(mailbox.join("t1.json").exists());
-    assert!(!mailbox.join("t2.json").exists());
+    assert!(mailbox.join("t1.json").exists() && !mailbox.join("t2.json").exists());
+    assert_eq!(s.state.reports.len(), 1);
+    // Stalled again, it is reported again.
+    backdate(&mailbox.join("t1.json"), 300);
+    s.tick().unwrap();
+    assert_eq!(s.state.reports.len(), 2);
 }
 
 #[test]
-fn a_claim_that_wins_the_race_with_withdrawal_keeps_its_ticket() {
+fn a_stalled_cook_frees_itself_once_its_mod_takes_the_ticket() {
+    let (_home, mut s, mailbox) = stalled();
+    fs::rename(mailbox.join("t1.json"), mailbox.join("t1.claimed")).unwrap();
+    s.tick().unwrap();
+    s.tick().unwrap();
+    // The claim keeps the old post's time until the mod marks it; its two minutes start now.
+    assert_eq!(blocked_kind(&mut s), Value::Null);
+    assert!(s.state.agents["eng"].busy);
+    assert_eq!(s.state.tickets[0].status, "delivering");
+    s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"UserPromptSubmit","prompt_id":"p2","prompt":"Kitchen ticket t1"}}), "e1");
+    fs::write(mailbox.join("t1.accepted"), "").unwrap();
+    s.tick().unwrap();
+    assert_eq!(s.state.tickets[0].status, "delivered");
+    s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"Stop","prompt_id":"p2","last_assistant_message":"done"}}), "e2");
+    assert_eq!(s.state.tickets[0].status, "completed");
+    s.tick().unwrap();
+    assert!(mailbox.join("t2.json").exists());
+    // The stall and the finished ticket.
+    assert_eq!(s.state.reports.len(), 2);
+}
+
+#[test]
+fn a_stalled_ticket_claimed_without_an_outcome_is_unconfirmed() {
+    let (_home, mut s, mailbox) = stalled();
+    fs::rename(mailbox.join("t1.json"), mailbox.join("t1.claimed")).unwrap();
+    s.tick().unwrap();
+    backdate(&mailbox.join("t1.claimed"), 121);
+    s.tick().unwrap();
+    assert_eq!(blocked_kind(&mut s), "unconfirmed");
+    fs::write(mailbox.join("t1.refused"), "no").unwrap();
+    s.tick().unwrap();
+    assert_eq!(blocked_kind(&mut s), Value::Null);
+    assert_eq!(s.state.tickets[0].status, "failed");
+}
+
+#[test]
+fn a_stalled_cook_someone_types_at_stays_blocked_and_is_reported_once() {
+    let (_home, mut s, _mailbox) = stalled();
+    for event in ["UserPromptSubmit", "Stop"] {
+        s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":event,"prompt_id":"typed","prompt":"hello","last_assistant_message":"hi"}}), event);
+        s.tick().unwrap();
+        assert_eq!(blocked_kind(&mut s), "unclaimed", "{event}");
+    }
+    let stalls = s.state.reports.iter().filter(|r| r.outcome == "blocked");
+    assert_eq!(stalls.count(), 1);
+    assert_eq!(s.state.agents["eng"].active.as_deref(), Some("t1"));
+}
+
+/// Left in the mailbox after its ticket was reported interrupted, a post would still run later.
+#[test]
+fn an_unclaimed_ticket_returns_to_the_queue_when_the_conversation_or_claude_ends() {
+    let (_home, mut s, mailbox) = stalled();
+    s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"SessionEnd","reason":"clear"}}), "end");
+    s.hook(&json!({"execution":"main-session","owned":true,"payload":{"session_id":"after-clear","hook_event_name":"SessionStart"}}), "clear");
+    assert_eq!(s.state.tickets[0].status, "queued");
+    assert!(!mailbox.join("t1.json").exists());
+    s.tick().unwrap();
+    assert!(mailbox.join("t1.json").exists());
+
+    let (_home, mut s, mailbox) = stalled();
+    s.state.agents.get_mut("eng").unwrap().handle = Handle::Hosted("pane".into());
+    s.host = Box::new(CountingHost(Default::default(), false));
+    s.last_liveness = None;
+    s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"SessionEnd","reason":"prompt_input_exit"}}), "exit");
+    s.tick().unwrap();
+    assert_eq!(s.state.tickets[0].status, "queued");
+    assert!(s.state.agents["eng"].active.is_none() && !mailbox.exists());
+    // Nothing is posted any more, so it no longer says the ticket goes out on its own.
+    assert_eq!(blocked_kind(&mut s), Value::Null);
+}
+
+/// A hook from eng's Claude during the prompt someone typed at it.
+fn typed(s: &mut Supervisor, event: &str) {
+    s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":event,"prompt_id":"typed","prompt":"hello","tool_name":"Bash","last_assistant_message":"hi"}}), event);
+}
+
+/// Behind the stall's block, a cook waiting for an answer looked like one to restart.
+#[test]
+fn an_approval_or_a_stop_during_a_stall_takes_over_until_it_is_settled() {
+    let (_home, mut s, mailbox) = stalled();
+    typed(&mut s, "UserPromptSubmit");
+    s.tick().unwrap();
+    typed(&mut s, "PermissionRequest");
+    s.tick().unwrap();
+    assert_eq!(blocked_kind(&mut s), "approval");
+    let asked = |r: &crate::state::Report| r.text.contains("needs approval");
+    assert!(s.state.reports.iter().any(asked));
+    typed(&mut s, "Stop");
+    s.tick().unwrap();
+    assert_eq!(blocked_kind(&mut s), "unclaimed");
+    fs::write(mailbox.join("stopped"), "1").unwrap();
+    s.tick().unwrap();
+    assert_eq!(blocked_kind(&mut s), "stopped");
+    fs::remove_file(mailbox.join("stopped")).unwrap();
+    s.tick().unwrap();
+    s.tick().unwrap();
+    assert_eq!(blocked_kind(&mut s), "unclaimed");
+}
+
+/// The refusal cleared the typed turn too, so its end was never seen: its reply was lost and the
+/// cook stayed blocked on an approval already given.
+#[test]
+fn a_ticket_refused_during_a_typed_turn_leaves_that_turn_running() {
+    let (_home, mut s, mailbox) = stalled();
+    typed(&mut s, "UserPromptSubmit");
+    typed(&mut s, "PermissionRequest");
+    fs::rename(mailbox.join("t1.json"), mailbox.join("t1.claimed")).unwrap();
+    s.tick().unwrap();
+    fs::write(mailbox.join("t1.refused"), "the claim gave no answer").unwrap();
+    s.tick().unwrap();
+    assert_eq!(s.state.tickets[0].status, "failed");
+    assert!(s.state.agents["eng"].busy && !mailbox.join("t2.json").exists());
+    typed(&mut s, "Stop");
+    assert!(s.state.reports.iter().any(|r| r.text == "hi"));
+    s.tick().unwrap();
+    assert_eq!(blocked_kind(&mut s), Value::Null);
+    assert!(mailbox.join("t2.json").exists());
+}
+
+/// `queued` means the ticket can't have run, so a claim ends that whatever else blocks the cook.
+#[test]
+fn a_stalled_ticket_stops_reading_as_queued_once_claimed() {
+    for (events, kind) in [
+        (&["UserPromptSubmit"][..], Value::Null),
+        (
+            &["UserPromptSubmit", "PermissionRequest"][..],
+            json!("approval"),
+        ),
+    ] {
+        let (_home, mut s, mailbox) = stalled();
+        for event in events {
+            typed(&mut s, event);
+        }
+        fs::rename(mailbox.join("t1.json"), mailbox.join("t1.claimed")).unwrap();
+        s.tick().unwrap();
+        s.tick().unwrap();
+        assert_eq!(s.state.tickets[0].status, "delivering");
+        assert_eq!(blocked_kind(&mut s), kind);
+        let lost = |r: &crate::state::Report| r.text.contains("could not confirm");
+        assert!(!s.state.reports.iter().any(lost));
+    }
+}
+
+#[test]
+fn a_block_says_what_kind_it_is() {
+    let (_home, mut s) = active();
+    s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"PermissionRequest","prompt_id":"p1","tool_name":"Bash"}}), "ask");
+    assert_eq!(blocked_kind(&mut s), "approval");
+    let (_home, mut s) = active();
+    s.event("eng", Lifecycle::Stopped(Some("1".into())));
+    assert_eq!(blocked_kind(&mut s), "stopped");
+    let (_home, mut s) = active();
+    let a = s.state.agents.get_mut("eng").unwrap();
+    (a.ready, a.startup_deadline) = (false, Some(0));
+    fs::remove_file(s.home.join("agents/main-session/mailbox/ready")).unwrap();
+    s.tick().unwrap();
+    assert_eq!(blocked_kind(&mut s), "startup");
+    // One saved by a build from before kinds loads without one.
+    let old = json!({"id":"t1","reason":"r","since":1,"reported":true});
+    let old: crate::state::Blocked = serde_json::from_value(old).unwrap();
+    assert!(serde_json::to_value(old).unwrap().get("kind").is_none());
+}
+
+#[test]
+fn a_claim_made_while_the_stall_is_noticed_is_no_stall() {
     let (_home, mut s) = active();
     let mailbox = idle_with_queued_ticket(&mut s);
     s.tick().unwrap();
