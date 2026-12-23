@@ -11,6 +11,7 @@ function mailbox(
   run?: (argv: string[]) => Promise<void> | void,
   remove?: () => Promise<void> | void,
   write?: (name: string, box: Map<string, string>) => Promise<void> | void,
+  exists?: (name: string) => void,
 ) {
   const box = new Map(Object.entries(files))
   mock.env(on, { KITCHEN_INSTANCE: '/k', KITCHEN_EXECUTION: 'x' })
@@ -29,7 +30,11 @@ function mailbox(
     box.set(name, e.text)
     return { value: undefined }
   })
-  on('fs.exists', (_, e) => ({ value: box.has(e.path.slice(BOX.length + 1)) }))
+  on('fs.exists', (_, e) => {
+    const name = e.path.slice(BOX.length + 1)
+    exists?.(name)
+    return { value: box.has(name) }
+  })
   on('fs.remove', async (_, e) => (await remove?.(), box.delete(e.path.slice(BOX.length + 1)), { value: undefined }))
   on('process.run', async (_, e) => {
     await run?.(e.argv)
@@ -362,4 +367,16 @@ test('a clock that never answers does not stop the dialog marker for good', asyn
   expect(box.has('dialog')).toBe(false)
   await clock.advance(22_000)
   expect(box.has('dialog')).toBe(true)
+})
+
+test('a second session.start in one load looks for the dialog marker once a second, not twice', async ($, on) => {
+  const clock = mock.clock(on)
+  let looks = 0
+  mailbox(on, {}, undefined, undefined, undefined, undefined, undefined, name => {
+    if (name === 'dialog') looks++
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(1000)
+  expect(looks).toBe(1)
 })

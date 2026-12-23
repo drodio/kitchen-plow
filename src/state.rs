@@ -280,6 +280,7 @@ impl State {
         let a = self.agents.get_mut(name).unwrap();
         let stalled = a.is_stalled();
         let dialog = id == crate::claude::DIALOG;
+        let shown_dialog = (a.blocked.as_ref()).is_some_and(|b| b.id == crate::claude::DIALOG);
         let mut block = Blocked {
             id,
             kind: Some(kind),
@@ -288,25 +289,32 @@ impl State {
             reported: true,
             behind: None,
         };
-        match &mut a.blocked {
-            // A permission prompt waits behind an open dialog, and is reported all the same.
-            Some(shown)
-                if shown.id == crate::claude::DIALOG
-                    && kind == BlockKind::Approval
-                    && !dialog
-                    && shown.behind.is_none() =>
-            {
-                shown.behind = Some(Box::new(block));
-            }
-            // A dialog takes over from any block, since it is what someone must answer first.
-            Some(shown) if dialog && shown.id != crate::claude::DIALOG => {
+        match (&mut a.blocked, kind) {
+            (None, _) => a.blocked = Some(block),
+            // A start or restart that failed leaves a cook that can't go on, whatever else held it.
+            (Some(_), BlockKind::Startup) => a.blocked = Some(block),
+            // Then a dialog, since it is what someone must answer first.
+            (Some(_), _) if dialog && shown_dialog => return,
+            (Some(shown), _) if dialog => {
                 if shown.kind == Some(BlockKind::Approval) {
                     block.behind = Some(Box::new(shown.clone()));
                 }
                 a.blocked = Some(block);
             }
-            Some(_) if !stalled || kind == BlockKind::Unclaimed => return,
-            _ => a.blocked = Some(block),
+            // Then a permission prompt: one a turn, kept behind an open dialog.
+            (Some(shown), BlockKind::Approval) if shown_dialog => {
+                if shown.behind.is_some() {
+                    return;
+                }
+                shown.behind = Some(Box::new(block));
+            }
+            (Some(shown), BlockKind::Approval) if shown.kind != Some(BlockKind::Approval) => {
+                a.blocked = Some(block);
+            }
+            // A stall gives way to all but another. What is turned away here is told again by the
+            // next poll after the block in place ends.
+            (Some(_), _) if stalled && kind != BlockKind::Unclaimed => a.blocked = Some(block),
+            _ => return,
         }
         if name == "sous" {
             return;

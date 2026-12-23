@@ -26,6 +26,7 @@ export const register: Register = on => {
   let box = ''
   let stopped = false
   let dialog = false
+  let polling = false
   on('session.state', (_, e, next) => {
     dialog = e.status === 'waiting' && e.waitingFor === 'dialog open'
     return next(e)
@@ -82,6 +83,9 @@ export const register: Register = on => {
           throw new NoAnswer(`kitchen delivery: ${step} gave no answer in ${STEP_TIMEOUT_MS / 1000} s`)
         }),
       ])
+    // One set of timers a load, however often this event comes: two would share the marker's files.
+    if (polling) return result
+    polling = true
     // Its own timer: a claim's submit can hold the other one for a minute, and may be what opened
     // the dialog.
     let marking = false

@@ -2118,7 +2118,7 @@ impl Supervisor {
                     behind: None,
                 });
                 self.state
-                    .untracked(name, format!("stopped:{mark}"), text, "blocked");
+                    .untracked(name, claude::stop_key(&mark), text, "blocked");
             }
             Lifecycle::Stopped(None) => a.blocked = None,
             Lifecycle::Dialog(Some(mark)) => {
