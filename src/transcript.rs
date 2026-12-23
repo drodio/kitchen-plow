@@ -161,10 +161,10 @@ fn turns(
     Ok((turns, at, at < end))
 }
 
-/// The text blocks of a message, or None when it carries a tool's output.
-fn text_of(content: &Value) -> Option<String> {
+/// The text blocks of a message, each through `clean`, or None when it carries a tool's output.
+fn text_of(content: &Value, clean: impl Fn(&str) -> String) -> Option<String> {
     if let Some(text) = content.as_str() {
-        return Some(text.to_owned());
+        return Some(clean(text));
     }
     let blocks = content.as_array()?;
     if blocks.iter().any(|b| b["type"] == "tool_result") {
@@ -178,6 +178,7 @@ fn text_of(content: &Value) -> Option<String> {
                 .is_some_and(|t| t.eq_ignore_ascii_case("text"))
         })
         .filter_map(|b| b["text"].as_str())
+        .map(clean)
         .collect();
     Some(text.join("\n\n"))
 }
@@ -218,7 +219,7 @@ fn claude(record: &Value) -> Option<(&'static str, String)> {
         let spoken = origin.is_null()
             || origin["kind"] == "human"
             || (origin["kind"] == "plugin" && origin["name"] == "kitchen");
-        let text = without_reminders(&text_of(content).filter(|_| spoken)?);
+        let text = text_of(content, without_reminders).filter(|_| spoken)?;
         let begins = |start: &str| text.trim_start().starts_with(start);
         if begins("<command-name>") || begins("<command-message>") {
             return Some(("user", typed_command(&text)?));
@@ -226,7 +227,10 @@ fn claude(record: &Value) -> Option<(&'static str, String)> {
         (!NOT_SAID.iter().any(|s| begins(s))).then_some(("user", text))
     };
     match record["type"].as_str()? {
-        "assistant" => Some(("assistant", text_of(&record["message"]["content"])?)),
+        "assistant" => Some((
+            "assistant",
+            text_of(&record["message"]["content"], str::to_owned)?,
+        )),
         "user" if record["toolUseResult"].is_null() => {
             said(&record["message"]["content"], &record["origin"])
         }
@@ -253,19 +257,20 @@ fn codex(record: &Value) -> Option<(&'static str, String)> {
         "AgentMessage" => "assistant",
         _ => return None,
     };
-    Some((role, text_of(&payload["item"]["content"])?))
+    Some((role, text_of(&payload["item"]["content"], str::to_owned)?))
 }
 
-/// `text` without the `<system-reminder>` blocks Claude Code puts in prompts. One a person quotes
-/// whole goes too: nothing tells the two apart.
+/// A text block without the `<system-reminder>` blocks Claude Code puts in prompts. A person's own
+/// words between two such tags go too: nothing tells them apart, and leaving out is the safer miss.
 fn without_reminders(text: &str) -> String {
     const CLOSE: &str = "</system-reminder>";
     let (mut out, mut rest) = (String::new(), text);
-    while let Some(end) = rest.find(CLOSE) {
-        // The nearest opening tag: an earlier one is only a mention.
-        let start = rest[..end].rfind("<system-reminder>");
-        out.push_str(&rest[..start.unwrap_or(end + CLOSE.len())]);
-        rest = &rest[end + CLOSE.len()..];
+    while let Some(i) = rest.find("<system-reminder>") {
+        let Some(j) = rest[i..].find(CLOSE) else {
+            break;
+        };
+        out.push_str(&rest[..i]);
+        rest = &rest[i + j + CLOSE.len()..];
     }
     out + rest
 }
@@ -412,7 +417,7 @@ mod tests {
                     json!({"origin":{"kind":"human"}}),
                 ),
                 user(
-                    json!("The <system-reminder> tag<system-reminder>HIDDEN</system-reminder>"),
+                    json!([{"type":"text","text":"The <system-reminder> tag"},{"type":"text","text":"<system-reminder>HIDDEN <system-reminder> HIDDEN</system-reminder>"}]),
                     json!({}),
                 ),
                 queued(
