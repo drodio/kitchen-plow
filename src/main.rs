@@ -701,6 +701,13 @@ fn main() {
             // SAFETY: no other thread exists yet to read the environment concurrently.
             unsafe { env::remove_var(name) };
         }
+        if let Some(home) = env::var_os(codex::DEFAULT_HOME) {
+            // SAFETY: as above.
+            unsafe {
+                env::set_var("CODEX_HOME", home);
+                env::remove_var(codex::DEFAULT_HOME);
+            }
+        }
     }
     match command.as_deref() {
         Some("statusline-segment") => return,

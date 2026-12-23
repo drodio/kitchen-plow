@@ -58,8 +58,11 @@ impl Client {
                 .output()
                 .context("Codex is not installed; install it and sign in first")?;
             if !output.status.success() {
+                // Its output may quote the account's configuration, so name the command instead.
                 bail!(
-                    "cannot start Codex's app-server daemon; check the selected account's configuration and login"
+                    "cannot start Codex's app-server daemon ({}); to see why, run: CODEX_HOME='{}' codex app-server daemon start",
+                    output.status,
+                    home.display()
                 );
             }
         }
@@ -363,10 +366,7 @@ fn environment(home: &Path, agent: &Agent, directory: &Path) -> Result<Value> {
         .into_iter()
         .filter(|(k, _)| !k.starts_with("KITCHEN_TEST_"))
         .collect();
-    vars.insert(
-        "CODEX_HOME".into(),
-        directory.to_string_lossy().into_owned(),
-    );
+    vars.extend(home_vars(agent, directory)?);
     let path = Command::new("bash")
         .args(["-lc", "printf %s \"$PATH\""])
         .output()?;
@@ -440,6 +440,18 @@ fn codex_home() -> Result<std::path::PathBuf> {
     Ok(std::fs::canonicalize(&path).unwrap_or(path))
 }
 
+/// The login folder an agent runs with. A named account's agent is also told the default one, so a
+/// kitchen it opens keeps that as its own default.
+fn home_vars(agent: &Agent, directory: &Path) -> Result<Vec<(String, String)>> {
+    let mut vars = vec![("CODEX_HOME".into(), directory.display().to_string())];
+    if agent.account.is_some() {
+        vars.push((DEFAULT_HOME.into(), codex_home()?.display().to_string()));
+    }
+    Ok(vars)
+}
+/// Set for a named account's agent; a supervisor started under one restores `CODEX_HOME` from it.
+pub const DEFAULT_HOME: &str = "KITCHEN_DEFAULT_CODEX_HOME";
+
 fn command(home: &Path, named: bool) -> Command {
     let program = String::from("codex");
     #[cfg(feature = "test-host")]
@@ -465,10 +477,7 @@ fn launch(home: &Path, agent: &Agent, directory: &Path) -> Result<Launch> {
     #[cfg(feature = "test-host")]
     let program = env::var("KITCHEN_TEST_AGENT").unwrap_or(program);
     let mut vars = session::environment(home, &agent.name, &agent.execution)?;
-    vars.insert(
-        "CODEX_HOME".into(),
-        directory.to_string_lossy().into_owned(),
-    );
+    vars.extend(home_vars(agent, directory)?);
     Ok(Launch {
         program,
         args: vec![
@@ -523,6 +532,8 @@ pub fn finished(turn: &Value) -> Option<Lifecycle<'static>> {
 pub struct Runtime {
     accounts: BTreeMap<PathBuf, AccountRuntime>,
     bindings: BTreeMap<String, PathBuf>,
+    /// Executions whose account folder can't be used, already reported.
+    unavailable: HashSet<String>,
 }
 impl Runtime {
     fn for_agent(&mut self, home: &Path, agent: &Agent) -> Result<&mut AccountRuntime> {
@@ -626,7 +637,7 @@ impl Runtime {
                 directory.clone(),
                 AccountRuntime::for_test(path, directory),
             )]),
-            bindings: BTreeMap::new(),
+            ..Default::default()
         }
     }
     #[cfg(test)]
@@ -703,15 +714,28 @@ impl Adapter for Runtime {
             .values()
             .filter(|a| a.backend == session::Backend::Codex)
         {
-            if let Err(error) = self.for_agent(home, a) {
-                let text = format!("Codex account unavailable: {error:#}");
-                // Every event saves the state, so a cook already paused for this stays quiet.
-                if a.paused.as_ref() != Some(&text) {
+            let known = self.unavailable.contains(&a.execution);
+            match self.for_agent(home, a) {
+                // Reconnecting is what makes the cook ready again.
+                Ok(runtime) if known => {
+                    (runtime.client, runtime.last_connect) = (None, None);
+                    self.unavailable.remove(&a.execution);
+                }
+                Ok(_) => {}
+                // Every event saves the state, so this is told once, not on every poll.
+                Err(_) if known => {}
+                Err(error) => {
+                    self.unavailable.insert(a.execution.clone());
+                    events.push((a.name.clone(), Lifecycle::Ready(false)));
                     events.push((
                         a.name.clone(),
-                        Lifecycle::RecoveryFailed {
-                            text,
-                            interrupted: false,
+                        Lifecycle::Notice {
+                            key: format!("{}:account", a.execution),
+                            text: format!(
+                                "Codex account unavailable: {error:#}. {}'s tickets wait until it can be used again.",
+                                a.name
+                            ),
+                            outcome: "warning",
                         },
                     ));
                 }
@@ -723,6 +747,8 @@ impl Adapter for Runtime {
                 .values()
                 .any(|a| a.backend == session::Backend::Codex && a.execution == *execution)
         });
+        self.unavailable
+            .retain(|execution| state.agents.values().any(|a| a.execution == *execution));
         self.accounts
             .retain(|path, _| self.bindings.values().any(|p| p == path));
         for directory in self.accounts.keys().cloned().collect::<Vec<_>>() {
@@ -1001,7 +1027,8 @@ impl AccountRuntime {
                     }
                 } else {
                     Lifecycle::Notice {
-                        key: format!("codex-request:{}", event["id"]),
+                        // Each daemon numbers its own requests.
+                        key: format!("codex-request:{}:{}", self.directory.display(), event["id"]),
                         text,
                         outcome: "blocked",
                     }
