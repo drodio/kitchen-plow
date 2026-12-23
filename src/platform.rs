@@ -656,6 +656,96 @@ mod tests {
             .unwrap();
         assert!(status.success());
     }
+    /// A made-up process tree: pid -> (parent, executable, arguments).
+    struct Tree(std::collections::HashMap<u32, (u32, &'static str, &'static [&'static str])>);
+    impl Processes for Tree {
+        fn path(&self, pid: u32) -> Option<PathBuf> {
+            self.0.get(&pid).map(|p| PathBuf::from(p.1))
+        }
+        fn parent(&self, pid: u32) -> Option<u32> {
+            self.0.get(&pid).map(|p| p.0)
+        }
+        fn args(&self, pid: u32) -> Option<Vec<std::ffi::OsString>> {
+            self.0
+                .get(&pid)
+                .map(|p| p.2.iter().map(Into::into).collect())
+        }
+    }
+    #[test]
+    fn hook_under_claudes_own_relaunch_is_owned_and_a_nested_agent_is_not() {
+        const CLAUDE: &str = "/Users/x/.local/share/claude/versions/2.1.348";
+        const RESUME: &[&str] = &["claude", "--resume", "bbd60a67", "--remote-control=sous"];
+        let tree = Tree(
+            [
+                (10, (1, "/usr/bin/tmux", &[][..])),
+                // The pane process, and the copy of itself it started, which runs the hooks.
+                (100, (10, CLAUDE, RESUME)),
+                (
+                    101,
+                    (
+                        100,
+                        CLAUDE,
+                        &[
+                            "/Users/x/.local/bin/claude",
+                            "--resume",
+                            "bbd60a67",
+                            "--remote-control=sous",
+                        ][..],
+                    ),
+                ),
+                (102, (101, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
+                // A nested agent started from a tool shell inside the copy, and its hook.
+                (103, (101, "/bin/zsh", &["zsh", "-c", "claude -p hi"][..])),
+                (104, (103, CLAUDE, &["claude", "-p", "hi"][..])),
+                (105, (104, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
+                // One the pane process started itself, with other arguments, and its hook.
+                (106, (100, CLAUDE, &["claude", "mcp", "serve"][..])),
+                (107, (106, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
+                // A copy with the same arguments that the pane process didn't start.
+                (108, (103, CLAUDE, RESUME)),
+                (109, (108, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
+                // A hook straight under the pane process, as for every fresh cook.
+                (110, (100, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
+                // A same-argument copy of the copy: only one relaunch is accepted.
+                (111, (101, CLAUDE, RESUME)),
+                (112, (111, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
+                // A bare owner and a bare direct child: no arguments to tell them apart.
+                (200, (10, CLAUDE, &["claude"][..])),
+                (201, (200, CLAUDE, &["claude"][..])),
+                (202, (201, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let owned = |hook| hook_owned_by(hook, 100, &tree);
+        assert!(owned(102), "the relaunched copy's hook");
+        assert!(owned(110), "the pane process's own hook");
+        assert!(!owned(105), "a nested agent under a shell");
+        assert!(!owned(107), "a direct child with other arguments");
+        assert!(!owned(109), "a same-argument copy under a shell");
+        assert!(!owned(112), "a copy of the copy");
+        assert!(
+            !hook_owned_by(202, 200, &tree),
+            "a bare child of a bare owner"
+        );
+        assert!(!hook_owned_by(102, 999, &tree), "an unknown owner");
+    }
+    #[test]
+    fn reads_a_live_process_arguments() {
+        let ours: Vec<_> = std::env::args_os().collect();
+        assert_eq!(process_args(std::process::id()), Some(ours));
+        let mut sleeper = Command::new("sleep")
+            .args(["30", "two words"])
+            .spawn()
+            .unwrap();
+        let args = process_args(sleeper.id());
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
+        assert_eq!(
+            args,
+            Some(vec!["sleep".into(), "30".into(), "two words".into()])
+        );
+    }
     #[test]
     fn pids_that_name_a_group_or_every_process_are_never_signalled() {
         // kill(0, _) targets our own group and kill(-1, _) every process we may signal, so both
@@ -794,16 +884,40 @@ fn installed_path(path: PathBuf) -> PathBuf {
         None => path,
     }
 }
-// A nested agent shares the launch environment but is the closest matching executable.
-pub fn owned_hook(mut parent: u32, owner: u32) -> bool {
-    let Some(executable) = process_path(owner) else {
+/// Whether a hook whose parent is `parent` came from the agent process `owner` (see `hook_owned_by`).
+pub fn owned_hook(parent: u32, owner: u32) -> bool {
+    hook_owned_by(parent, owner, &LiveProcesses)
+}
+/// What `owned_hook` reads about a process, so its rule can be tested on a made-up process tree.
+trait Processes {
+    fn path(&self, pid: u32) -> Option<PathBuf>;
+    fn parent(&self, pid: u32) -> Option<u32>;
+    fn args(&self, pid: u32) -> Option<Vec<std::ffi::OsString>>;
+}
+struct LiveProcesses;
+impl Processes for LiveProcesses {
+    fn path(&self, pid: u32) -> Option<PathBuf> {
+        process_path(pid)
+    }
+    fn parent(&self, pid: u32) -> Option<u32> {
+        process_parent(pid)
+    }
+    fn args(&self, pid: u32) -> Option<Vec<std::ffi::OsString>> {
+        process_args(pid)
+    }
+}
+/// The closest ancestor of the hook running the owner's executable must be the owner, or a copy
+/// the owner started of itself with the same arguments (Claude does that on `--resume`, and only
+/// the copy runs hooks). A nested agent sits under a shell or was started with other arguments.
+fn hook_owned_by(mut parent: u32, owner: u32, procs: &impl Processes) -> bool {
+    let Some(executable) = procs.path(owner) else {
         return false;
     };
     while parent > 1 {
-        if process_path(parent).as_ref() == Some(&executable) {
-            return parent == owner;
+        if procs.path(parent).as_ref() == Some(&executable) {
+            return parent == owner || relaunched_by(parent, owner, procs);
         }
-        let Some(next) = process_parent(parent) else {
+        let Some(next) = procs.parent(parent) else {
             return false;
         };
         if next == parent {
@@ -812,6 +926,17 @@ pub fn owned_hook(mut parent: u32, owner: u32) -> bool {
         parent = next;
     }
     false
+}
+fn relaunched_by(child: u32, owner: u32, procs: &impl Processes) -> bool {
+    // argv[0] is how each was named when started, not what it runs; the path check covers that.
+    let rest = |pid| {
+        procs
+            .args(pid)
+            .map(|a| a.into_iter().skip(1).collect::<Vec<_>>())
+    };
+    // No arguments to compare (a bare launch, or a title written over argv) proves nothing.
+    procs.parent(child) == Some(owner)
+        && rest(child).is_some_and(|a| !a.is_empty() && Some(a) == rest(owner))
 }
 /// The ancestor of `pid`, or `pid` itself, whose parent is `ancestor`.
 fn child_toward(mut pid: u32, ancestor: u32) -> Option<u32> {
@@ -844,6 +969,71 @@ fn process_path(pid: u32) -> Option<PathBuf> {
 #[cfg(target_os = "macos")]
 pub fn process_parent(pid: u32) -> Option<u32> {
     Some(process_info(pid)?.pbi_ppid)
+}
+#[cfg(target_os = "macos")]
+fn process_args(pid: u32) -> Option<Vec<std::ffi::OsString>> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
+    let mut size: libc::size_t = 0;
+    // SAFETY: a null buffer asks only for the size, which the kernel writes to `size`.
+    let sized = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if sized != 0 || size < 4 {
+        return None;
+    }
+    let mut bytes = vec![0u8; size];
+    // SAFETY: `bytes` provides `size` writable bytes, and the kernel writes at most that many,
+    // updating `size` to the count written.
+    let read = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            bytes.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if read != 0 || size < 4 {
+        return None;
+    }
+    bytes.truncate(size);
+    // An argument count, the executable's path, NUL padding, then each argument NUL-terminated.
+    let argc = i32::from_ne_bytes(bytes[..4].try_into().ok()?);
+    let mut rest = bytes[4..].splitn(2, |b| *b == 0).nth(1)?;
+    while let [0, tail @ ..] = rest {
+        rest = tail;
+    }
+    let args: Vec<_> = rest
+        .split(|b| *b == 0)
+        .take(usize::try_from(argc).ok()?)
+        .map(|a| std::ffi::OsString::from_vec(a.to_vec()))
+        .collect();
+    (args.len() == argc as usize).then_some(args)
+}
+#[cfg(target_os = "linux")]
+fn process_args(pid: u32) -> Option<Vec<std::ffi::OsString>> {
+    use std::os::unix::ffi::OsStringExt;
+    let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    // Empty for a zombie or a kernel thread: no arguments to compare.
+    if bytes.is_empty() {
+        return None;
+    }
+    let bytes = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
+    Some(
+        bytes
+            .split(|b| *b == 0)
+            .map(|a| std::ffi::OsString::from_vec(a.to_vec()))
+            .collect(),
+    )
 }
 #[cfg(target_os = "linux")]
 fn process_path(pid: u32) -> Option<PathBuf> {
