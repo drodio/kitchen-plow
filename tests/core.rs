@@ -3730,14 +3730,14 @@ fn resume_restores_dead_agents_and_leaves_live_cooks_untouched() {
         k.call(&["open", "--resume", "--detach"]);
         let after = k.call(&["status", "--full"]);
         for name in ["sous", "claude", "codex"] {
-            assert_eq!(
-                agent(&after, name)["execution"],
-                agent(&current, name)["execution"]
-            );
-            assert_eq!(
-                agent(&after, name)["handle"],
-                agent(&current, name)["handle"]
-            );
+            let (now, then) = (agent(&after, name), agent(&current, name));
+            // Only an agent whose process is gone is started again, so say which one that was.
+            for field in ["execution", "handle"] {
+                assert_eq!(
+                    now[field], then[field],
+                    "{name} was started again (sous_alive: {sous_alive}).\nbefore: {then}\nafter: {now}"
+                );
+            }
         }
         assert_eq!(
             mock.requests()

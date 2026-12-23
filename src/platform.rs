@@ -738,7 +738,15 @@ mod tests {
             .args(["30", "two words"])
             .spawn()
             .unwrap();
-        let args = process_args(sleeper.id());
+        // On Linux, spawn can return before the new program's arguments can be read.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let args = loop {
+            let args = process_args(sleeper.id());
+            if args.is_some() || std::time::Instant::now() >= deadline {
+                break args;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
         sleeper.kill().unwrap();
         sleeper.wait().unwrap();
         assert_eq!(
