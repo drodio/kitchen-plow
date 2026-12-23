@@ -47,7 +47,9 @@ pub fn read(source: &Source, since: Option<&str>) -> Result<Value> {
     // Nothing is saved until the first turn. The cursor given still stands.
     let kept = since.map(|(session, offset)| format!("{session}:{offset}"));
     let Some(session) = source.session.as_deref() else {
-        return Ok(answer(vec![], kept, false));
+        // No session is named `-`, so whichever starts is read from its start.
+        let start = kept.unwrap_or("-:0".into());
+        return Ok(answer(vec![], Some(start), false));
     };
     let Some(path) = saved(source, session)? else {
         // From the start, once there is a file.
@@ -150,7 +152,7 @@ fn turns(
             _ => codex(&record),
         };
         let Some((role, text)) = said else { continue };
-        let text = without_reminders(&text).trim().to_owned();
+        let text = text.trim().to_owned();
         if !text.is_empty() {
             let time = record["timestamp"].as_str().unwrap_or_default().to_owned();
             turns.push(Turn { role, text, time });
@@ -180,25 +182,44 @@ fn text_of(content: &Value) -> Option<String> {
     Some(text.join("\n\n"))
 }
 
+/// How a record begins that Claude Code writes as a prompt though nobody said it: a slash command, a
+/// `!` command and its output, an interruption. Nothing else marks these.
+const NOT_SAID: [&str; 5] = [
+    "<command-",
+    "<local-command-",
+    "<bash-",
+    "<task-notification>",
+    "[Request interrupted by user",
+];
+
 fn claude(record: &Value) -> Option<(&'static str, String)> {
     let is = |key: &str| record[key] == true;
     // A subagent's own conversation, and what Claude Code writes for the model alone.
     if is("isSidechain") || is("isMeta") || is("isCompactSummary") || is("isApiErrorMessage") {
         return None;
     }
-    let text = || text_of(&record["message"]["content"]);
+    let said = |content: &Value, origin: &Value| {
+        // Typed by a person, or delivered by kitchen. Any other source (a background task's
+        // notice, a subagent, another plugin) isn't either; older versions name none.
+        let spoken = origin.is_null()
+            || origin["kind"] == "human"
+            || (origin["kind"] == "plugin" && origin["name"] == "kitchen");
+        let text = without_reminders(&text_of(content).filter(|_| spoken)?);
+        let own = |start: &str| text.trim_start().starts_with(start);
+        (!NOT_SAID.iter().any(|s| own(s))).then_some(("user", text))
+    };
     match record["type"].as_str()? {
-        "assistant" => Some(("assistant", text()?)),
-        "user" => {
-            // Typed by a person, or delivered by kitchen. Any other source (a background task's
-            // notice, another plugin) isn't someone speaking; older versions name none.
-            let origin = &record["origin"];
-            let spoken = origin.is_null()
-                || origin["kind"] == "human"
-                || (origin["kind"] == "plugin" && origin["name"] == "kitchen");
-            (spoken && record["toolUseResult"].is_null())
-                .then(text)?
-                .map(|t| ("user", t))
+        "assistant" => Some(("assistant", text_of(&record["message"]["content"])?)),
+        "user" if record["toolUseResult"].is_null() => {
+            said(&record["message"]["content"], &record["origin"])
+        }
+        // A prompt that arrived during a turn is saved only as this.
+        "attachment" => {
+            let queued = &record["attachment"];
+            let prompt = queued["type"] == "queued_command"
+                && queued["commandMode"] == "prompt"
+                && queued["isMeta"] != true;
+            prompt.then(|| said(&queued["prompt"], &queued["origin"]))?
         }
         _ => None,
     }
@@ -218,16 +239,16 @@ fn codex(record: &Value) -> Option<(&'static str, String)> {
     Some((role, text_of(&payload["item"]["content"])?))
 }
 
-/// `text` without the `<system-reminder>` blocks Claude Code puts in prompts. One left open runs to
-/// the end.
+/// `text` without the `<system-reminder>` blocks Claude Code puts in prompts.
 fn without_reminders(text: &str) -> String {
     const CLOSE: &str = "</system-reminder>";
     let (mut out, mut rest) = (String::new(), text);
     while let Some(i) = rest.find("<system-reminder>") {
+        let Some(j) = rest[i..].find(CLOSE) else {
+            break;
+        };
         out.push_str(&rest[..i]);
-        rest = rest[i..]
-            .find(CLOSE)
-            .map_or("", |j| &rest[i + j + CLOSE.len()..]);
+        rest = &rest[i + j + CLOSE.len()..];
     }
     out + rest
 }
@@ -286,6 +307,10 @@ mod tests {
             .extend(extra.as_object().unwrap().clone());
         r
     }
+    fn queued(mut attachment: Value) -> Value {
+        attachment["type"] = "queued_command".into();
+        json!({"type":"attachment","timestamp":T,"attachment":attachment})
+    }
     fn assistant(content: Value) -> Value {
         json!({"type":"assistant","timestamp":T,"message":{"role":"assistant","content":content}})
     }
@@ -330,7 +355,31 @@ mod tests {
                     json!("HIDDEN"),
                     json!({"origin":{"kind":"plugin","name":"other"}}),
                 ),
-                user(json!("<system-reminder>HIDDEN"), json!({})),
+                user(
+                    json!("<system-reminder>HIDDEN</system-reminder>"),
+                    json!({}),
+                ),
+                user(json!("<command-name>/x</command-name>HIDDEN"), json!({})),
+                user(
+                    json!("<local-command-stdout>HIDDEN</local-command-stdout>"),
+                    json!({}),
+                ),
+                user(json!("<bash-input>HIDDEN</bash-input>"), json!({})),
+                user(json!("<bash-stdout>HIDDEN</bash-stdout>"), json!({})),
+                user(
+                    json!([{"type":"text","text":"[Request interrupted by user for tool use]HIDDEN"}]),
+                    json!({}),
+                ),
+                queued(
+                    json!({"commandMode":"prompt","prompt":"Typed mid-turn","origin":{"kind":"human"}}),
+                ),
+                queued(
+                    json!({"commandMode":"prompt","prompt":"HIDDEN","origin":{"kind":"peer","name":"Explore"},"isMeta":true}),
+                ),
+                queued(
+                    json!({"commandMode":"task-notification","prompt":"HIDDEN","origin":{"kind":"task-notification"}}),
+                ),
+                assistant(json!([{"type":"text","text":"It adds a <system-reminder> tag."}])),
                 json!({"type":"attachment","timestamp":T,"message":{"content":"HIDDEN"}}),
                 json!({"type":"api-request-blob","message":{"content":"HIDDEN"}}),
                 assistant(json!([{"type":"text","text":"Done."}])),
@@ -344,6 +393,8 @@ mod tests {
                 ("user", "Kitchen ticket 1\nFix it"),
                 ("user", "From an older version"),
                 ("assistant", "On it."),
+                ("user", "Typed mid-turn"),
+                ("assistant", "It adds a <system-reminder> tag."),
                 ("assistant", "Done."),
             ])
         );
@@ -396,11 +447,18 @@ mod tests {
         let path = dir.path().join("s1.jsonl");
         let one = |t: &str| assistant(json!([{"type":"text","text":t}]));
         let source = claude_source(&path, "s1");
-        // No file yet, then one with a turn: a first read asks only for where to start.
+        // No session yet, then no file: either way the first turn isn't lost.
+        let mut unstarted = claude_source(&path, "s1");
+        unstarted.session = None;
+        let unstarted = read(&unstarted, None).unwrap();
         let none = read(&source, None).unwrap();
         append(&path, &[one("before")]);
         assert_eq!(
             said(&read(&source, none["cursor"].as_str()).unwrap()),
+            pairs(&[("assistant", "before")])
+        );
+        assert_eq!(
+            said(&read(&source, unstarted["cursor"].as_str()).unwrap()),
             pairs(&[("assistant", "before")])
         );
         let first = read(&source, None).unwrap();
