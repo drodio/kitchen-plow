@@ -60,6 +60,8 @@ pub struct Hermes {
 }
 
 struct Lost {
+    /// When this outage was first seen, in unix seconds.
+    since: u64,
     next: Instant,
     delay: Duration,
     /// The turn the process was running when it went has been reported.
@@ -87,6 +89,7 @@ impl Drop for Opening {
 impl Lost {
     fn new() -> Self {
         Self {
+            since: crate::pause::now(),
             next: Instant::now() + RECONNECT,
             delay: RECONNECT,
             reported: false,
@@ -398,9 +401,12 @@ impl Hermes {
             events.push((
                 name.clone(),
                 Lifecycle::Notice {
-                    key: format!("{}:hermes-reconnect", agent.execution),
-                    text: format!("Hermes agent {name} can't be reached: {error:#}"),
-                    outcome: "blocked",
+                    // The retries of one outage are reported once, a later outage again.
+                    key: format!("{}:hermes-reconnect:{}", agent.execution, lost.since),
+                    text: format!(
+                        "Hermes agent {name} can't be reached: {error:#}. Kitchen keeps trying, and {name}'s tickets wait until it is back."
+                    ),
+                    outcome: "warning",
                 },
             ));
         }
