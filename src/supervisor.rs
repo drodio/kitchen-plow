@@ -4,7 +4,9 @@ use crate::{
     schedule::{self, Schedule},
     session::{Adapter, Backend, Handle, Host, Lifecycle, Living},
     settings::{self, Permissions},
-    state::{Agent, BlockKind, CutoverPhase, LeadCutover, LifecycleKind, State, Ticket, short},
+    state::{
+        Agent, BlockKind, CutoverPhase, LeadCutover, LifecycleKind, RunsOn, State, Ticket, short,
+    },
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -155,12 +157,25 @@ impl Changes {
 }
 fn cant_restart(name: &str, e: &anyhow::Error) -> String {
     format!(
-        "{name}'s Claude started before kitchen's delivery mod, and kitchen left it running because it can't restart it: {e:#}. Run /reload-plugins in it so it can take tickets."
+        "{name}'s Claude started before kitchen's delivery mod, and kitchen left it running because it can't restart it: {e:#}. {LOAD_MOD}"
     )
+}
+/// Typed into an open dialog, its Enter would answer that instead.
+const LOAD_MOD: &str = "Once kitchen peek shows no dialog open in it, run /reload-plugins there so it can take tickets.";
+/// An account as people read it; none is the user's own login.
+fn login_name(account: &Option<String>) -> &str {
+    account.as_deref().unwrap_or("your own login")
 }
 fn restart_failed(name: &str, e: &anyhow::Error) -> String {
     format!(
         "{name}'s Claude was stopped to restart it on kitchen's delivery mod, but the restart failed: {e:#}. Run kitchen open --resume to start it again with its conversation."
+    )
+}
+fn move_failed(a: &Agent, e: &anyhow::Error) -> String {
+    format!(
+        "{}'s move to {} failed after its Claude was stopped: {e:#}. Run kitchen open --resume to start it there with its conversation.",
+        a.name,
+        login_name(&a.account)
     )
 }
 /// The one place core picks a backend.
@@ -451,8 +466,9 @@ impl Supervisor {
                 }
                 Ok(())
             });
-            let mailbox =
-                fs::create_dir_all(claude::mailbox(&self.home, &self.state.agents[&r.name]));
+            let mailbox = claude::mailbox(&self.home, &self.state.agents[&r.name]);
+            let has_mod = mailbox.exists();
+            let mailbox = fs::create_dir_all(mailbox);
             let ready = if cutover {
                 ready
                     .and(mailbox.map_err(Into::into))
@@ -484,7 +500,11 @@ impl Supervisor {
                         self.state.agents.get_mut(&r.name).unwrap().handle =
                             Handle::Terminal(process);
                     }
-                    cant_restart(&r.name, &e)
+                    if cutover {
+                        cant_restart(&r.name, &e)
+                    } else {
+                        self.left_running(&r.name, has_mod, &e)
+                    }
                 }
             }
         } else {
@@ -519,7 +539,10 @@ impl Supervisor {
                     return self.save();
                 }
                 Ok(()) => return Ok(()),
-                Err(e) => restart_failed(&r.name, &e),
+                Err(e) => match self.state.agents.get(&r.name) {
+                    Some(a) if a.moving => move_failed(a, &e),
+                    _ => restart_failed(&r.name, &e),
+                },
             }
         };
         if cutover {
@@ -528,7 +551,7 @@ impl Supervisor {
         }
         // One attempt per move: a relaunch that fails blocks the cook instead of retrying.
         if let Some(a) = self.state.agents.get_mut(&r.name) {
-            a.moving = false;
+            (a.moving, a.moving_from) = (false, None);
         }
         self.state
             .block(&r.name, BlockKind::Startup, "startup".into(), why);
@@ -590,6 +613,13 @@ impl Supervisor {
                     self.save()?;
                     continue;
                 }
+                if a.moving {
+                    let e =
+                        anyhow::anyhow!("its project folder {} no longer exists", a.cwd.display());
+                    let has_mod = claude::mailbox(&self.home, a).exists();
+                    let why = self.left_running(&name, has_mod, &e);
+                    return Ok(Some((name, why)));
+                }
                 let why = format!(
                     "{name}'s Claude started before kitchen's delivery mod, and kitchen left it running because its folder {} no longer exists. Recreate the folder and kitchen restarts it on the mod with its conversation, or run kitchen clock-out {name}.",
                     a.cwd.display()
@@ -606,10 +636,12 @@ impl Supervisor {
                     self.save()?;
                     continue;
                 }
-                fs::create_dir_all(claude::mailbox(&self.home, a))?;
-                self.state.agents.get_mut(&name).unwrap().moving = false;
+                let mailbox = claude::mailbox(&self.home, a);
+                let has_mod = mailbox.exists();
+                fs::create_dir_all(mailbox)?;
                 let e = anyhow::anyhow!("its saved transcript is missing");
-                return Ok(Some((name.clone(), cant_restart(&name, &e))));
+                let why = self.left_running(&name, has_mod, &e);
+                return Ok(Some((name, why)));
             }
             // What a relaunch needs is checked while the original still runs.
             let process = a.handle.process(&*self.host);
@@ -634,6 +666,35 @@ impl Supervisor {
             return Ok(None);
         }
         Ok(None)
+    }
+    /// Why a relaunch that failed before it stopped the old session left the cook as it was. A
+    /// move ends there: the cook is named on the account it still runs on, with nothing to copy.
+    fn left_running(&mut self, name: &str, has_mod: bool, e: &anyhow::Error) -> String {
+        let a = self.state.agents.get_mut(name).unwrap();
+        if !std::mem::take(&mut a.moving) {
+            return cant_restart(name, e);
+        }
+        let mut why = format!(
+            "{name} could not be moved to {}: {e:#}.",
+            login_name(&a.account)
+        );
+        if let Some(from) = a.moving_from.take() {
+            (a.account, a.carry) = (from.account, false);
+            why.push_str(&format!(
+                " It still runs on {}. Once that is fixed, run kitchen move again, or run kitchen release {name} to let it work on where it is.",
+                login_name(&a.account)
+            ));
+        } else {
+            why.push_str(&format!(
+                " It still runs on the account it had before, though status names the new one. Run kitchen release {name} to let it work on there."
+            ));
+        }
+        if !has_mod {
+            why.push_str(&format!(
+                " Its Claude also started before kitchen's delivery mod. {LOAD_MOD}"
+            ));
+        }
+        why
     }
     /// Reports the cook's open ticket as interrupted and lets its queue move. Its turn is kept
     /// apart, so a reply that still arrives becomes an untracked report.
@@ -721,6 +782,7 @@ impl Supervisor {
             imported: false,
             reported_turns: None,
             moving: false,
+            moving_from: None,
             carry: false,
             cutover: None,
             overlay,
@@ -837,14 +899,19 @@ impl Supervisor {
         let from = a.account.clone();
         let a = self.state.agents.get_mut(name).unwrap();
         a.account = account.clone();
+        // A move changed before it started still leaves the session on the account it began with.
+        if !a.moving {
+            a.moving_from = Some(RunsOn {
+                account: from.clone(),
+            });
+        }
         (a.moving, a.carry) = (true, true);
-        let label = |x: &Option<String>| x.clone().unwrap_or_else(|| "your own login".into());
         let text = format!(
             "{name} moves from {} to {} when its current turn ends.",
-            label(&from),
-            label(&account)
+            login_name(&from),
+            login_name(&account)
         );
-        let key = format!("{}:move", a.execution);
+        let key = format!("{}:move:{}", a.execution, uuid::Uuid::new_v4());
         self.state.untracked(name, key, text.clone(), "moved");
         self.save()?;
         Ok(json!({"agent": name, "from": from, "to": account, "message": text}))
@@ -1060,7 +1127,7 @@ impl Supervisor {
         a.ready = false;
         a.blocked = None;
         // Whichever restart this is, it launches on the account a move chose.
-        (a.moving, a.carry) = (false, false);
+        (a.moving, a.moving_from, a.carry) = (false, None, false);
         a.startup_deadline = Some(crate::pause::now() + 30);
         if let Some(plan) = &mut a.cutover {
             a.account = plan.account.clone();
