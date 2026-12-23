@@ -39,7 +39,8 @@ struct Turn {
 
 /// The turns after `since`, and the cursor to pass next time. Without `since` there are none, only
 /// the cursor for now. A cursor from another conversation reads the current one from its start, but
-/// for what was said before the first read: that can be an older conversation put back.
+/// for what was said before the first read: that can be an older conversation put back. A cursor from
+/// a version that kept no time can't tell, so on another conversation it starts at the end.
 pub fn read(source: &Source, since: Option<&str>) -> Result<Value> {
     match source.backend {
         Backend::Agy => bail!("UNSUPPORTED: kitchen can't read an agy cook's conversation"),
@@ -668,6 +669,9 @@ mod tests {
         let path = dir.path().join("s2.jsonl");
         append(&path, &[said_at("HIDDEN", -60)]);
         let source = claude_source(&path, "s2");
+        // `-:0` was given when there was no session yet.
+        let unstarted = read(&source, Some("-:0")).unwrap();
+        assert_eq!(said(&unstarted), []);
         let first = read(&source, Some("s1:0")).unwrap();
         assert_eq!((said(&first), &first["more"]), (vec![], &json!(false)));
         append(&path, &[said_at("next", 60)]);
