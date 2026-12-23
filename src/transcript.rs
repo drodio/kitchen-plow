@@ -182,15 +182,29 @@ fn text_of(content: &Value) -> Option<String> {
     Some(text.join("\n\n"))
 }
 
-/// How a record begins that Claude Code writes as a prompt though nobody said it: a slash command, a
-/// `!` command and its output, an interruption. Nothing else marks these.
-const NOT_SAID: [&str; 5] = [
-    "<command-",
-    "<local-command-",
-    "<bash-",
+/// How a record begins that Claude Code writes as a prompt though nobody said it: a `!` command and
+/// its output, a slash command's output, an interruption. Nothing else marks these.
+const NOT_SAID: [&str; 8] = [
+    "<local-command-stdout>",
+    "<local-command-stderr>",
+    "<local-command-caveat>",
+    "<bash-input>",
+    "<bash-stdout>",
+    "<bash-stderr>",
     "<task-notification>",
     "[Request interrupted by user",
 ];
+
+/// A slash command's record as it was typed, or None when it had no words beside its name.
+fn typed_command(text: &str) -> Option<String> {
+    let tag = |name: &str| {
+        let (open, close) = (format!("<{name}>"), format!("</{name}>"));
+        let from = text.find(&open)? + open.len();
+        Some(text[from..from + text[from..].find(&close)?].trim())
+    };
+    let args = tag("command-args").filter(|a| !a.is_empty())?;
+    Some(format!("{} {args}", tag("command-name")?))
+}
 
 fn claude(record: &Value) -> Option<(&'static str, String)> {
     let is = |key: &str| record[key] == true;
@@ -205,8 +219,11 @@ fn claude(record: &Value) -> Option<(&'static str, String)> {
             || origin["kind"] == "human"
             || (origin["kind"] == "plugin" && origin["name"] == "kitchen");
         let text = without_reminders(&text_of(content).filter(|_| spoken)?);
-        let own = |start: &str| text.trim_start().starts_with(start);
-        (!NOT_SAID.iter().any(|s| own(s))).then_some(("user", text))
+        let begins = |start: &str| text.trim_start().starts_with(start);
+        if begins("<command-name>") || begins("<command-message>") {
+            return Some(("user", typed_command(&text)?));
+        }
+        (!NOT_SAID.iter().any(|s| begins(s))).then_some(("user", text))
     };
     match record["type"].as_str()? {
         "assistant" => Some(("assistant", text_of(&record["message"]["content"])?)),
@@ -239,16 +256,16 @@ fn codex(record: &Value) -> Option<(&'static str, String)> {
     Some((role, text_of(&payload["item"]["content"])?))
 }
 
-/// `text` without the `<system-reminder>` blocks Claude Code puts in prompts.
+/// `text` without the `<system-reminder>` blocks Claude Code puts in prompts. One a person quotes
+/// whole goes too: nothing tells the two apart.
 fn without_reminders(text: &str) -> String {
     const CLOSE: &str = "</system-reminder>";
     let (mut out, mut rest) = (String::new(), text);
-    while let Some(i) = rest.find("<system-reminder>") {
-        let Some(j) = rest[i..].find(CLOSE) else {
-            break;
-        };
-        out.push_str(&rest[..i]);
-        rest = &rest[i + j + CLOSE.len()..];
+    while let Some(end) = rest.find(CLOSE) {
+        // The nearest opening tag: an earlier one is only a mention.
+        let start = rest[..end].rfind("<system-reminder>");
+        out.push_str(&rest[..start.unwrap_or(end + CLOSE.len())]);
+        rest = &rest[end + CLOSE.len()..];
     }
     out + rest
 }
@@ -382,6 +399,29 @@ mod tests {
                 assistant(json!([{"type":"text","text":"It adds a <system-reminder> tag."}])),
                 json!({"type":"attachment","timestamp":T,"message":{"content":"HIDDEN"}}),
                 json!({"type":"api-request-blob","message":{"content":"HIDDEN"}}),
+                user(
+                    json!(
+                        "<command-name>/model</command-name><command-message>HIDDEN</command-message><command-args></command-args>"
+                    ),
+                    json!({}),
+                ),
+                user(
+                    json!(
+                        "<command-message>HIDDEN</command-message><command-name>/fix</command-name><command-args>the login bug</command-args>"
+                    ),
+                    json!({"origin":{"kind":"human"}}),
+                ),
+                user(
+                    json!("The <system-reminder> tag<system-reminder>HIDDEN</system-reminder>"),
+                    json!({}),
+                ),
+                queued(
+                    json!({"commandMode":"prompt","prompt":"HIDDEN","origin":{"kind":"peer","name":"Explore"}}),
+                ),
+                queued(json!({"commandMode":"prompt","prompt":"HIDDEN","isMeta":true})),
+                queued(
+                    json!({"commandMode":"prompt","prompt":"Kitchen report 2","origin":{"kind":"plugin","name":"kitchen"}}),
+                ),
                 assistant(json!([{"type":"text","text":"Done."}])),
             ],
         );
@@ -395,6 +435,9 @@ mod tests {
                 ("assistant", "On it."),
                 ("user", "Typed mid-turn"),
                 ("assistant", "It adds a <system-reminder> tag."),
+                ("user", "/fix the login bug"),
+                ("user", "The <system-reminder> tag"),
+                ("user", "Kitchen report 2"),
                 ("assistant", "Done."),
             ])
         );
