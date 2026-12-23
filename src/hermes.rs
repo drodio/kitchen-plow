@@ -42,7 +42,7 @@ struct Conn {
     /// The session id lent to `Lifecycle::Started`, leaked once per connection.
     started: &'static str,
     turn: Option<Turn>,
-    /// The session was resumed and no turn has shown yet that Hermes still has it.
+    /// The session was resumed and no turn has ended since, so Hermes may not have it.
     unproven: bool,
     transcript: File,
     /// The agent's pane is up and it was reported started.
@@ -313,7 +313,8 @@ impl Hermes {
             let reply = turn.reply.trim().to_string();
             // Resuming a session it doesn't know is no error to Hermes, which then refuses the
             // first prompt to it.
-            if conn.unproven && matches!(result, Ok(Stop::Refusal)) && reply.is_empty() {
+            let first = std::mem::take(&mut conn.unproven);
+            if first && matches!(result, Ok(Stop::Refusal)) && reply.is_empty() {
                 let text = format!(
                     "Hermes no longer has this conversation, so the turn didn't run. Clock out and rehire {name} to continue."
                 );
@@ -335,7 +336,6 @@ impl Hermes {
                 ));
                 continue;
             }
-            conn.unproven &= result.is_err();
             let (outcome, text) = match result {
                 Ok(Stop::Refusal) => ("failed", format!("Hermes refused the turn. {reply}")),
                 Ok(stop) => (outcome(stop), reply.clone()),
@@ -865,15 +865,17 @@ mod tests {
 
     #[test]
     fn a_refusal_in_a_resumed_session_hermes_still_has_only_fails_the_turn() {
-        let mut k = kitchen(true, "auto");
-        k.agent().session = Some("sess-1".into());
-        k.agent().handle = Handle::Hosted("%1:1".into());
-        k.until(|f| matches!(f, Lifecycle::Started { .. }));
-        let turn = k.deliver("hello");
-        assert_eq!(k.finished(&turn).0, "completed");
-        let turn = k.deliver("refuse");
-        let facts = k.until(|f| matches!(f, Lifecycle::TurnFinished { id, .. } if *id == turn));
-        assert_eq!(facts.len(), 1);
+        for (first, outcome) in [("hello", "completed"), ("error", "failed")] {
+            let mut k = kitchen(true, "auto");
+            k.agent().session = Some("sess-1".into());
+            k.agent().handle = Handle::Hosted("%1:1".into());
+            k.until(|f| matches!(f, Lifecycle::Started { .. }));
+            let turn = k.deliver(first);
+            assert_eq!(k.finished(&turn).0, outcome);
+            let turn = k.deliver("refuse");
+            let facts = k.until(|f| matches!(f, Lifecycle::TurnFinished { id, .. } if *id == turn));
+            assert_eq!(facts.len(), 1, "after {first}");
+        }
     }
 
     #[test]
