@@ -1,5 +1,5 @@
 use crate::session::{Adapter, Backend, Events, Lifecycle};
-use crate::state::{Agent, BlockKind, State, Ticket};
+use crate::state::{Agent, State, Ticket};
 use crate::{platform, session::Launch, settings::Permissions};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -206,9 +206,8 @@ impl Adapter for Claude {
             let refused = match pickup(home, a, &t.id) {
                 Pickup::Accepted => None,
                 Pickup::Refused(why) => Some(why),
-                Pickup::Claimed
-                    if a.blocked.as_ref().and_then(|b| b.kind) == Some(BlockKind::Unclaimed) =>
-                {
+                // Only a stalled ticket is queued while posted.
+                Pickup::Claimed if t.status == "queued" => {
                     let ticket = t.id.clone();
                     facts.push((a.name.clone(), Lifecycle::Claimed { ticket }));
                     continue;

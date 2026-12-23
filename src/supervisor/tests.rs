@@ -1914,6 +1914,7 @@ fn a_ticket_the_mod_never_takes_blocks_the_cook_and_goes_out_once_released() {
     s.tick().unwrap();
     let status = s.command(&request(json!({"op":"status"}))).unwrap();
     let row = &status["agents"][0];
+    assert!(row["delivering_seconds"].as_u64().unwrap() >= 121, "{row}");
     // It can't have run, so it is queued to anyone reading status, though it is still posted.
     assert_eq!(
         (&row["state"], &row["queued"]),
@@ -2010,9 +2011,62 @@ fn an_unclaimed_ticket_returns_to_the_queue_when_the_conversation_or_claude_ends
     s.state.agents.get_mut("eng").unwrap().handle = Handle::Hosted("pane".into());
     s.host = Box::new(CountingHost(Default::default(), false));
     s.last_liveness = None;
+    s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"SessionEnd","reason":"prompt_input_exit"}}), "exit");
     s.tick().unwrap();
     assert_eq!(s.state.tickets[0].status, "queued");
-    assert!(!mailbox.exists());
+    assert!(s.state.agents["eng"].active.is_none() && !mailbox.exists());
+}
+
+/// A hook from eng's Claude during the prompt someone typed at it.
+fn typed(s: &mut Supervisor, event: &str) {
+    s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":event,"prompt_id":"typed","prompt":"hello","tool_name":"Bash","last_assistant_message":"hi"}}), event);
+}
+
+/// Behind the stall's block, a cook waiting for an answer looked like one to restart.
+#[test]
+fn an_approval_or_a_stop_during_a_stall_takes_over_until_it_is_settled() {
+    let (_home, mut s, mailbox) = stalled();
+    typed(&mut s, "UserPromptSubmit");
+    s.tick().unwrap();
+    typed(&mut s, "PermissionRequest");
+    s.tick().unwrap();
+    assert_eq!(blocked_kind(&mut s), "approval");
+    let asked = |r: &crate::state::Report| r.text.contains("needs approval");
+    assert!(s.state.reports.iter().any(asked));
+    typed(&mut s, "Stop");
+    s.tick().unwrap();
+    assert_eq!(blocked_kind(&mut s), "unclaimed");
+    fs::write(mailbox.join("stopped"), "1").unwrap();
+    s.tick().unwrap();
+    assert_eq!(blocked_kind(&mut s), "stopped");
+    fs::remove_file(mailbox.join("stopped")).unwrap();
+    s.tick().unwrap();
+    s.tick().unwrap();
+    assert_eq!(blocked_kind(&mut s), "unclaimed");
+}
+
+/// `queued` means the ticket can't have run, so a claim ends that whatever else blocks the cook.
+#[test]
+fn a_stalled_ticket_stops_reading_as_queued_once_claimed() {
+    for (events, kind) in [
+        (&["UserPromptSubmit"][..], Value::Null),
+        (
+            &["UserPromptSubmit", "PermissionRequest"][..],
+            json!("approval"),
+        ),
+    ] {
+        let (_home, mut s, mailbox) = stalled();
+        for event in events {
+            typed(&mut s, event);
+        }
+        fs::rename(mailbox.join("t1.json"), mailbox.join("t1.claimed")).unwrap();
+        s.tick().unwrap();
+        s.tick().unwrap();
+        assert_eq!(s.state.tickets[0].status, "delivering");
+        assert_eq!(blocked_kind(&mut s), kind);
+        let lost = |r: &crate::state::Report| r.text.contains("could not confirm");
+        assert!(!s.state.reports.iter().any(lost));
+    }
 }
 
 #[test]

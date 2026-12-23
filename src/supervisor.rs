@@ -21,11 +21,8 @@ const CUTOVER_NOTICE_SENDER: &str = "kitchen-supervisor";
 /// Seconds since kitchen posted the agent's Claude ticket, once it has waited unclaimed longer
 /// than `claude::UNCONFIRMED`.
 fn delivering_seconds(home: &Path, state: &State, a: &Agent) -> Option<u64> {
-    let t = state
-        .tickets
-        .iter()
-        .find(|t| a.active.as_ref() == Some(&t.id))?;
-    if t.status != "delivering" || a.backend != Backend::Claude {
+    let t = state.tickets.iter().find(|t| t.is_posted_to(a))?;
+    if a.backend != Backend::Claude {
         return None;
     }
     let age = claude::posted_for(home, a, &t.id)?;
@@ -1962,6 +1959,9 @@ impl Supervisor {
                 let text = format!(
                     "Cook {name} was stopped (Esc or Ctrl+C). Its Claude takes no kitchen tickets until someone types at it, so its queue waits.\nTo resume, type any line and press Enter: `kitchen type {name} ok --expect ❯`, then `kitchen press {name} Enter --expect ok`. Its queued tickets then go out on their own."
                 );
+                if a.is_stalled() {
+                    a.blocked = None;
+                }
                 a.blocked.get_or_insert(crate::state::Blocked {
                     id: claude::STOPPED.into(),
                     kind: Some(BlockKind::Stopped),
@@ -2049,7 +2049,10 @@ impl Supervisor {
             }
             Lifecycle::Claimed { ticket } => {
                 claude::restart_claim(&self.home, a, &ticket);
-                (a.blocked, a.busy) = (None, true);
+                if a.is_stalled() {
+                    a.blocked = None;
+                }
+                a.busy = true;
                 if let Some(t) = self.state.tickets.iter_mut().find(|t| t.id == ticket) {
                     t.status = "delivering".into();
                 }
@@ -2416,11 +2419,14 @@ impl Supervisor {
                 if a.cutover.is_some() {
                     continue;
                 }
-                // A Claude cook's queued tickets wait for its next execution.
+                // A Claude cook's queued tickets wait for its next execution, one still posted to
+                // this execution aside.
                 let outstanding = self.state.tickets.iter().any(|t| {
                     t.cook == *name
                         && t.is_pending()
-                        && (t.status != "queued" || a.backend != Backend::Claude)
+                        && (t.status != "queued"
+                            || a.backend != Backend::Claude
+                            || t.is_posted_to(a))
                 });
                 if matches!(a.handle, Handle::Starting) {
                     continue;

@@ -382,7 +382,7 @@ pub enum Lifecycle<'a> {
         ticket: String,
         posted: u64,
     },
-    /// The delivery mod took a ticket it had left unclaimed.
+    /// The delivery mod took a stalled ticket.
     Claimed {
         ticket: String,
     },

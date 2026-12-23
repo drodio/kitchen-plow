@@ -96,6 +96,11 @@ pub enum CutoverPhase {
     Failed,
 }
 impl Agent {
+    /// Blocked only because its delivery mod takes no tickets. Anything else that blocks it
+    /// takes over, since that is what someone must act on.
+    pub fn is_stalled(&self) -> bool {
+        self.blocked.as_ref().and_then(|b| b.kind) == Some(BlockKind::Unclaimed)
+    }
     /// The lifecycle label shown by `status` and `peek`; `alive` is the host's
     /// view of whether the session process is still running.
     pub fn state(&self, alive: bool) -> &'static str {
@@ -237,7 +242,7 @@ impl State {
             return;
         }
         let a = self.agents.get_mut(name).unwrap();
-        if a.blocked.is_some() {
+        if a.blocked.is_some() && (!a.is_stalled() || kind == BlockKind::Unclaimed) {
             return;
         }
         a.blocked = Some(Blocked {
@@ -441,13 +446,13 @@ impl Report {
     }
 }
 impl Ticket {
-    /// Not finished yet: waiting in the queue, being delivered, or with its agent.
     /// Whether `agent` holds this ticket and its delivery has not settled: `delivering`, or
     /// `queued` again while its post waits for a delivery mod that stopped taking tickets.
     pub fn is_posted_to(&self, agent: &Agent) -> bool {
         agent.active.as_ref() == Some(&self.id)
             && matches!(self.status.as_str(), "queued" | "delivering")
     }
+    /// Not finished yet: waiting in the queue, being delivered, or with its agent.
     pub fn is_pending(&self) -> bool {
         matches!(self.status.as_str(), "queued" | "delivering" | "delivered")
     }
