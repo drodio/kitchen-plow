@@ -9,7 +9,7 @@ function mailbox(
   listed = (_: Map<string, string>) => {},
   list?: (box: Map<string, string>) => Promise<void> | void,
   run?: (argv: string[]) => Promise<void> | void,
-  remove?: () => void,
+  remove?: () => Promise<void> | void,
 ) {
   const box = new Map(Object.entries(files))
   mock.env(on, { KITCHEN_INSTANCE: '/k', KITCHEN_EXECUTION: 'x' })
@@ -24,7 +24,7 @@ function mailbox(
   on('fs.read', (_, e) => ({ value: box.get(e.path.slice(BOX.length + 1)) ?? '' }))
   on('fs.write', (_, e) => (box.set(e.path.slice(BOX.length + 1), e.text), { value: undefined }))
   on('fs.exists', (_, e) => ({ value: box.has(e.path.slice(BOX.length + 1)) }))
-  on('fs.remove', (_, e) => (remove?.(), box.delete(e.path.slice(BOX.length + 1)), { value: undefined }))
+  on('fs.remove', async (_, e) => (await remove?.(), box.delete(e.path.slice(BOX.length + 1)), { value: undefined }))
   on('process.run', async (_, e) => {
     await run?.(e.argv)
     const [command, ...paths] = e.argv
@@ -278,4 +278,25 @@ test('a dialog marker that could not be removed goes at the next state change', 
   expect(toasts).toHaveLength(1)
   await $.session.state({ status: 'busy' })
   expect(box.has('dialog')).toBe(false)
+})
+
+test('a dialog marker whose removal never answers holds up later ones only until it is given up on', async ($, on) => {
+  const clock = mock.clock(on)
+  let removals = 0
+  const box = mailbox(on, {}, undefined, undefined, undefined, () => {
+    if (++removals === 1) return new Promise<void>(() => {})
+  })
+  const toasts: string[] = []
+  on('ui.toast', (_, e) => (toasts.push(String(e.text ?? e)), { value: undefined }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  void $.session.state({ status: 'idle' })
+  await clock.settle()
+  void $.session.state({ status: 'busy' })
+  await clock.advance(19_000)
+  expect(box.has('dialog')).toBe(true)
+  await clock.advance(2000)
+  expect(box.has('dialog')).toBe(false)
+  expect(toasts).toHaveLength(1)
 })

@@ -13,7 +13,7 @@ import type { EngineInterface, Register } from 'claude-code'
 // the mod leaves <box>/dialog, holding when it opened, and claims nothing until it closes. The
 // marker's writes run one after another, so the file ends as the last state left it.
 const SUBMIT_TIMEOUT_MS = 60_000
-// Each listing, claim and touch gets STEP_TIMEOUT_MS. A call that never answers (seen on a Mac
+// Each listing, claim, touch and dialog marker gets STEP_TIMEOUT_MS. A call that never answers (seen on a Mac
 // under very heavy load) would otherwise hold the tick, and with it every later claim, for good.
 // The tick gives up on it, and the next tick starts afresh. A claim that gave no answer may still
 // land, so its delivery is recorded as refused (never submitted) and not tried again; a touch
@@ -22,11 +22,22 @@ const STEP_TIMEOUT_MS = 20_000
 /** A step that gave no answer in STEP_TIMEOUT_MS; it may still finish. */
 class NoAnswer extends Error {}
 
+const within = <T>($: EngineInterface, step: string, work: Promise<T>) =>
+  Promise.race([
+    work,
+    $.clock.sleep(STEP_TIMEOUT_MS).then((): never => {
+      throw new NoAnswer(`kitchen delivery: ${step} gave no answer in ${STEP_TIMEOUT_MS / 1000} s`)
+    }),
+  ])
+
 // Writes the dialog marker when `open`, else removes it if present; a failure is shown, not thrown.
 async function markDialog($: EngineInterface, box: string, open: boolean) {
-  try {
+  const mark = async () => {
     if (open) await $.fs.write(`${box}/dialog`, String(await $.clock.now()))
     else if (await $.fs.exists(`${box}/dialog`)) await $.fs.remove(`${box}/dialog`)
+  }
+  try {
+    await within($, 'marking a dialog', mark())
   } catch (error) {
     $.ui.toast(`Kitchen could not mark the dialog in its mailbox (${String(error)})`)
   }
@@ -97,35 +108,28 @@ export const register: Register = on => {
         $.ui.toast(`Kitchen could not record the delivery result (${key}: ${String(error)})`)
       }
     }
-    const within = <T>(step: string, work: Promise<T>) =>
-      Promise.race([
-        work,
-        $.clock.sleep(STEP_TIMEOUT_MS).then((): never => {
-          throw new NoAnswer(`kitchen delivery: ${step} gave no answer in ${STEP_TIMEOUT_MS / 1000} s`)
-        }),
-      ])
     let running = false
     let shown = ''
     $.clock.every(1000, async () => {
       if (running || stopped || dialog) return
       running = true
       try {
-        const names = new Set((await within('listing the mailbox', $.fs.list(box))).map(f => f.name))
+        const names = new Set((await within($, 'listing the mailbox', $.fs.list(box))).map(f => f.name))
         for (const name of [...names].sort()) {
           const key = name.slice(0, -'.json'.length)
           if (stopped || dialog) break
           if (!name.endsWith('.json') || names.has(`${key}.claimed`) || names.has(`${key}.refused`)) continue
-          const claim = await within('claiming a delivery', $.process.run(['/bin/mv', `${box}/${name}`, `${box}/${key}.claimed`])).catch(
+          const claim = await within($, 'claiming a delivery', $.process.run(['/bin/mv', `${box}/${name}`, `${box}/${key}.claimed`])).catch(
             async (error: unknown) => {
               // A claim that failed outright didn't land, so the next tick tries it again.
               if (error instanceof NoAnswer) {
-                await within('recording a refusal', $.fs.write(`${box}/${key}.refused`, `${error.message}; it was not submitted`)).catch(() => {})
+                await within($, 'recording a refusal', $.fs.write(`${box}/${key}.refused`, `${error.message}; it was not submitted`)).catch(() => {})
               }
               throw error
             },
           )
           if (claim.exitCode !== 0) continue
-          await within('marking a claim', $.process.run(['/usr/bin/touch', `${box}/${key}.claimed`])).catch(() => {})
+          await within($, 'marking a claim', $.process.run(['/usr/bin/touch', `${box}/${key}.claimed`])).catch(() => {})
           await Promise.race([deliver(key), $.clock.sleep(SUBMIT_TIMEOUT_MS)])
         }
         shown = ''

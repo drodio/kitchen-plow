@@ -2400,6 +2400,13 @@ fn a_stop_and_a_dialog_together_hold_the_queue_until_both_end() {
         fs::write(mailbox.join(second), "2000").unwrap();
         s.tick().unwrap();
         assert_eq!(s.state.agents["eng"].blocked.as_ref().unwrap().id, first);
+        // The one behind ends and starts again: the one shown stays, and nothing is sent.
+        fs::remove_file(mailbox.join(second)).unwrap();
+        s.tick().unwrap();
+        assert_eq!(s.state.agents["eng"].blocked.as_ref().unwrap().id, first);
+        assert!(!mailbox.join("t1.json").exists());
+        fs::write(mailbox.join(second), "3000").unwrap();
+        s.tick().unwrap();
         fs::remove_file(mailbox.join(first)).unwrap();
         s.tick().unwrap();
         let blocked = s.state.agents["eng"].blocked.as_ref();

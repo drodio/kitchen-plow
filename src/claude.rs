@@ -200,6 +200,8 @@ impl Adapter for Claude {
                 let mark = |id: &str| fs::read_to_string(mailbox(home, a).join(id)).ok();
                 let blocked = |id: &str| a.blocked.as_ref().is_some_and(|b| b.id == id);
                 let (stopped, dialog) = (mark(STOPPED), mark(DIALOG));
+                // Each is told only when it differs from the block in place, so a hold that ends
+                // behind another's block says nothing and leaves that block alone.
                 let mut holds = Vec::new();
                 if stopped.is_some() != blocked(STOPPED) {
                     holds.push(Lifecycle::Stopped(stopped));

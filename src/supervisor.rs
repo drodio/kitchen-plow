@@ -2131,6 +2131,7 @@ impl Supervisor {
                 self.state
                     .block_with(name, kind, id, reason.into(), text, key);
             }
+            // Told only while the block is the dialog's own.
             Lifecycle::Dialog(None) => {
                 a.blocked = None;
                 if let Some(ticket) = &a.active {
