@@ -5,6 +5,7 @@ One JSON-RPC message per line. Prompts decide what the agent does:
   "edit"    asks session/request_permission and says which option was picked
   "refuse"  ends the turn with stopReason "refusal"
   "exit"    closes stdout mid-turn
+  "orphan"  exits mid-turn, leaving a child that holds its stdout open
   "error"   answers the prompt with a JSON-RPC error
   "junk"    writes a non-JSON line and a non-UTF-8 line, then echoes
   "stray"   writes JSON lines carrying the prompt's id that aren't responses, then echoes
@@ -22,6 +23,7 @@ FAKE_ACP_LOG names a file that gets every message received, one per line.
 
 import json
 import os
+import subprocess
 import sys
 
 log = open(os.environ["FAKE_ACP_LOG"], "a") if os.environ.get("FAKE_ACP_LOG") else None
@@ -92,8 +94,12 @@ def prompt(rid, params):
         return {"stopReason": "refusal"}
     if text == "exit":
         sys.exit(0)
+    if text == "orphan":
+        subprocess.Popen(["sleep", "20"])
+        os._exit(0)
     if text == "error":
-        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "boom"}})
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "Internal error",
+              "data": {"details": "boom"}}})
         return NO_REPLY
     if text == "env":
         say(session, " ".join(sorted(os.environ)))

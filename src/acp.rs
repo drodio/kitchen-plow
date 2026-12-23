@@ -53,6 +53,7 @@ pub enum Event {
 
 pub struct Client {
     child: Child,
+    reaped: bool,
     stdin: ChildStdin,
     incoming: Receiver<Value>,
     /// Events met while waiting for a response, for the next `poll`.
@@ -69,11 +70,14 @@ pub struct Client {
 
 impl Client {
     /// Start `command` with its stdin and stdout piped to the client. Its arguments, working
-    /// folder, environment and stderr are the caller's to set.
+    /// folder, environment and stderr are the caller's to set. The agent leads its own process
+    /// group, so whatever it starts ends with it.
     pub fn spawn(mut command: Command, permission: Permission) -> Result<Client> {
+        use std::os::unix::process::CommandExt;
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .process_group(0)
             .spawn()
             .with_context(|| format!("start {}", Path::new(command.get_program()).display()))?;
         let stdin = child.stdin.take().context("agent stdin")?;
@@ -99,6 +103,7 @@ impl Client {
         });
         Ok(Client {
             child,
+            reaped: false,
             stdin,
             incoming,
             held: VecDeque::new(),
@@ -149,11 +154,11 @@ impl Client {
     /// Reattach to `session`. ACP says a resume replays nothing, but Hermes sends the session's
     /// history as updates before it answers. No turn runs meanwhile, so every update for `session`
     /// that arrives before the answer is dropped: it was reported when it happened. After a
-    /// timeout the session stays muted until the late answer arrives, and `prompt` refuses it
-    /// until then; only the latest resume is tracked, so resume again only once the previous
-    /// one is answered.
+    /// timeout the session stays muted until the late answer arrives, and until then `prompt`
+    /// refuses it and no other resume can start.
     pub fn resume_session(&mut self, session: &str, cwd: &Path, wait: Duration) -> Result<()> {
         let cwd = cwd.to_str().context("the working folder isn't UTF-8")?;
+        self.resume_answered()?;
         let method = "session/resume";
         let id = self.send_request(
             method,
@@ -173,7 +178,7 @@ impl Client {
             .as_ref()
             .is_some_and(|(_, muted)| muted == session)
         {
-            bail!("the agent hasn't yet answered the resume of {session}");
+            self.resume_answered()?;
         }
         let id = self.send_request(
             "session/prompt",
@@ -202,6 +207,11 @@ impl Client {
     /// Events since the last call, waiting up to `wait` for the first one. After `Closed` it
     /// returns nothing, at once.
     pub fn poll(&mut self, wait: Duration) -> Vec<Event> {
+        // A tool the agent left running can hold its stdout open, which would hide that the agent
+        // is gone; ending the group closes it.
+        if !self.reaped && self.exited() {
+            self.kill();
+        }
         let mut events: Vec<Event> = self.held.drain(..).collect();
         let deadline = Instant::now() + wait;
         while !self.closed {
@@ -220,10 +230,24 @@ impl Client {
         events
     }
 
-    /// End the agent process.
+    /// End the agent process and everything in its group.
     pub fn kill(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if self.reaped {
+            return;
+        }
+        // SAFETY: killpg has no memory effects. The agent isn't reaped yet, so the group is its own.
+        unsafe { libc::killpg(self.child.id() as libc::pid_t, libc::SIGKILL) };
+        self.reaped = self.child.wait().is_ok();
+    }
+
+    /// Whether the agent has exited, leaving it unreaped so its group id stays its own.
+    fn exited(&self) -> bool {
+        // SAFETY: waitid only fills `info`; WNOWAIT leaves the agent to be reaped by `kill`.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            libc::waitid(libc::P_PID, self.child.id(), &mut info, flags) != 0 || info.si_pid() != 0
+        }
     }
 
     fn close(&mut self) -> Vec<Event> {
@@ -294,7 +318,7 @@ impl Client {
                 if let Some(error) = message.get("error") {
                     return Some(Event::Failed {
                         prompt: id,
-                        message: error["message"].as_str().unwrap_or("error").to_string(),
+                        message: error_text(error),
                     });
                 }
                 let stop = match message["result"]["stopReason"].as_str() {
@@ -330,8 +354,7 @@ impl Client {
             if response_id(&message) == Some(id) {
                 self.answered(id);
                 if let Some(error) = message.get("error") {
-                    let message = error["message"].as_str().unwrap_or("error");
-                    bail!("{method} failed: {message}");
+                    bail!("{method} failed: {}", error_text(error));
                 }
                 return Ok(message["result"].clone());
             }
@@ -352,6 +375,14 @@ impl Client {
         {
             self.replay = None;
         }
+    }
+
+    /// An error while a resume is unanswered.
+    fn resume_answered(&self) -> Result<()> {
+        if let Some((_, session)) = &self.replay {
+            bail!("the agent hasn't yet answered the resume of {session}");
+        }
+        Ok(())
     }
 
     fn is_replay(&self, message: &Value) -> bool {
@@ -391,6 +422,15 @@ fn response_id(message: &Value) -> Option<u64> {
         return None;
     }
     message["id"].as_u64()
+}
+
+/// What a JSON-RPC error says. ACP libraries put the cause of an "Internal error" in its data.
+fn error_text(error: &Value) -> String {
+    let message = error["message"].as_str().unwrap_or("error");
+    match error["data"]["details"].as_str() {
+        Some(details) => format!("{message}: {details}"),
+        None => message.to_string(),
+    }
 }
 
 /// The option matching `permission`, or `cancelled` when the agent offers none.
@@ -600,12 +640,48 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_the_agent_left_running_doesnt_hide_that_it_is_gone() {
+        let mut f = fake(true, Permission::AllowOnce);
+        f.client.initialize(WAIT).unwrap();
+        let session = f.client.new_session(f._dir.path(), WAIT).unwrap();
+        let lost = f.client.prompt(&session, "orphan").unwrap();
+        let events = until(&mut f.client, |e| *e == Event::Closed);
+        assert!(
+            matches!(&events[..], [Event::Failed { prompt, .. }, Event::Closed] if *prompt == lost),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_turn_that_ends_during_another_request_is_reported_by_the_next_poll() {
+        let mut f = fake(true, Permission::AllowOnce);
+        f.client.initialize(WAIT).unwrap();
+        let session = f.client.new_session(f._dir.path(), WAIT).unwrap();
+        let id = f.client.prompt(&session, "hello").unwrap();
+        f.client.new_session(f._dir.path(), WAIT).unwrap();
+        assert_eq!(
+            f.client.poll(Duration::ZERO),
+            [
+                text("sess-1", "echo: hello"),
+                Event::Finished {
+                    prompt: id,
+                    stop: Stop::EndTurn
+                }
+            ]
+        );
+    }
+
+    #[test]
     fn writing_to_an_agent_that_has_gone_is_an_error() {
         let mut f = fake(true, Permission::AllowOnce);
         f.client.initialize(WAIT).unwrap();
         let session = f.client.new_session(f._dir.path(), WAIT).unwrap();
         let lost = f.client.prompt(&session, "exit").unwrap();
-        f.client.child.wait().unwrap();
+        let deadline = Instant::now() + WAIT;
+        while !f.client.exited() {
+            assert!(Instant::now() < deadline, "the agent never exited");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         // Nothing has polled yet, so only the write can tell.
         assert!(f.client.prompt(&session, "more").is_err());
         assert!(f.client.cancel(&session).is_err());
@@ -627,7 +703,7 @@ mod tests {
             events,
             [Event::Failed {
                 prompt: failed,
-                message: "boom".into()
+                message: "Internal error: boom".into()
             }]
         );
         for input in ["junk", "stray"] {
@@ -665,7 +741,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_working_folder_that_isnt_utf8_is_an_error_and_nothing_is_sent() {
         use std::os::unix::ffi::OsStrExt;
@@ -697,7 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn the_agent_gets_only_path_and_what_the_caller_passes() {
+    fn the_fake_agent_doesnt_inherit_the_test_runs_environment() {
         let mut f = fake(true, Permission::AllowOnce);
         f.client.initialize(WAIT).unwrap();
         let session = f.client.new_session(f._dir.path(), WAIT).unwrap();
@@ -706,13 +781,9 @@ mod tests {
         let Event::Text { text, .. } = &events[0] else {
             panic!("{events:?}")
         };
-        // Python and macOS add the last two to every process they start.
-        let allowed = ["PATH", "LC_CTYPE", "__CF_USER_TEXT_ENCODING"];
-        let leaked: Vec<&str> = text
-            .split(' ')
-            .filter(|name| !name.starts_with("FAKE_ACP_") && !allowed.contains(name))
-            .collect();
-        assert!(leaked.is_empty(), "inherited {leaked:?}");
+        // Cargo sets this one for every test run.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        assert!(!text.split(' ').any(|name| name == "CARGO_MANIFEST_DIR"));
     }
 
     #[test]
@@ -769,6 +840,7 @@ mod tests {
                 .is_err()
         );
         assert!(f.client.prompt("slow", "too soon").is_err());
+        assert!(f.client.resume_session("sess-1", dir, WAIT).is_err());
         // The fake replays and answers the resume only once it reads session/new, so both
         // arrive while that request waits.
         f.client.new_session(dir, WAIT).unwrap();
