@@ -165,6 +165,25 @@ pub struct Report {
     #[serde(default)]
     pub received_at: Option<u64>,
 }
+/// A committed roster change, retained even after the agent leaves the roster.
+/// Requester identity is not available on the control protocol and is not inferred.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LifecycleRecord {
+    pub id: String,
+    /// Unix seconds at the source, independent of a later status read.
+    pub at: u64,
+    pub kind: LifecycleKind,
+    pub agent: String,
+    pub execution: String,
+    pub reason: String,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleKind {
+    Hired,
+    ClockedOut,
+}
+
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
@@ -176,9 +195,21 @@ pub struct State {
     pub tickets: Vec<Ticket>,
     pub reports: Vec<Report>,
     #[serde(default)]
+    pub lifecycle: Vec<LifecycleRecord>,
+    #[serde(default)]
     pub schedules: Vec<crate::schedule::Schedule>,
 }
 impl State {
+    pub fn record_lifecycle(&mut self, agent: &Agent, kind: LifecycleKind, reason: &str) {
+        self.lifecycle.push(LifecycleRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            at: crate::pause::now(),
+            kind,
+            agent: agent.name.clone(),
+            execution: agent.execution.clone(),
+            reason: reason.into(),
+        });
+    }
     /// A new ticket's id, unlike any ticket's still in the state: lookups by id take the first match.
     pub fn ticket_id(&self) -> String {
         self.unused_id(short_id)

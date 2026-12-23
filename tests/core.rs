@@ -238,6 +238,7 @@ fn status_since_and_tickets_narrow_a_full_status() {
         .as_str()
         .unwrap()
         .to_owned();
+    k.call(&["hire", "flash"]);
     let changed = k.call(&["status", "--full", "--since", cursor]);
     let ids: Vec<_> = changed["tickets"]
         .as_array()
@@ -249,6 +250,8 @@ fn status_since_and_tickets_narrow_a_full_status() {
     assert!(agent(&changed, "sous")["ready"] == true);
     let named = k.call(&["status", "--full", "--tickets", &id]);
     assert_eq!(named["tickets"][0]["id"], json!(id));
+    assert_eq!(changed["lifecycle"][0]["agent"], "flash");
+    assert_eq!(named["lifecycle"], json!([]));
     assert!(changed["schedules"].is_array() && named["schedules"].is_array());
     for args in [
         &["status", "--since", cursor][..],
@@ -458,7 +461,8 @@ fn hook_ignores_state_from_a_newer_kitchen() {
         (9, true),
         (10, true),
         (11, true),
-        (12, false),
+        (12, true),
+        (13, false),
         (0, false),
     ] {
         let home = k.home.path().join(format!("kitchens/v{version}"));
@@ -1048,6 +1052,10 @@ fn a_moved_cook_resumes_its_conversation_through_the_new_accounts_launcher() {
         k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != second);
     assert!(launch_env(&back)["PROFILE_SENTINEL"].is_null());
     assert!(agent(&back, "eng")["agent"].get("account").is_none());
+    // A move keeps the cook on the roster, so its history still holds only the hire.
+    let history = back["lifecycle"].as_array().unwrap();
+    assert_eq!(history.len(), 1, "{history:?}");
+    assert_eq!(history[0]["execution"], first);
 }
 
 #[test]
@@ -1824,7 +1832,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     assert_eq!(k.call(&["status"])["version"], 8);
     let state_path = k.instance().join("state.json");
     let state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(state["version"], 11);
+    assert_eq!(state["version"], 12);
     let send = |line: &str| {
         let mut stream =
             UnixStream::connect(runtime::socket_path(&k.instance(), "control.sock").unwrap())
@@ -1906,13 +1914,13 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     let saved = fs::read(&state_path).unwrap();
     close_keeping_record(&k);
     let mut state: Value = serde_json::from_slice(&saved).unwrap();
-    state["version"] = json!(12);
+    state["version"] = json!(13);
     fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
     let out = k.command().args(["open", "--detach"]).output().unwrap();
     assert!(!out.status.success());
     let log = fs::read_to_string(k.instance().join("supervisor.log")).unwrap();
     assert!(
-        log.contains("UNSUPPORTED: state file") && log.contains("uses kitchen format version 12"),
+        log.contains("UNSUPPORTED: state file") && log.contains("uses kitchen format version 13"),
         "{log}"
     );
 }
@@ -6516,6 +6524,16 @@ fn update_finds_a_supervisor_started_under_another_spelling_of_its_home() {
 
 #[test]
 fn state_from_version_10_resumes_its_claude_accounts_and_codex_cooks() {
+    older_state_resumes_its_claude_accounts_and_codex_cooks(10);
+}
+
+#[test]
+fn state_from_version_11_resumes_its_claude_accounts_and_codex_cooks() {
+    older_state_resumes_its_claude_accounts_and_codex_cooks(11);
+}
+
+/// Neither version kept roster history, so resuming its cooks must not invent any.
+fn older_state_resumes_its_claude_accounts_and_codex_cooks(version: u64) {
     let k = Kitchen::new_in(Path::new("/tmp"));
     let _codex = codex_mock::Server::start(&k.home.path().join("codex.sock"));
     write_global(
@@ -6540,7 +6558,8 @@ fn state_from_version_10_resumes_its_claude_accounts_and_codex_cooks() {
     k.wait_for_supervisor_exit();
     let path = k.instance().join("state.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    state["version"] = json!(10);
+    state["version"] = json!(version);
+    state.as_object_mut().unwrap().remove("lifecycle").unwrap();
     fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
     k.call(&["open", "--resume", "--detach"]);
     let resumed = k.wait(|s| {
@@ -6557,8 +6576,9 @@ fn state_from_version_10_resumes_its_claude_accounts_and_codex_cooks() {
     }
     assert_eq!(agent(&resumed, "worker")["account"], "work");
     assert!(agent(&resumed, "coder")["account"].is_null());
+    assert_eq!(resumed["lifecycle"], json!([]));
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved["version"], 11);
+    assert_eq!(saved["version"], 12);
 }
 
 #[test]
@@ -6611,7 +6631,7 @@ fn release_state_from_version_1_resumes_its_agents_as_auto() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 11);
+    assert_eq!(saved["version"], 12);
 }
 
 fn wait_for_exit(pid: i64) {
@@ -6766,7 +6786,7 @@ fn release_state_from_version_2_resumes_its_agents() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 11);
+    assert_eq!(saved["version"], 12);
 }
 
 #[test]

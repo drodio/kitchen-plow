@@ -4,7 +4,7 @@ use crate::{
     schedule::{self, Schedule},
     session::{Adapter, Backend, Handle, Host, Lifecycle},
     settings::{self, Permissions},
-    state::{Agent, CutoverPhase, LeadCutover, State, Ticket, short},
+    state::{Agent, CutoverPhase, LeadCutover, LifecycleKind, State, Ticket, short},
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -79,6 +79,7 @@ struct Changes {
     seq: u64,
     tickets: Vec<(u64, Ticket)>,
     reports: Vec<(u64, crate::state::Report)>,
+    lifecycle: Vec<(u64, crate::state::LifecycleRecord)>,
     /// Each report's shown ID length, which grows when a later report shares its prefix.
     shown: Vec<usize>,
 }
@@ -100,6 +101,7 @@ impl Changes {
         let next = self.seq + 1;
         let mut changed = diff(&mut self.tickets, &state.tickets, next);
         changed |= diff(&mut self.reports, &state.reports, next);
+        changed |= diff(&mut self.lifecycle, &state.lifecycle, next);
         let shown = crate::state::shown_ids(&state.reports);
         let shown: Vec<_> = shown.iter().map(|id| id.len()).collect();
         for (i, len) in shown.iter().enumerate() {
@@ -208,6 +210,19 @@ impl Supervisor {
                 .join(", ")
         )
     }
+    /// Takes a cook off the roster and records its departure; the sous isn't a roster cook.
+    fn remove_agent(&mut self, name: &str) -> Agent {
+        let agent = self
+            .state
+            .agents
+            .remove(name)
+            .expect("removed cook is on the roster");
+        if name != "sous" {
+            self.state
+                .record_lifecycle(&agent, LifecycleKind::ClockedOut, "clocked_out");
+        }
+        agent
+    }
     fn save(&self) -> Result<()> {
         platform::atomic(
             &self.home.join("state.json"),
@@ -263,6 +278,7 @@ impl Supervisor {
         cursor: bool,
         ticket: impl Fn(usize) -> bool,
         report: impl Fn(usize) -> bool,
+        lifecycle: impl Fn(usize) -> bool,
     ) -> Result<Value> {
         let attach = self.attach_command();
         let (all, reports) = (&self.state.tickets, &self.state.reports);
@@ -283,9 +299,17 @@ impl Supervisor {
                 report
             })
             .collect();
+        let lifecycle: Vec<_> = self
+            .state
+            .lifecycle
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| lifecycle(*i))
+            .map(|(_, event)| event)
+            .collect();
         // A cook's saved overlay can hold secrets from .kitchen.json.
         let agents:Vec<_>=self.state.agents.values().map(|a|json!({"agent":Agent{overlay:Value::Null,..a.clone()},"alive":a.handle.alive(&mut *self.host),"view":a.handle.view(&*self.host),"delivering_seconds":delivering_seconds(&self.home, &self.state, a)})).collect();
-        let mut status = json!({"kitchen":crate::project::read(&self.home).ok(),"kitchen_id":self.home.file_name().map(|s|s.to_string_lossy()),"attach_command":attach,"wiki":crate::project::wiki(&self.home)?.0,"notes":self.home.join("notes"),"supervisor_pid":std::process::id(),"agents":agents,"tickets":tickets,"reports":reports,"schedules":self.schedules()});
+        let mut status = json!({"kitchen":crate::project::read(&self.home).ok(),"kitchen_id":self.home.file_name().map(|s|s.to_string_lossy()),"attach_command":attach,"wiki":crate::project::wiki(&self.home)?.0,"notes":self.home.join("notes"),"supervisor_pid":std::process::id(),"agents":agents,"tickets":tickets,"reports":reports,"lifecycle":lifecycle,"schedules":self.schedules()});
         if cursor {
             status["cursor"] = json!(format!("{}.{}", self.changes.epoch, self.changes.seq));
         }
@@ -635,6 +659,7 @@ impl Supervisor {
             permissions,
             overlay,
             account,
+            record_lifecycle,
         } = profile;
         if role != "sous" {
             claude::write_role(&self.home, role)?;
@@ -682,7 +707,8 @@ impl Supervisor {
                 None => Handle::Hosted(self.host.start(launch)?),
             };
         }
-        let replaced = self.state.agents.contains_key(name);
+        let replaced_agent = self.state.agents.get(name).cloned();
+        let replaced = replaced_agent.is_some();
         if hired.is_none() {
             // A new cook's conversation already exists outside kitchen, so it is saved before its
             // first turn. A replaced cook stays on record until that turn starts, even if the
@@ -709,6 +735,14 @@ impl Supervisor {
         }
         let foreground = terminal.and(hired);
         let view = agent.handle.view(&*self.host);
+        if record_lifecycle {
+            if let Some(old) = &replaced_agent {
+                self.state
+                    .record_lifecycle(old, LifecycleKind::ClockedOut, "replaced");
+            }
+            self.state
+                .record_lifecycle(&agent, LifecycleKind::Hired, "hired");
+        }
         self.state.agents.insert(name.into(), agent);
         self.save()?;
         Ok(json!({"agent":name,"execution":execution,"view":view,"launch":foreground}))
@@ -1054,6 +1088,7 @@ impl Supervisor {
                 permissions: old.permissions,
                 overlay: old.overlay.clone(),
                 account: old.account.clone(),
+                record_lifecycle: false,
             },
         );
         match fresh {
@@ -1253,6 +1288,7 @@ impl Supervisor {
                         permissions,
                         overlay: Value::Null,
                         account: None,
+                        record_lifecycle: false,
                     },
                 )?;
                 self.opened(result)
@@ -1301,6 +1337,7 @@ impl Supervisor {
                         permissions: settings::for_kitchen(&self.home)?.permissions,
                         overlay: Value::Null,
                         account: account.clone(),
+                        record_lifecycle: true,
                     },
                 )
             }
@@ -1460,7 +1497,7 @@ impl Supervisor {
                     );
                 }
                 self.changes.observe(&self.state);
-                self.full(true, |_| true, |_| true)
+                self.full(true, |_| true, |_| true, |_| true)
             }
             Request::StatusChanges { since, tickets } => {
                 if let Some(since) = since {
@@ -1470,7 +1507,8 @@ impl Supervisor {
                     let (t, r) = (&self.changes.tickets, &self.changes.reports);
                     let t: Vec<_> = t.iter().map(|x| x.0 > after).collect();
                     let r: Vec<_> = r.iter().map(|x| x.0 > after).collect();
-                    return self.full(true, |i| t[i], |i| r[i]);
+                    let l: Vec<_> = self.changes.lifecycle.iter().map(|x| x.0 > after).collect();
+                    return self.full(true, |i| t[i], |i| r[i], |i| l[i]);
                 }
                 let all = &self.state.tickets;
                 let mut ids = Vec::new();
@@ -1497,7 +1535,7 @@ impl Supervisor {
                     .map(|r| r.ticket.as_ref().is_some_and(|id| ids.contains(&id)))
                     .collect();
                 let t: Vec<_> = all.iter().map(|t| ids.contains(&&t.id)).collect();
-                self.full(false, |i| t[i], |i| r[i])
+                self.full(false, |i| t[i], |i| r[i], |_| false)
             }
             Request::Attach { name: None } => Ok(json!({"attach":self.host.attach_kitchen()?})),
             Request::Attach { name: Some(name) } => {
@@ -1629,9 +1667,8 @@ impl Supervisor {
                 self.drain_events()?;
                 self.state.agents[name].handle.stop(&mut *self.host)?;
                 self.interrupt(name, "cook clocked out");
-                if let Some(a) = self.state.agents.remove(name) {
-                    claude::retire(&self.home, &a);
-                }
+                let a = self.remove_agent(name);
+                claude::retire(&self.home, &a);
                 self.save()?;
                 Ok(json!({"clocked_out":name,"warnings":warnings}))
             }
@@ -1706,7 +1743,7 @@ impl Supervisor {
                         .collect();
                     for name in names {
                         self.interrupt(&name, "kitchen closed");
-                        self.state.agents.remove(&name);
+                        self.remove_agent(&name);
                     }
                     if self.home.join("notes").exists() {
                         fs::remove_dir_all(self.home.join("notes"))?;
@@ -2702,6 +2739,8 @@ struct Profile {
     /// A replacement thread keeps the saved cook's `.kitchen.json` overlay; a hire reads the file.
     overlay: Value,
     account: Option<String>,
+    /// Only an explicit roster addition records a hire, not open or resume recovery.
+    record_lifecycle: bool,
 }
 /// The host `state` keeps its agents in: the one its first agent was saved with, tmux for a
 /// kitchen saved before that was kept, else the settings' choice.
