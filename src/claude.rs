@@ -1,5 +1,5 @@
 use crate::session::{Adapter, Backend, Events, Lifecycle};
-use crate::state::{Agent, State, Ticket};
+use crate::state::{Agent, BlockKind, Report, State, Ticket};
 use crate::{platform, session::Launch, settings::Permissions};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -192,13 +192,46 @@ impl Adapter for Claude {
             .values()
             .filter(|a| a.backend == Backend::Claude)
         {
-            if a.startup_deadline.is_some() && mod_ready(home, a) {
+            let checked_in = a.startup_deadline.is_some() && mod_ready(home, a);
+            if checked_in {
                 facts.push((a.name.clone(), Lifecycle::CheckedIn));
             }
-            let stopped = fs::read_to_string(mailbox(home, a).join("stopped")).ok();
-            let blocked = a.blocked.as_ref().is_some_and(|b| b.id == STOPPED);
-            if a.name != "sous" && stopped.is_some() != blocked {
-                facts.push((a.name.clone(), Lifecycle::Stopped(stopped)));
+            // The sous is never blocked by a Stop or a dialog: its mod still holds its deliveries.
+            if a.name != "sous" {
+                let mark = |id: &str| fs::read_to_string(mailbox(home, a).join(id)).ok();
+                let blocked = |id: &str| a.blocked.as_ref().is_some_and(|b| b.id == id);
+                let (stopped, dialog) = (mark(STOPPED), mark(DIALOG));
+                // A failed start or restart comes first; a dialog still open after it is told then.
+                let unstarted = a.blocked.as_ref().and_then(|b| b.kind) == Some(BlockKind::Startup)
+                    && !checked_in;
+                // Each is told only when the block in place differs, and a hold that ended goes
+                // first, so the other takes over in the same poll and no ticket is sent between
+                // them. A dialog shows over a Stop: the Stop's advice is to type and press Enter,
+                // which could answer the dialog.
+                let mut holds = Vec::new();
+                if blocked(STOPPED) && stopped.is_none() {
+                    holds.push(Lifecycle::Stopped(None));
+                }
+                if blocked(DIALOG) && dialog.is_none() {
+                    holds.push(Lifecycle::Dialog(None));
+                }
+                if dialog.is_some() {
+                    if !blocked(DIALOG) && !unstarted {
+                        holds.push(Lifecycle::Dialog(dialog));
+                    }
+                } else if let Some(mark) = stopped
+                    && !blocked(STOPPED)
+                {
+                    // Behind another block a Stop is told once, not saved again on every poll. The
+                    // dialog that just closed covers it no longer.
+                    let covered = a.blocked.is_some() && !a.is_stalled() && !blocked(DIALOG);
+                    let key = stop_key(&mark);
+                    let told = |r: &Report| r.cook == a.name && r.prompt.as_ref() == Some(&key);
+                    if !covered || !state.reports.iter().any(told) {
+                        holds.push(Lifecycle::Stopped(Some(mark)));
+                    }
+                }
+                facts.extend(holds.into_iter().map(|hold| (a.name.clone(), hold)));
             }
             let Some(t) = state.tickets.iter().find(|t| t.is_posted_to(a)) else {
                 continue;
@@ -626,6 +659,12 @@ pub fn post(home: &Path, agent: &Agent, key: &str, text: &str) -> Result<()> {
 
 /// The block id of a cook whose Claude was stopped; its delivery mod marks the stop in the mailbox.
 pub const STOPPED: &str = "stopped";
+/// The key of the one report a Stop gets, from its mark.
+pub fn stop_key(mark: &str) -> String {
+    format!("{STOPPED}:{mark}")
+}
+/// The block id of a cook held by one of Claude's dialogs; its delivery mod marks it in the mailbox.
+pub const DIALOG: &str = "dialog";
 
 /// What the delivery mod did with a posted delivery.
 #[derive(Debug, PartialEq)]
@@ -667,11 +706,14 @@ fn posted_at(home: &Path, agent: &Agent, key: &str) -> u64 {
     at.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |at| at.as_secs())
 }
-/// Counts a claim from now. A claim is the renamed post, so until the mod touches it, it carries
-/// the time of a post that may already have waited longer than `UNCONFIRMED`.
-pub fn restart_claim(home: &Path, agent: &Agent, key: &str) {
-    if let Ok(file) = fs::File::open(mailbox(home, agent).join(format!("{key}.claimed"))) {
-        let _ = file.set_modified(std::time::SystemTime::now());
+/// Counts the wait of a post or its claim from now. A claim is the renamed post, so until the mod
+/// touches it, it carries the time of a post that may already have waited longer than
+/// `UNCONFIRMED`; time spent behind a dialog is no sign of trouble either.
+pub fn restart_wait(home: &Path, agent: &Agent, key: &str) {
+    for end in ["json", "claimed"] {
+        if let Ok(file) = fs::File::open(mailbox(home, agent).join(format!("{key}.{end}"))) {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
     }
 }
 fn age(path: &Path) -> Option<std::time::Duration> {

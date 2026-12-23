@@ -9,6 +9,9 @@ function mailbox(
   listed = (_: Map<string, string>) => {},
   list?: (box: Map<string, string>) => Promise<void> | void,
   run?: (argv: string[]) => Promise<void> | void,
+  remove?: () => Promise<void> | void,
+  write?: (name: string, box: Map<string, string>) => Promise<void> | void,
+  exists?: (name: string) => void,
 ) {
   const box = new Map(Object.entries(files))
   mock.env(on, { KITCHEN_INSTANCE: '/k', KITCHEN_EXECUTION: 'x' })
@@ -21,9 +24,18 @@ function mailbox(
     return { value }
   })
   on('fs.read', (_, e) => ({ value: box.get(e.path.slice(BOX.length + 1)) ?? '' }))
-  on('fs.write', (_, e) => (box.set(e.path.slice(BOX.length + 1), e.text), { value: undefined }))
-  on('fs.exists', (_, e) => ({ value: box.has(e.path.slice(BOX.length + 1)) }))
-  on('fs.remove', (_, e) => (box.delete(e.path.slice(BOX.length + 1)), { value: undefined }))
+  on('fs.write', async (_, e) => {
+    const name = e.path.slice(BOX.length + 1)
+    await write?.(name, box)
+    box.set(name, e.text)
+    return { value: undefined }
+  })
+  on('fs.exists', (_, e) => {
+    const name = e.path.slice(BOX.length + 1)
+    exists?.(name)
+    return { value: box.has(name) }
+  })
+  on('fs.remove', async (_, e) => (await remove?.(), box.delete(e.path.slice(BOX.length + 1)), { value: undefined }))
   on('process.run', async (_, e) => {
     await run?.(e.argv)
     const [command, ...paths] = e.argv
@@ -203,4 +215,168 @@ test('a claim that fails outright is tried again on the next tick', async ($, on
   await clock.advance(1000)
   expect(submitted).toEqual(['second try'])
   expect(box.has('t1.accepted')).toBe(true)
+})
+
+test('while a Claude dialog holds the session the mod claims nothing, and goes on once it closes', async ($, on) => {
+  const clock = mock.clock(on)
+  const box = mailbox(on, { 't1.json': delivery('queued') })
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => (submitted.push(e.text), { text: e.text }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await clock.advance(1000)
+  expect(submitted).toEqual([])
+  expect(box.has('t1.json') && box.has('dialog')).toBe(true)
+  // Heard again while it is still open, it keeps its marker, which kitchen reports once.
+  const marked = box.get('dialog')
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await clock.advance(1000)
+  expect(box.get('dialog')).toBe(marked)
+  // A permission prompt is kitchen's to report through its hook, not a dialog.
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await clock.advance(1000)
+  expect(box.has('dialog')).toBe(false)
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await clock.advance(1000)
+  await $.session.state({ status: 'idle' })
+  await clock.advance(1000)
+  expect(box.has('dialog')).toBe(false)
+  expect(submitted).toEqual(['queued'])
+  expect(box.has('t1.accepted')).toBe(true)
+})
+
+test('a dialog marker left by an earlier load does not hold the queue', async ($, on) => {
+  const clock = mock.clock(on)
+  const box = mailbox(on, { 't1.json': delivery('queued'), dialog: '1000' })
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => (submitted.push(e.text), { text: e.text }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(1000)
+  expect(box.has('dialog')).toBe(false)
+  expect(submitted).toEqual(['queued'])
+})
+
+test('a dialog Claude reports before the mod has its mailbox still holds the queue', async ($, on) => {
+  const clock = mock.clock(on)
+  // As after a reload during a dialog: the old load's marker is there, and the state is raised again.
+  const box = mailbox(on, { 't1.json': delivery('queued'), dialog: '1000' })
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => (submitted.push(e.text), { text: e.text }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(1000)
+  expect(submitted).toEqual([])
+  expect(box.has('t1.json') && box.has('dialog')).toBe(true)
+  await $.session.state({ status: 'idle' })
+  await clock.advance(1000)
+  expect(box.has('dialog')).toBe(false)
+  expect(submitted).toEqual(['queued'])
+})
+
+test('a dialog marker that could not be removed goes a second later', async ($, on) => {
+  const clock = mock.clock(on)
+  let removals = 0
+  const box = mailbox(on, {}, undefined, undefined, undefined, () => {
+    if (++removals < 3) throw new Error('EIO')
+  })
+  const toasts: string[] = []
+  on('ui.toast', (_, e) => (toasts.push(String(e.text ?? e)), { value: undefined }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await clock.advance(1000)
+  await $.session.state({ status: 'idle' })
+  await clock.advance(2000)
+  expect(box.has('dialog')).toBe(true)
+  // One problem is shown once, however often it is met.
+  expect(toasts).toHaveLength(1)
+  await clock.advance(1000)
+  expect(box.has('dialog')).toBe(false)
+})
+
+test('a marker removal that lands late does not free a cook on its next dialog', async ($, on) => {
+  const clock = mock.clock(on)
+  let removals = 0
+  let land = () => {}
+  const box = mailbox(on, {}, undefined, undefined, undefined, () => {
+    if (++removals === 1) return new Promise<void>(resolve => (land = resolve))
+  })
+  on('ui.toast', () => ({ value: undefined }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await clock.advance(1000)
+  await $.session.state({ status: 'idle' })
+  // Given up on after 20 seconds, the removal is tried again.
+  await clock.advance(22_000)
+  expect(box.has('dialog')).toBe(false)
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await clock.advance(1000)
+  const marked = box.get('dialog')
+  expect(marked).toBeDefined()
+  land()
+  await clock.settle()
+  expect(box.has('dialog')).toBe(false)
+  await clock.advance(1000)
+  // The same dialog, so the same marker: kitchen reports it once.
+  expect(box.get('dialog')).toBe(marked)
+})
+
+test('kitchen never finds a dialog marker empty, even when its write fails halfway', async ($, on) => {
+  const clock = mock.clock(on)
+  let writes = 0
+  // As a full disk leaves it: the file is there, with nothing in it.
+  const box = mailbox(on, {}, undefined, undefined, undefined, undefined, (name, box) => {
+    if (!name.startsWith('dialog') || ++writes > 1) return
+    box.set(name, '')
+    throw new Error('ENOSPC')
+  })
+  on('ui.toast', () => ({ value: undefined }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await clock.advance(1000)
+  expect(writes).toBe(1)
+  expect(box.has('dialog')).toBe(false)
+  await clock.advance(1000)
+  expect(box.get('dialog')).toBeTruthy()
+})
+
+test('a clock that never answers does not stop the dialog marker for good', async ($, on) => {
+  let hang = false
+  let asked = 0
+  // The mock clock with one reading that never comes.
+  const hanging = ((event: string, hook: (...args: unknown[]) => unknown) =>
+    (on as (event: string, hook: (...args: unknown[]) => unknown) => void)(event, (...args) => {
+      if (event !== 'clock.now' || !hang) return hook(...args)
+      asked++
+      hang = false
+      return new Promise(() => {})
+    })) as typeof on
+  const clock = mock.clock(hanging)
+  const box = mailbox(on, {})
+  on('ui.toast', () => ({ value: undefined }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  hang = true
+  await clock.advance(1000)
+  expect(asked).toBe(1)
+  expect(box.has('dialog')).toBe(false)
+  await clock.advance(22_000)
+  expect(box.has('dialog')).toBe(true)
+})
+
+test('a second session.start in one load looks for the dialog marker once a second, not twice', async ($, on) => {
+  const clock = mock.clock(on)
+  let looks = 0
+  mailbox(on, {}, undefined, undefined, undefined, undefined, undefined, name => {
+    if (name === 'dialog') looks++
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(1000)
+  expect(looks).toBe(1)
 })

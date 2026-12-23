@@ -9,9 +9,12 @@ import type { Register } from 'claude-code'
 // records its own outcome when it settles.
 // After a Stop (Esc, Ctrl+C) Claude drops every plugin prompt until a person sends input, so
 // the mod claims nothing while <box>/stopped exists; a person's prompt removes it.
+// While one of Claude's dialogs holds the session (an account choice, the usage-limit menu), the
+// mod claims nothing, and <box>/dialog holds when it opened. Once a second the file is made to
+// match what Claude last said, so a call that failed, hung or landed late is put right.
 const SUBMIT_TIMEOUT_MS = 60_000
-// Each listing, claim and touch gets STEP_TIMEOUT_MS. A call that never answers (seen on a Mac
-// under very heavy load) would otherwise hold the tick, and with it every later claim, for good.
+// Each listing, claim, touch and marker call gets STEP_TIMEOUT_MS. A call that never answers (seen
+// on a Mac under very heavy load) would otherwise hold the tick, and with it every later claim, for good.
 // The tick gives up on it, and the next tick starts afresh. A claim that gave no answer may still
 // land, so its delivery is recorded as refused (never submitted) and not tried again; a touch
 // that gave none only loses the claim's time.
@@ -22,6 +25,12 @@ class NoAnswer extends Error {}
 export const register: Register = on => {
   let box = ''
   let stopped = false
+  let dialog = false
+  let polling = false
+  on('session.state', (_, e, next) => {
+    dialog = e.status === 'waiting' && e.waitingFor === 'dialog open'
+    return next(e)
+  })
   on('session.stop', async ($, e, next) => {
     if (box) {
       stopped = true
@@ -74,16 +83,51 @@ export const register: Register = on => {
           throw new NoAnswer(`kitchen delivery: ${step} gave no answer in ${STEP_TIMEOUT_MS / 1000} s`)
         }),
       ])
+    // One set of timers a load, however often this event comes: two would share the marker's files.
+    if (polling) return result
+    polling = true
+    // Its own timer: a claim's submit can hold the other one for a minute, and may be what opened
+    // the dialog.
+    let marking = false
+    let opened = ''
+    let unmarked = ''
+    $.clock.every(1000, async () => {
+      if (marking) return
+      marking = true
+      try {
+        const file = `${box}/dialog`
+        // Kept while the dialog is open: a marker put back is the same one, reported once.
+        if (!dialog) opened = ''
+        else if (!opened) opened = String(await within('reading the clock', Promise.resolve($.clock.now())))
+        const marked = await within('looking for a dialog marker', $.fs.exists(file))
+        if (dialog && opened && !marked) {
+          // Written aside, then moved into place: a write isn't atomic, and kitchen polls the file.
+          await within('marking a dialog', $.fs.write(`${file}.new`, opened))
+          const placed = await within('placing a dialog marker', $.process.run(['/bin/mv', `${file}.new`, file]))
+          if (placed.exitCode !== 0) throw new Error(`kitchen delivery: placing a dialog marker failed: ${placed.stderr}`)
+        } else if (!dialog && marked) await within('clearing a dialog marker', $.fs.remove(file))
+        unmarked = ''
+      } catch (error) {
+        if (String(error) !== unmarked) {
+          unmarked = String(error)
+          void Promise.resolve()
+            .then(() => $.ui.toast(unmarked))
+            .catch(() => {})
+        }
+      } finally {
+        marking = false
+      }
+    })
     let running = false
     let shown = ''
     $.clock.every(1000, async () => {
-      if (running || stopped) return
+      if (running || stopped || dialog) return
       running = true
       try {
         const names = new Set((await within('listing the mailbox', $.fs.list(box))).map(f => f.name))
         for (const name of [...names].sort()) {
           const key = name.slice(0, -'.json'.length)
-          if (stopped) break
+          if (stopped || dialog) break
           if (!name.endsWith('.json') || names.has(`${key}.claimed`) || names.has(`${key}.refused`)) continue
           const claim = await within('claiming a delivery', $.process.run(['/bin/mv', `${box}/${name}`, `${box}/${key}.claimed`])).catch(
             async (error: unknown) => {

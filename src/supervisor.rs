@@ -590,11 +590,12 @@ impl Supervisor {
                     self.save()?;
                     continue;
                 }
-                if a.blocked.is_none() {
-                    let why = format!(
-                        "{name}'s Claude started before kitchen's delivery mod, and kitchen left it running because its folder {} no longer exists. Recreate the folder and kitchen restarts it on the mod with its conversation, or run kitchen clock-out {name}.",
-                        a.cwd.display()
-                    );
+                let why = format!(
+                    "{name}'s Claude started before kitchen's delivery mod, and kitchen left it running because its folder {} no longer exists. Recreate the folder and kitchen restarts it on the mod with its conversation, or run kitchen clock-out {name}.",
+                    a.cwd.display()
+                );
+                // Looked at again on every tick, so it is told unless it already shows.
+                if a.blocked.as_ref().is_none_or(|b| b.reason != why) {
                     return Ok(Some((name, why)));
                 }
                 continue;
@@ -2115,11 +2116,29 @@ impl Supervisor {
                     reason: "stopped; Claude takes no tickets until someone types at it".into(),
                     since: crate::pause::now(),
                     reported: true,
+                    behind: None,
                 });
                 self.state
-                    .untracked(name, format!("stopped:{mark}"), text, "blocked");
+                    .untracked(name, claude::stop_key(&mark), text, "blocked");
             }
             Lifecycle::Stopped(None) => a.blocked = None,
+            Lifecycle::Dialog(Some(mark)) => {
+                let text = format!(
+                    "Cook {name} is held by a Claude dialog (an account choice after a login change, or the usage-limit menu, for example), so its queue waits until the dialog closes. Read it with kitchen peek {name} before pressing any key, since Enter takes the highlighted choice, then answer it with kitchen press {name} KEY --expect TEXT."
+                );
+                let reason = "held by a Claude dialog; tickets wait until it closes";
+                let (id, key) = (claude::DIALOG.into(), format!("dialog:{mark}"));
+                let kind = BlockKind::Approval;
+                self.state
+                    .block_with(name, kind, id, reason.into(), text, key);
+            }
+            // Told only while the block is the dialog's own. A Stop comes back from its marker.
+            Lifecycle::Dialog(None) => {
+                a.blocked = a.blocked.take().and_then(|b| b.behind).map(|b| *b);
+                if let Some(ticket) = &a.active {
+                    claude::restart_wait(&self.home, a, ticket);
+                }
+            }
             Lifecycle::Delivery { ticket, refused } => {
                 let Some(t) = self.state.tickets.iter_mut().find(|t| t.id == ticket) else {
                     return;
@@ -2200,7 +2219,7 @@ impl Supervisor {
                 self.state.block_with(name, kind, ticket, reason, text, key);
             }
             Lifecycle::Claimed { ticket } => {
-                claude::restart_claim(&self.home, a, &ticket);
+                claude::restart_wait(&self.home, a, &ticket);
                 if a.is_stalled() {
                     a.blocked = None;
                 }
@@ -2608,10 +2627,18 @@ impl Supervisor {
                             || a.backend != Backend::Claude
                             || t.is_posted_to(a))
                 });
+                // A ticket held behind a dialog or a Stop was never posted, so an exit Claude announced
+                // is looked for here too, if the cook had checked in, until it is told and the mailbox
+                // goes. One kitchen is restarting exits by design.
+                let held = a.backend == Backend::Claude
+                    && name != "sous"
+                    && self.relaunch.as_ref().is_none_or(|r| r.name != *name)
+                    && claude::mod_ready(&self.home, a)
+                    && (self.state.tickets.iter()).any(|t| t.cook == *name && t.status == "queued");
                 if matches!(a.handle, Handle::Starting) {
                     continue;
                 }
-                if (a.ready || outstanding || a.startup_deadline.is_some())
+                if (a.ready || outstanding || held || a.startup_deadline.is_some())
                     && !a.handle.alive_in(living.as_ref(), &mut *self.host)
                 {
                     // The turn keeps running in the backend; only its UI is gone.

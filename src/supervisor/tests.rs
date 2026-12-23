@@ -244,6 +244,7 @@ fn dead_claude_before_checkin_keeps_its_queue() {
     a.ready = false;
     a.active = None;
     s.state.tickets[0].status = "queued".into();
+    fs::remove_file(s.home.join("agents/main-session/mailbox/ready")).unwrap();
     s.tick().unwrap();
     assert_eq!(s.state.tickets[0].status, "queued");
     assert!(s.state.reports.is_empty());
@@ -2313,6 +2314,481 @@ fn a_stopped_cook_is_reported_once_and_its_queue_waits_until_it_takes_input() {
     s.tick().unwrap();
     assert!(s.state.agents["eng"].blocked.is_none());
     assert!(mailbox.join("t1.json").exists());
+}
+/// After a login change Claude holds a cook on its account dialog, then its usage-limit menu, while
+/// its turn still looks busy; a ticket submitted meanwhile can't reach the prompt.
+#[test]
+fn a_cook_held_by_a_claude_dialog_shows_blocked_and_its_queue_waits_until_it_closes() {
+    let (_home, mut s) = active();
+    let mailbox = idle_with_queued_ticket(&mut s);
+    fs::write(mailbox.join("dialog"), "1000").unwrap();
+    s.tick().unwrap();
+    assert!(!mailbox.join("t1.json").exists());
+    let status = s.command(&request(json!({"op":"status"}))).unwrap();
+    assert_eq!(status["agents"][0]["state"], "blocked", "{status}");
+    // A turn ending clears the block, and the next poll restores it without a second report.
+    s.state.agents.get_mut("eng").unwrap().blocked = None;
+    s.tick().unwrap();
+    assert!(!mailbox.join("t1.json").exists());
+    assert_eq!(s.state.reports.len(), 1);
+    let (outcome, text) = (&s.state.reports[0].outcome, &s.state.reports[0].text);
+    assert!(
+        outcome == "blocked"
+            && text.contains("kitchen peek eng")
+            && text.contains("before pressing any key"),
+        "{text}"
+    );
+    fs::remove_file(mailbox.join("dialog")).unwrap();
+    s.tick().unwrap();
+    s.tick().unwrap();
+    assert!(s.state.agents["eng"].blocked.is_none());
+    assert!(mailbox.join("t1.json").exists());
+    // A later dialog is a new hold, reported again.
+    fs::write(mailbox.join("dialog"), "2000").unwrap();
+    s.tick().unwrap();
+    assert_eq!(s.state.reports.len(), 2);
+}
+/// A ticket held behind a dialog is older than the two minutes that make a stall, so the poll
+/// between the dialog closing and the mod's next step reported a stall that wasn't one.
+#[test]
+fn time_behind_a_dialog_does_not_count_as_a_stall_or_a_lost_claim() {
+    for held in ["t1.json", "t1.claimed"] {
+        let (_home, mut s) = active();
+        let mailbox = idle_with_queued_ticket(&mut s);
+        s.tick().unwrap();
+        fs::write(mailbox.join("dialog"), "1000").unwrap();
+        if held == "t1.claimed" {
+            fs::rename(mailbox.join("t1.json"), mailbox.join(held)).unwrap();
+        }
+        s.tick().unwrap();
+        backdate(&mailbox.join(held), 300);
+        s.tick().unwrap();
+        assert_eq!(s.state.agents["eng"].blocked.as_ref().unwrap().id, "dialog");
+        fs::remove_file(mailbox.join("dialog")).unwrap();
+        s.tick().unwrap();
+        s.tick().unwrap();
+        assert_eq!(blocked_kind(&mut s), Value::Null, "{held}");
+        assert_eq!(s.state.reports.len(), 1, "{held}");
+        // From here it has two minutes again.
+        backdate(&mailbox.join(held), 121);
+        s.tick().unwrap();
+        assert_ne!(blocked_kind(&mut s), Value::Null, "{held}");
+    }
+}
+/// A permission prompt in eng's running turn, as Claude's hook reports it.
+fn ask_permission(s: &mut Supervisor) {
+    s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"PermissionRequest","prompt_id":"p1","message":"Bash"}}), "permission");
+}
+fn blocked_id(s: &Supervisor) -> Option<&str> {
+    let blocked = s.state.agents["eng"].blocked.as_ref();
+    blocked.map(|b| b.id.as_str())
+}
+/// Kitchen isn't told when a permission prompt is answered, so its block outlives the answer and
+/// hid a dialog that opened later in the same turn: nobody was told what really held the cook.
+#[test]
+fn a_dialog_takes_over_from_a_permission_prompt_which_shows_again_once_it_closes() {
+    let (_home, mut s) = active();
+    let mailbox = s.home.join("agents/main-session/mailbox");
+    fs::create_dir_all(&mailbox).unwrap();
+    ask_permission(&mut s);
+    let asked = s.state.agents["eng"].blocked.clone().unwrap();
+    fs::write(mailbox.join("dialog"), "1000").unwrap();
+    s.tick().unwrap();
+    assert_eq!(blocked_id(&s), Some("dialog"));
+    assert_eq!(s.state.reports.len(), 2);
+    assert!(s.state.reports[1].text.contains("before pressing any key"));
+    // Read back from disk, as after a supervisor restart, the prompt behind it is still known.
+    let saved = fs::read(s.home.join("state.json")).unwrap();
+    s.state = serde_json::from_slice(&saved).unwrap();
+    // It may still wait for an answer, so the cook must not read as busy.
+    fs::remove_file(mailbox.join("dialog")).unwrap();
+    s.tick().unwrap();
+    let back = s.state.agents["eng"].blocked.clone().unwrap();
+    assert_eq!((back.reason, back.since), (asked.reason, asked.since));
+    assert_eq!(s.state.reports.len(), 2);
+    s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"Stop","prompt_id":"p1","last_assistant_message":"finished"}}), "end");
+    s.tick().unwrap();
+    assert_eq!(blocked_id(&s), None);
+}
+/// The mod takes a dialog's marker away up to a second after it closes, so a prompt that follows
+/// at once arrives while the dialog still shows. It was dropped, and the cook then read as busy.
+#[test]
+fn a_permission_prompt_during_a_dialog_is_reported_and_shows_once_the_dialog_closes() {
+    let (_home, mut s) = active();
+    let mailbox = s.home.join("agents/main-session/mailbox");
+    fs::create_dir_all(&mailbox).unwrap();
+    fs::write(mailbox.join("dialog"), "1000").unwrap();
+    s.tick().unwrap();
+    // Claude raises a hook and a notification for the one prompt.
+    ask_permission(&mut s);
+    ask_permission(&mut s);
+    s.tick().unwrap();
+    assert_eq!(blocked_id(&s), Some("dialog"));
+    assert_eq!(s.state.reports.len(), 2);
+    assert!(s.state.reports[1].text.contains("needs approval"));
+    fs::remove_file(mailbox.join("dialog")).unwrap();
+    s.tick().unwrap();
+    assert_eq!(blocked_id(&s), Some("p1"));
+    assert_eq!(s.state.reports.len(), 2);
+}
+/// A prompt the turn has outlived must not come back with the dialog's close.
+#[test]
+fn a_permission_prompt_behind_a_dialog_ends_with_its_turn() {
+    let (_home, mut s) = active();
+    let mailbox = s.home.join("agents/main-session/mailbox");
+    fs::create_dir_all(&mailbox).unwrap();
+    ask_permission(&mut s);
+    fs::write(mailbox.join("dialog"), "1000").unwrap();
+    s.tick().unwrap();
+    s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"Stop","prompt_id":"p1","last_assistant_message":"finished"}}), "end");
+    s.tick().unwrap();
+    assert_eq!(blocked_id(&s), Some("dialog"));
+    fs::remove_file(mailbox.join("dialog")).unwrap();
+    s.tick().unwrap();
+    assert_eq!(blocked_id(&s), None);
+}
+/// A Stop's report says to type at the cook and press Enter, which could answer a dialog, so the
+/// dialog shows while both hold the cook. Ticket t1 goes out only once both have ended.
+#[test]
+fn a_dialog_shows_over_a_stop_and_the_queue_waits_until_both_end() {
+    for (first, second) in [("stopped", "dialog"), ("dialog", "stopped")] {
+        for ends_first in ["stopped", "dialog"] {
+            let case = format!("{first} first, {ends_first} ends first");
+            let (_home, mut s) = active();
+            let mailbox = idle_with_queued_ticket(&mut s);
+            fs::write(mailbox.join(first), "1000").unwrap();
+            s.tick().unwrap();
+            assert_eq!(blocked_id(&s), Some(first), "{case}");
+            fs::write(mailbox.join(second), "2000").unwrap();
+            s.tick().unwrap();
+            assert_eq!(blocked_id(&s), Some("dialog"), "{case}");
+            // While the dialog is open nobody is newly told to type and press Enter.
+            let told = if first == "stopped" { 2 } else { 1 };
+            assert_eq!(s.state.reports.len(), told, "{case}");
+            fs::remove_file(mailbox.join(ends_first)).unwrap();
+            s.tick().unwrap();
+            let last = if ends_first == "stopped" {
+                "dialog"
+            } else {
+                "stopped"
+            };
+            assert_eq!(blocked_id(&s), Some(last), "{case}");
+            assert!(!mailbox.join("t1.json").exists(), "{case}");
+            // Each hold is reported once; a Stop that ended behind the dialog needs no report.
+            let told = if (first, ends_first) == ("dialog", "stopped") {
+                1
+            } else {
+                2
+            };
+            assert_eq!(s.state.reports.len(), told, "{case}");
+            fs::remove_file(mailbox.join(last)).unwrap();
+            s.tick().unwrap();
+            assert_eq!(blocked_id(&s), None, "{case}");
+            assert!(mailbox.join("t1.json").exists(), "{case}");
+        }
+    }
+}
+/// The supervisor polls many times a second and saves the whole state whenever a poll has news.
+#[test]
+fn a_dialog_with_another_block_behind_it_is_not_saved_again_on_every_poll() {
+    for behind in ["stopped", "permission"] {
+        let (_home, mut s) = active();
+        let mailbox = s.home.join("agents/main-session/mailbox");
+        fs::create_dir_all(&mailbox).unwrap();
+        if behind == "stopped" {
+            fs::write(mailbox.join("stopped"), "1000").unwrap();
+        } else {
+            ask_permission(&mut s);
+        }
+        s.tick().unwrap();
+        fs::write(mailbox.join("dialog"), "2000").unwrap();
+        s.tick().unwrap();
+        let saved = s.home.join("state.json");
+        fs::remove_file(&saved).unwrap();
+        s.tick().unwrap();
+        assert!(!saved.exists(), "{behind}");
+    }
+}
+/// A ticket with no outcome for two minutes blocks its cook; a dialog that opens after that is
+/// what someone must answer, and once it closes the ticket has its two minutes again.
+#[test]
+fn a_dialog_takes_over_from_an_unconfirmed_ticket() {
+    let (_home, mut s, mailbox) = claimed_ticket("eng");
+    backdate(&mailbox.join("t1.claimed"), 121);
+    s.tick().unwrap();
+    assert_eq!(blocked_kind(&mut s), "unconfirmed");
+    fs::write(mailbox.join("dialog"), "1000").unwrap();
+    s.tick().unwrap();
+    assert_eq!(blocked_id(&s), Some("dialog"));
+    fs::remove_file(mailbox.join("dialog")).unwrap();
+    s.tick().unwrap();
+    assert_eq!(blocked_id(&s), None);
+    backdate(&mailbox.join("t1.claimed"), 121);
+    s.tick().unwrap();
+    assert_eq!(blocked_kind(&mut s), "unconfirmed");
+}
+/// A stall is reported as a cook to restart; a dialog in front of it is what someone must answer.
+#[test]
+fn a_dialog_during_a_stall_takes_over_until_it_closes() {
+    let (_home, mut s, mailbox) = stalled();
+    fs::write(mailbox.join("dialog"), "1000").unwrap();
+    s.tick().unwrap();
+    assert_eq!(s.state.agents["eng"].blocked.as_ref().unwrap().id, "dialog");
+    assert_eq!(s.state.reports.len(), 2);
+}
+fn reports_saying(s: &Supervisor, words: &str) -> usize {
+    let reports = s.state.reports.iter();
+    reports.filter(|r| r.text.contains(words)).count()
+}
+/// A cook held by the usage-limit menu is one the sous moves to another account. When the move
+/// failed behind that dialog, or behind any other block, nobody was told, and the cook later read
+/// as free on its old account.
+#[test]
+fn a_restart_that_fails_is_reported_and_shown_whatever_already_blocks_the_cook() {
+    for before in ["dialog", "stopped", "startup"] {
+        for failure in [
+            "logged out",
+            "transcript is missing",
+            "no longer exists",
+            "did not exit",
+        ] {
+            let case = format!("{failure} behind {before}");
+            let (_home, mut s, pid) = slow_relaunch(if failure == "logged out" {
+                || Err(anyhow::anyhow!("logged out"))
+            } else {
+                || Ok(())
+            });
+            let mailbox = s.home.join("agents/main-session/mailbox");
+            fs::create_dir_all(&mailbox).unwrap();
+            if before == "startup" {
+                // An earlier restart that failed.
+                let why = "an earlier failure".into();
+                s.state
+                    .block("eng", BlockKind::Startup, "startup".into(), why);
+            } else {
+                fs::write(mailbox.join(before), "1000").unwrap();
+            }
+            s.drain_events().unwrap();
+            assert_eq!(blocked_id(&s), Some(before), "{case}");
+            let a = s.state.agents.get_mut("eng").unwrap();
+            (a.account, a.moving) = (None, true);
+            if failure == "transcript is missing" {
+                a.transcript = None;
+            }
+            if failure == "no longer exists" {
+                fs::remove_dir(&a.cwd).unwrap();
+                // Looked for again on every tick, but told once.
+                relaunch(&mut s);
+            }
+            relaunch(&mut s);
+            if failure == "did not exit" {
+                let waiting = s.relaunch.as_mut().expect("waits for its old Claude");
+                waiting.since -= Duration::from_secs(13);
+                relaunch(&mut s);
+            }
+            platform::kill(pid);
+            // The dialog or Stop still holds the cook, and must not hide the failure again.
+            s.drain_events().unwrap();
+            s.drain_events().unwrap();
+            assert_eq!(blocked_kind(&mut s), "startup", "{case}");
+            let status = s.command(&request(json!({"op":"status"}))).unwrap();
+            let reason = status["agents"][0]["blocked"]["reason"].as_str().unwrap();
+            assert!(reason.contains(failure), "{case}: {reason}");
+            assert_eq!(reports_saying(&s, failure), 1, "{case}");
+            if before != "startup" {
+                // Nor may its end make the cook read as free.
+                fs::remove_file(mailbox.join(before)).unwrap();
+                s.drain_events().unwrap();
+                assert_eq!(blocked_kind(&mut s), "startup", "{case}");
+            }
+        }
+    }
+}
+/// Claude tells kitchen when its session ends, and a ticket held behind a dialog or a Stop was never
+/// posted to it. The exit then went unreported: the queue still seemed to wait for the dialog.
+#[test]
+fn a_cook_that_exits_while_its_queue_is_held_is_reported_once() {
+    // The last closes its dialog in the moment it exits, as quitting from one may.
+    for (hold, closes) in [("dialog", false), ("stopped", false), ("dialog", true)] {
+        let (_home, mut s) = active();
+        let mailbox = idle_with_queued_ticket(&mut s);
+        let mut claude = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let process = platform::Process::capture(claude.id()).unwrap();
+        s.state.agents.get_mut("eng").unwrap().handle = Handle::Terminal(process);
+        fs::write(mailbox.join(hold), "1000").unwrap();
+        s.tick().unwrap();
+        assert_eq!(reports_saying(&s, "Claude exited"), 0, "{hold}");
+        claude.kill().unwrap();
+        claude.wait().unwrap();
+        if closes {
+            fs::remove_file(mailbox.join(hold)).unwrap();
+        }
+        s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"SessionEnd"}}), "end");
+        for _check in 0..3 {
+            s.last_liveness = None;
+            s.tick().unwrap();
+        }
+        assert_eq!(reports_saying(&s, "1 queued ticket(s) wait"), 1, "{hold}");
+        assert_eq!(blocked_id(&s), None, "{hold}");
+        assert_eq!(s.state.tickets[0].status, "queued", "{hold}");
+        // Nothing is left to save on later checks.
+        let saved = s.home.join("state.json");
+        fs::remove_file(&saved).unwrap();
+        s.last_liveness = None;
+        s.tick().unwrap();
+        assert!(!saved.exists(), "{hold}");
+    }
+}
+/// A move stops the cook's Claude itself and starts it again, so that exit is no news.
+#[test]
+fn a_cook_kitchen_is_restarting_is_not_reported_as_exited() {
+    let (_home, mut s, pid) = slow_relaunch(|| Ok(()));
+    let mailbox = s.home.join("agents/main-session/mailbox");
+    fs::create_dir_all(&mailbox).unwrap();
+    fs::write(mailbox.join("ready"), "test").unwrap();
+    s.state.tickets[0].status = "queued".into();
+    s.state.agents.get_mut("eng").unwrap().moving = true;
+    relaunch(&mut s);
+    // Gone by the time of the liveness check, just after the relaunch saw it still running.
+    let running = platform::Process::capture(std::process::id()).unwrap();
+    s.relaunch.as_mut().unwrap().process = Some(running);
+    let mut gone = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let process = platform::Process::capture(gone.id()).unwrap();
+    s.state.agents.get_mut("eng").unwrap().handle = Handle::Terminal(process);
+    gone.kill().unwrap();
+    gone.wait().unwrap();
+    s.last_liveness = None;
+    s.tick().unwrap();
+    assert!(s.relaunch.is_some());
+    assert_eq!(reports_saying(&s, "Claude exited"), 0);
+    assert!(mailbox.exists());
+    platform::kill(pid);
+}
+/// Behind a failed restart a dialog waits its turn, since the failure is what someone must act on;
+/// it is reported once that is dealt with.
+#[test]
+fn a_dialog_that_opens_after_a_failed_restart_is_reported_once_the_cook_is_released() {
+    let (_home, mut s) = active();
+    let mailbox = idle_with_queued_ticket(&mut s);
+    let why = "the restart failed".into();
+    s.state
+        .block("eng", BlockKind::Startup, "startup".into(), why);
+    fs::write(mailbox.join("dialog"), "1000").unwrap();
+    s.tick().unwrap();
+    assert_eq!(blocked_kind(&mut s), "startup");
+    s.command(&request(json!({"op":"release","name":"eng"})))
+        .unwrap();
+    s.tick().unwrap();
+    assert_eq!(blocked_id(&s), Some("dialog"));
+    assert_eq!(reports_saying(&s, "held by a Claude dialog"), 1);
+    assert!(!mailbox.join("t1.json").exists());
+}
+/// A background task's turn runs while a Stop still holds the queue, a turn from before kitchen's
+/// update runs behind a startup block, and someone may type at a cook whose ticket had no outcome.
+/// A permission prompt in such a turn was dropped, so the turn waited with nobody told.
+#[test]
+fn a_permission_prompt_takes_over_from_any_other_block_and_that_returns_after_the_turn() {
+    for before in ["stopped", "startup", "unconfirmed"] {
+        let (_home, mut s, mailbox) = claimed_ticket("eng");
+        match before {
+            "stopped" => fs::write(mailbox.join("stopped"), "1000").unwrap(),
+            "unconfirmed" => backdate(&mailbox.join("t1.claimed"), 121),
+            _ => {}
+        }
+        typed(&mut s, "UserPromptSubmit");
+        if before == "startup" {
+            let why = "still in a turn it began before the update".into();
+            s.state
+                .block("eng", BlockKind::Startup, "startup".into(), why);
+        }
+        s.tick().unwrap();
+        assert_eq!(blocked_kind(&mut s), before);
+        for _hook_and_notification in 0..2 {
+            typed(&mut s, "PermissionRequest");
+        }
+        s.tick().unwrap();
+        assert_eq!(blocked_kind(&mut s), "approval", "{before}");
+        assert_eq!(reports_saying(&s, "needs approval"), 1, "{before}");
+        typed(&mut s, "Stop");
+        s.tick().unwrap();
+        let after = blocked_kind(&mut s);
+        if before == "startup" {
+            assert_eq!(after, Value::Null);
+        } else {
+            assert_eq!(after, before);
+        }
+    }
+}
+/// A Stop behind another block is reported at once, and the state isn't saved again on every poll
+/// while it stays there.
+#[test]
+fn a_stop_behind_another_block_is_reported_once_and_shows_when_that_ends() {
+    for before in ["approval", "startup", "unconfirmed"] {
+        let (_home, mut s, mailbox) = claimed_ticket("eng");
+        typed(&mut s, "UserPromptSubmit");
+        match before {
+            "approval" => typed(&mut s, "PermissionRequest"),
+            "unconfirmed" => backdate(&mailbox.join("t1.claimed"), 121),
+            _ => {
+                let why = "the restart failed".into();
+                s.state
+                    .block("eng", BlockKind::Startup, "startup".into(), why);
+            }
+        }
+        s.tick().unwrap();
+        assert_eq!(blocked_kind(&mut s), before);
+        fs::write(mailbox.join("stopped"), "1000").unwrap();
+        s.tick().unwrap();
+        assert_eq!(blocked_kind(&mut s), before);
+        assert_eq!(reports_saying(&s, "was stopped (Esc"), 1, "{before}");
+        let saved = s.home.join("state.json");
+        fs::remove_file(&saved).unwrap();
+        s.tick().unwrap();
+        assert!(!saved.exists(), "{before}");
+        typed(&mut s, "Stop");
+        s.tick().unwrap();
+        assert_eq!(blocked_kind(&mut s), "stopped", "{before}");
+        assert_eq!(reports_saying(&s, "was stopped (Esc"), 1, "{before}");
+    }
+}
+/// A ticket's two minutes can run out behind another block; it is reported once that ends.
+#[test]
+fn a_stall_or_a_lost_outcome_behind_a_stop_or_a_permission_prompt_is_reported_after_it() {
+    for (held, kind) in [("t1.json", "unclaimed"), ("t1.claimed", "unconfirmed")] {
+        for before in ["stopped", "approval"] {
+            let case = format!("{kind} behind {before}");
+            let (_home, mut s, mailbox) = claimed_ticket("eng");
+            if held == "t1.json" {
+                fs::rename(mailbox.join("t1.claimed"), mailbox.join(held)).unwrap();
+            }
+            if before == "stopped" {
+                fs::write(mailbox.join("stopped"), "1000").unwrap();
+            } else {
+                typed(&mut s, "UserPromptSubmit");
+                typed(&mut s, "PermissionRequest");
+            }
+            s.tick().unwrap();
+            backdate(&mailbox.join(held), 121);
+            s.tick().unwrap();
+            assert_eq!(blocked_kind(&mut s), before, "{case}");
+            assert_eq!(s.state.reports.len(), 1, "{case}");
+            if before == "stopped" {
+                fs::remove_file(mailbox.join("stopped")).unwrap();
+            } else {
+                typed(&mut s, "Stop");
+            }
+            s.tick().unwrap();
+            s.tick().unwrap();
+            assert_eq!(blocked_kind(&mut s), kind, "{case}");
+            assert_eq!(reports_saying(&s, "two minutes"), 1, "{case}");
+        }
+    }
 }
 #[test]
 fn a_move_whose_relaunch_fails_still_owes_its_transcript_copy() {
