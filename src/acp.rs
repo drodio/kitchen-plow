@@ -57,7 +57,8 @@ pub enum Event {
 
 pub struct Client {
     child: Child,
-    reaped: bool,
+    /// Once the agent is reaped, when to stop waiting for its last output.
+    drained: Option<Instant>,
     stdin: ChildStdin,
     incoming: Receiver<Value>,
     /// Events met while waiting for a response, for the next `poll`.
@@ -75,7 +76,7 @@ pub struct Client {
 impl Client {
     /// Start `command` with its stdin and stdout piped to the client. Its arguments, working
     /// folder, environment and stderr are the caller's to set. The agent leads its own process
-    /// group, so whatever it starts ends with it.
+    /// group, so what it starts in that group ends with it.
     pub fn spawn(mut command: Command, permission: Permission) -> Result<Client> {
         use std::os::unix::process::CommandExt;
         let mut child = command
@@ -107,7 +108,7 @@ impl Client {
         });
         Ok(Client {
             child,
-            reaped: false,
+            drained: None,
             stdin,
             incoming,
             held: VecDeque::new(),
@@ -231,9 +232,9 @@ impl Client {
 
     /// End the agent process and everything in its group.
     pub fn kill(&mut self) {
-        if !self.reaped {
-            self.reaped = true;
+        if self.drained.is_none() {
             let _ = crate::platform::kill_group(&mut self.child);
+            self.drained = Some(Instant::now() + LAST_OUTPUT);
         }
     }
 
@@ -242,16 +243,19 @@ impl Client {
     fn receive(&mut self, wait: Duration) -> Result<Value, RecvTimeoutError> {
         let deadline = Instant::now() + wait;
         loop {
-            if !self.reaped && crate::platform::exited(&self.child) {
+            if self.drained.is_none() && crate::platform::exited(&self.child) {
                 self.kill();
             }
-            if self.reaped {
-                return self
-                    .incoming
-                    .recv_timeout(LAST_OUTPUT)
-                    .map_err(|_| RecvTimeoutError::Disconnected);
-            }
             let left = deadline.saturating_duration_since(Instant::now());
+            if let Some(drained) = self.drained {
+                let draining = drained.saturating_duration_since(Instant::now());
+                return match self.incoming.recv_timeout(left.min(draining)) {
+                    Err(RecvTimeoutError::Timeout) if draining <= left => {
+                        Err(RecvTimeoutError::Disconnected)
+                    }
+                    other => other,
+                };
+            }
             match self.incoming.recv_timeout(left.min(EXIT_CHECK)) {
                 Err(RecvTimeoutError::Timeout) if left > EXIT_CHECK => {}
                 other => return other,
@@ -666,6 +670,13 @@ mod tests {
             let lost = f.client.prompt(&session, input).unwrap();
             // What it said before it exited still counts.
             wait_for_exit(&f.client);
+            let started = Instant::now();
+            let early = f.client.poll(Duration::ZERO);
+            f.client.held.extend(early);
+            assert!(
+                started.elapsed() < LAST_OUTPUT / 2,
+                "a zero wait doesn't wait"
+            );
             let events = until(&mut f.client, |e| *e == Event::Closed);
             assert!(
                 matches!(&events[..], [said, Event::Failed { prompt, .. }, Event::Closed]
@@ -823,6 +834,7 @@ mod tests {
         let Event::Text { text, .. } = &events[0] else {
             panic!("{events:?}")
         };
+        assert!(std::env::var_os("HOME").is_some());
         assert!(!text.split(' ').any(|name| name == "HOME"), "{text}");
     }
 
