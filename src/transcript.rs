@@ -4,6 +4,7 @@
 //! reach hundreds of megabytes, so the command reads them itself.
 use crate::session::Backend;
 use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -37,48 +38,97 @@ struct Turn {
 }
 
 /// The turns after `since`, and the cursor to pass next time. Without `since` there are none, only
-/// the cursor for now. A cursor from an earlier conversation reads the current one from its start.
+/// the cursor for now. A cursor from another conversation reads the current one from its start, but
+/// for what was said before the first read: that can be an older conversation put back.
 pub fn read(source: &Source, since: Option<&str>) -> Result<Value> {
     match source.backend {
         Backend::Agy => bail!("UNSUPPORTED: kitchen can't read an agy cook's conversation"),
         Backend::Hermes => bail!("UNSUPPORTED: kitchen can't read a Hermes cook's conversation"),
         Backend::Claude | Backend::Codex => {}
     }
-    let since = since.map(parse_cursor).transpose()?;
+    let now = Utc::now().timestamp_millis();
+    let since = since.map(Cursor::parse).transpose()?;
     let answer = |turns: Vec<Turn>, cursor: Option<String>, more: bool| json!({"agent": source.agent, "turns": turns, "cursor": cursor, "more": more});
     // Nothing is saved until the first turn. The cursor given still stands.
-    let kept = since.map(|(session, offset)| format!("{session}:{offset}"));
+    let kept = since.as_ref().map(Cursor::to_string);
+    let begin = |session: &str| {
+        let first = Some(now);
+        Cursor {
+            session,
+            first,
+            offset: 0,
+        }
+        .to_string()
+    };
     let Some(session) = source.session.as_deref() else {
         // No session is named `-`, so whichever starts is read from its start.
-        let start = kept.unwrap_or("-:0".into());
+        let start = kept.unwrap_or_else(|| begin("-"));
         return Ok(answer(vec![], Some(start), false));
     };
     let Some(path) = saved(source, session)? else {
         // From the start, once there is a file.
         return Ok(answer(
             vec![],
-            Some(kept.unwrap_or(format!("{session}:0"))),
+            Some(kept.unwrap_or_else(|| begin(session))),
             false,
         ));
     };
     let mut file = File::open(&path).with_context(|| path.display().to_string())?;
     let end = last_line_end(&mut file)?;
-    let start = match since {
-        None => end,
-        Some((s, _)) if s != session => 0,
+    let (first, start) = match since {
         // A file shorter than the cursor was replaced; what it holds may have been read before.
-        Some((_, offset)) => offset.min(end),
+        Some(c) if c.session == session => (c.first, c.offset.min(end)),
+        Some(Cursor {
+            first: Some(first), ..
+        }) => (Some(first), 0),
+        // The first read, or a cursor that can't say what came before it.
+        _ => (Some(now), end),
     };
-    let (turns, at, more) = turns(&mut file, source.backend, start, end)?;
-    Ok(answer(turns, Some(format!("{session}:{at}")), more))
+    let (turns, offset, more) = turns(&mut file, source.backend, start, end, first)?;
+    let cursor = Cursor {
+        session,
+        first,
+        offset,
+    };
+    Ok(answer(turns, Some(cursor.to_string()), more))
 }
 
-fn parse_cursor(cursor: &str) -> Result<(&str, u64)> {
-    cursor
-        .rsplit_once(':')
-        .and_then(|(session, offset)| Some((session, offset.parse().ok()?)))
-        .filter(|(session, _)| !session.is_empty())
-        .context("--since takes the cursor from an earlier kitchen transcript")
+/// `SESSION@FIRST:OFFSET`, or `SESSION:OFFSET` as older versions wrote it.
+struct Cursor<'a> {
+    session: &'a str,
+    /// When the first read was, in Unix milliseconds. Every later cursor carries it on.
+    first: Option<i64>,
+    offset: u64,
+}
+
+impl<'a> Cursor<'a> {
+    fn parse(cursor: &'a str) -> Result<Self> {
+        let parts = || {
+            let (session, offset) = cursor.rsplit_once(':')?;
+            let (session, first) = match session.rsplit_once('@') {
+                Some((session, first)) => (session, Some(first.parse().ok()?)),
+                None => (session, None),
+            };
+            Some(Self {
+                session,
+                first,
+                offset: offset.parse().ok()?,
+            })
+        };
+        parts()
+            .filter(|c| !c.session.is_empty())
+            .context("--since takes the cursor from an earlier kitchen transcript")
+    }
+}
+
+impl std::fmt::Display for Cursor<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}", self.session)?;
+        if let Some(first) = self.first {
+            write!(f, "@{first}")?;
+        }
+        write!(f, ":{}", self.offset)
+    }
 }
 
 fn saved(source: &Source, session: &str) -> Result<Option<PathBuf>> {
@@ -129,11 +179,14 @@ fn last_line_end(file: &mut File) -> Result<u64> {
 }
 
 /// The turns between two offsets, where reading stopped, and whether more are left before `end`.
+/// Those said before `first`, or at no readable time, are left out: each turn is checked, because
+/// Claude Code doesn't save its lines in order of time.
 fn turns(
     file: &mut File,
     backend: Backend,
     start: u64,
     end: u64,
+    first: Option<i64>,
 ) -> Result<(Vec<Turn>, u64, bool)> {
     file.seek(SeekFrom::Start(start))?;
     let mut lines = BufReader::new(file.take(end - start));
@@ -155,8 +208,11 @@ fn turns(
         };
         let Some((role, text)) = said else { continue };
         let text = text.trim().to_owned();
-        if !text.is_empty() {
-            let time = record["timestamp"].as_str().unwrap_or_default().to_owned();
+        let time = record["timestamp"].as_str().unwrap_or_default().to_owned();
+        let wanted = first.is_none_or(|first| {
+            DateTime::parse_from_rfc3339(&time).is_ok_and(|t| t.timestamp_millis() >= first)
+        });
+        if wanted && !text.is_empty() {
             turns.push(Turn { role, text, time });
         }
     }
@@ -335,6 +391,15 @@ mod tests {
         attachment["type"] = "queued_command".into();
         json!({"type":"attachment","timestamp":T,"attachment":attachment})
     }
+    /// What the agent said `seconds` from now.
+    fn said_at(text: &str, seconds: i64) -> Value {
+        let time = Utc::now() + chrono::Duration::seconds(seconds);
+        let mut r = assistant(json!([{"type":"text","text":text}]));
+        r["timestamp"] = time
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            .into();
+        r
+    }
     fn assistant(content: Value) -> Value {
         json!({"type":"assistant","timestamp":T,"message":{"role":"assistant","content":content}})
     }
@@ -495,7 +560,7 @@ mod tests {
     fn a_cursor_resumes_without_repeating_or_losing_a_turn() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s1.jsonl");
-        let one = |t: &str| assistant(json!([{"type":"text","text":t}]));
+        let one = |t: &str| said_at(t, 60);
         let source = claude_source(&path, "s1");
         // No session yet, then no file: either way the first turn isn't lost.
         let mut unstarted = claude_source(&path, "s1");
@@ -555,6 +620,59 @@ mod tests {
             (said(&rest)[0].1.as_str(), said(&rest).len(), &rest["more"]),
             ("500", 3, &json!(false))
         );
+    }
+
+    #[test]
+    fn an_older_conversation_put_back_gives_nothing_said_before_the_first_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, now) = (dir.path().join("old.jsonl"), dir.path().join("now.jsonl"));
+        // More than one answer holds of new turns, and an earlier one saved among them.
+        let mut lines = vec![said_at("HIDDEN", -120), said_at("HIDDEN", -60)];
+        lines.extend((0..MAX_TURNS + 1).map(|i| said_at(&format!("{i}"), 60)));
+        lines.insert(MAX_TURNS + 2, said_at("HIDDEN", -60));
+        let mut untimed = said_at("HIDDEN", 60);
+        untimed["timestamp"] = Value::Null;
+        lines.push(untimed);
+        append(&old, &lines);
+        append(&now, &[said_at("HIDDEN", -60)]);
+
+        let mut unstarted = claude_source(&now, "now");
+        unstarted.session = None;
+        let unsaved = claude_source(&dir.path().join("none.jsonl"), "unsaved");
+        // The first read finds no session, no saved file, or a conversation under way.
+        for source in [&unstarted, &unsaved, &claude_source(&now, "now")] {
+            let first = read(source, None).unwrap();
+            assert_eq!(said(&first), []);
+            // An answer with nothing saved yet keeps the time of the first read.
+            let mut cursor = first["cursor"].clone();
+            for source in [&unstarted, &unsaved] {
+                let next = read(source, cursor.as_str()).unwrap();
+                assert_eq!(next["cursor"], cursor);
+                cursor = next["cursor"].clone();
+            }
+            let back = claude_source(&old, "old");
+            let part = read(&back, cursor.as_str()).unwrap();
+            let rest = read(&back, part["cursor"].as_str()).unwrap();
+            assert_eq!(
+                (said(&part).len(), &part["more"]),
+                (MAX_TURNS, &json!(true))
+            );
+            assert_eq!(said(&rest), pairs(&[("assistant", "500")]));
+            assert!(!format!("{part}{rest}").contains("HIDDEN"));
+        }
+    }
+
+    #[test]
+    fn a_cursor_without_a_time_starts_over_on_another_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s2.jsonl");
+        append(&path, &[said_at("HIDDEN", -60)]);
+        let source = claude_source(&path, "s2");
+        let first = read(&source, Some("s1:0")).unwrap();
+        assert_eq!((said(&first), &first["more"]), (vec![], &json!(false)));
+        append(&path, &[said_at("next", 60)]);
+        let next = read(&source, first["cursor"].as_str()).unwrap();
+        assert_eq!(said(&next), pairs(&[("assistant", "next")]));
     }
 
     #[test]
