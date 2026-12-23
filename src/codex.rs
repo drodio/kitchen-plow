@@ -7,10 +7,10 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     env,
     io::ErrorKind,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
 };
@@ -27,6 +27,7 @@ impl std::fmt::Display for Refusal {
 impl std::error::Error for Refusal {}
 
 pub struct Client {
+    home: PathBuf,
     socket: platform::CodexSocket,
     sequence: u64,
     events: VecDeque<Value>,
@@ -35,14 +36,18 @@ pub struct Client {
     current: HashSet<String>,
 }
 impl Client {
-    pub fn connect() -> Result<Self> {
-        let path = codex_home()?.join("app-server-control/app-server-control.sock");
+    pub fn connect(home: &Path, named: bool) -> Result<Self> {
+        let path = home.join("app-server-control/app-server-control.sock");
         #[cfg(feature = "test-host")]
-        let path = env::var_os("KITCHEN_TEST_CODEX_SOCKET")
-            .map(std::path::PathBuf::from)
-            .unwrap_or(path);
+        let path = if named {
+            path
+        } else {
+            env::var_os("KITCHEN_TEST_CODEX_SOCKET")
+                .map(PathBuf::from)
+                .unwrap_or(path)
+        };
         if !path.exists() {
-            let mut start = Command::new("codex");
+            let mut start = command(home, named);
             // The daemon serves every kitchen, so it takes no supervisor's kitchen either.
             for name in session::inherited_vars() {
                 start.env_remove(name);
@@ -53,18 +58,20 @@ impl Client {
                 .output()
                 .context("Codex is not installed; install it and sign in first")?;
             if !output.status.success() {
+                // Its output may quote the account's configuration, so name the command instead.
                 bail!(
-                    "cannot start Codex's shared daemon: {}",
-                    String::from_utf8_lossy(&output.stderr)
+                    "cannot start Codex's app-server daemon ({}); to see why, run: CODEX_HOME='{}' codex app-server daemon start",
+                    output.status,
+                    home.display()
                 );
             }
         }
-        Self::connect_at(&path)
+        Self::connect_at(&path, home)
             .with_context(|| format!("could not connect to Codex at {}", path.display()))
     }
-    fn connect_at(path: &Path) -> Result<Self> {
+    fn connect_at(path: &Path, home: &Path) -> Result<Self> {
         loop {
-            match Self::connect_once(path) {
+            match Self::connect_once(path, home) {
                 Err(error)
                     if error.chain().any(|cause| {
                         cause
@@ -78,8 +85,9 @@ impl Client {
             }
         }
     }
-    fn connect_once(path: &Path) -> Result<Self> {
+    fn connect_once(path: &Path, home: &Path) -> Result<Self> {
         let mut client = Self {
+            home: home.to_path_buf(),
             socket: platform::codex_socket(path)?,
             sequence: 0,
             events: VecDeque::new(),
@@ -246,7 +254,7 @@ impl Client {
         let mut params = json!({
             "threadId": agent.session,
             "excludeTurns": true,
-            "config": environment(home, agent)?,
+            "config": environment(home, agent, &self.home)?,
         });
         // A thread the server reloads would otherwise take the user's defaults for turns typed
         // in its window.
@@ -336,12 +344,14 @@ fn turn_access(
         ],
     }
 }
-pub fn check_login() -> Result<()> {
+fn check_login(home: &Path, named: bool) -> Result<()> {
     #[cfg(feature = "test-host")]
-    if env::var_os("KITCHEN_TEST_CODEX_SOCKET").is_some() {
+    if env::var_os("KITCHEN_TEST_CODEX_SOCKET").is_some()
+        && env::var_os("KITCHEN_TEST_CODEX_BIN").is_none()
+    {
         return Ok(());
     }
-    let output = Command::new("codex")
+    let output = command(home, named)
         .args(["login", "status"])
         .output()
         .context("Codex is not installed; install it and sign in first")?;
@@ -350,12 +360,13 @@ pub fn check_login() -> Result<()> {
     }
     Ok(())
 }
-pub fn environment(home: &Path, agent: &Agent) -> Result<Value> {
+fn environment(home: &Path, agent: &Agent, directory: &Path) -> Result<Value> {
     let vars = session::environment(home, &agent.name, &agent.execution)?;
     let mut vars: std::collections::BTreeMap<_, _> = vars
         .into_iter()
         .filter(|(k, _)| !k.starts_with("KITCHEN_TEST_"))
         .collect();
+    vars.extend(home_vars(agent, directory)?);
     let path = Command::new("bash")
         .args(["-lc", "printf %s \"$PATH\""])
         .output()?;
@@ -377,18 +388,18 @@ pub fn environment(home: &Path, agent: &Agent) -> Result<Value> {
         &mut config,
         json!({
             "shell_environment_policy.set": vars,
-            "shell_environment_policy.exclude": ["REX_*", "OSC7577_*", "TERM_PROGRAM*"],
+            "shell_environment_policy.exclude": if agent.account.is_some() { vec!["REX_*", "OSC7577_*", "TERM_PROGRAM*", "OPENAI_*", "CODEX_*"] } else { vec!["REX_*", "OSC7577_*", "TERM_PROGRAM*"] },
         }),
     );
     Ok(config)
 }
 /// The cooks.codex block of the kitchen.json files as thread config, read once at hire.
-fn overlay(home: &Path) -> Result<Value> {
+fn overlay(home: &Path, directory: &Path) -> Result<Value> {
     let overlay = crate::kitchen_json::read(home)?.cooks.codex;
     // A server may come from either file.
     let (global, folder) = crate::kitchen_json::paths(home)?;
     let files = format!("{} or {}", folder.display(), global.display());
-    let user: toml::Table = std::fs::read_to_string(codex_home()?.join("config.toml"))
+    let user: toml::Table = std::fs::read_to_string(directory.join("config.toml"))
         .ok()
         .and_then(|text| text.parse().ok())
         .unwrap_or_default();
@@ -415,18 +426,66 @@ fn overlay(home: &Path) -> Result<Value> {
     Ok(config)
 }
 fn codex_home() -> Result<std::path::PathBuf> {
-    Ok(match env::var_os("CODEX_HOME") {
+    let path: PathBuf = match env::var_os("CODEX_HOME") {
         Some(home) => home.into(),
         None => {
             std::path::PathBuf::from(env::var_os("HOME").context("HOME is not set")?).join(".codex")
         }
-    })
+    };
+    let path = if path.is_absolute() {
+        path
+    } else {
+        env::current_dir()?.join(path)
+    };
+    Ok(std::fs::canonicalize(&path).unwrap_or(path))
 }
-fn launch(home: &Path, agent: &Agent) -> Result<Launch> {
+
+/// The folder an agent's Codex saves its conversations in.
+pub fn home_of(home: &Path, agent: &Agent) -> Result<PathBuf> {
+    match &agent.account {
+        Some(name) => crate::kitchen_json::read(home)?.codex_home(name),
+        None => codex_home(),
+    }
+}
+
+/// The login folder an agent runs with. A named account's agent is also told the default one, so a
+/// kitchen it opens keeps that as its own default.
+fn home_vars(agent: &Agent, directory: &Path) -> Result<Vec<(String, String)>> {
+    let mut vars = vec![("CODEX_HOME".into(), directory.display().to_string())];
+    if agent.account.is_some() {
+        vars.push((DEFAULT_HOME.into(), codex_home()?.display().to_string()));
+    }
+    Ok(vars)
+}
+/// Set for a named account's agent; a supervisor started under one restores `CODEX_HOME` from it.
+pub const DEFAULT_HOME: &str = "KITCHEN_DEFAULT_CODEX_HOME";
+
+fn command(home: &Path, named: bool) -> Command {
+    let program = String::from("codex");
+    #[cfg(feature = "test-host")]
+    let program = env::var("KITCHEN_TEST_CODEX_BIN").unwrap_or(program);
+    let mut cmd = Command::new(program);
+    if named {
+        for (key, _) in env::vars_os() {
+            if key
+                .to_str()
+                .is_some_and(|key| key.starts_with("OPENAI_") || key.starts_with("CODEX_"))
+            {
+                cmd.env_remove(key);
+            }
+        }
+    }
+    cmd.env("CODEX_HOME", home);
+    cmd
+}
+
+fn launch(home: &Path, agent: &Agent, directory: &Path) -> Result<Launch> {
     std::fs::create_dir_all(home.join("agents").join(&agent.execution))?;
     let program = String::from("codex");
     #[cfg(feature = "test-host")]
     let program = env::var("KITCHEN_TEST_AGENT").unwrap_or(program);
+    let mut vars = session::environment(home, &agent.name, &agent.execution)?;
+    vars.extend(home_vars(agent, directory)?);
     Ok(Launch {
         program,
         args: vec![
@@ -434,7 +493,12 @@ fn launch(home: &Path, agent: &Agent) -> Result<Launch> {
             agent.session.clone().context("missing Codex thread id")?,
         ],
         cwd: agent.cwd.clone(),
-        env: session::environment(home, &agent.name, &agent.execution)?,
+        env: vars,
+        unset: if agent.account.is_some() {
+            vec!["OPENAI_*".into(), "CODEX_*".into()]
+        } else {
+            Vec::new()
+        },
     })
 }
 pub fn report(turn: &Value) -> (String, bool) {
@@ -470,22 +534,293 @@ pub fn finished(turn: &Value) -> Option<Lifecycle<'static>> {
     })
 }
 
+/// Each canonical CODEX_HOME owns its connection and reconnect lifecycle. Executions stay bound
+/// to their original connection so a config edit cannot redirect an in-flight turn.
 #[derive(Default)]
 pub struct Runtime {
+    accounts: BTreeMap<PathBuf, AccountRuntime>,
+    bindings: BTreeMap<String, PathBuf>,
+    /// Executions whose account folder can't be used, already reported.
+    unavailable: HashSet<String>,
+}
+impl Runtime {
+    fn for_agent(&mut self, home: &Path, agent: &Agent) -> Result<&mut AccountRuntime> {
+        let directory = match self.bindings.get(&agent.execution) {
+            Some(path) => path.clone(),
+            None => {
+                let path = match &agent.account {
+                    Some(name) => {
+                        let path = crate::kitchen_json::read(home)?.codex_home(name)?;
+                        // A default daemon may inherit its terminal's API-key login. A named
+                        // profile must never share that daemon and depend on which cook came first.
+                        if path == codex_home()? {
+                            bail!(
+                                "Codex account {name} uses the default CODEX_HOME; hire without --account or choose a separate login folder"
+                            );
+                        }
+                        path
+                    }
+                    None => codex_home()?,
+                };
+                self.bindings.insert(agent.execution.clone(), path.clone());
+                path
+            }
+        };
+        Ok(self
+            .accounts
+            .entry(directory.clone())
+            .or_insert_with(|| AccountRuntime {
+                directory,
+                named: agent.account.is_some(),
+                ..Default::default()
+            }))
+    }
+    fn existing(&mut self, agent: &Agent) -> Result<&mut AccountRuntime> {
+        let directory = self.bindings.get(&agent.execution).cloned().or_else(|| {
+            if agent.account.is_none() {
+                codex_home().ok()
+            } else {
+                None
+            }
+        });
+        directory
+            .and_then(|dir| self.accounts.get_mut(&dir))
+            .context("Codex account connection unavailable; try again after reconnect")
+    }
+    fn group(&self, state: &State, directory: &Path) -> State {
+        State {
+            agents: state
+                .agents
+                .iter()
+                .filter(|(_, a)| {
+                    a.backend == session::Backend::Codex
+                        && self
+                            .bindings
+                            .get(&a.execution)
+                            .is_some_and(|p| p == directory)
+                })
+                .map(|(name, a)| (name.clone(), a.clone()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+    pub fn interrupt(&mut self, agent: &Agent) -> Vec<String> {
+        if agent.backend != session::Backend::Codex {
+            return Vec::new();
+        }
+        match self.existing(agent) {
+            Ok(runtime) => runtime.interrupt(agent),
+            Err(error) => vec![format!(
+                "{}: {error:#}; remote turn may still be running",
+                agent.name
+            )],
+        }
+    }
+    pub fn retire(&mut self, agent: &Agent) -> Vec<String> {
+        if agent.backend != session::Backend::Codex {
+            return Vec::new();
+        }
+        match self.existing(agent) {
+            Ok(runtime) => runtime.retire(agent),
+            Err(error) => vec![format!(
+                "{}: {error:#}; remote thread was not archived",
+                agent.name
+            )],
+        }
+    }
+    pub fn failed(&mut self, agent: &Agent, text: String) -> Lifecycle<'static> {
+        match self.existing(agent) {
+            Ok(runtime) => runtime.failed(agent, text),
+            Err(_) => Lifecycle::RecoveryFailed {
+                text,
+                interrupted: false,
+            },
+        }
+    }
+    #[cfg(test)]
+    pub fn for_test(path: &Path) -> Self {
+        let directory = codex_home().unwrap();
+        Self {
+            accounts: BTreeMap::from([(
+                directory.clone(),
+                AccountRuntime::for_test(path, directory),
+            )]),
+            ..Default::default()
+        }
+    }
+    #[cfg(test)]
+    pub fn client(&mut self) -> Result<&mut Client> {
+        self.accounts
+            .get_mut(&codex_home()?)
+            .context("missing test account")?
+            .client()
+    }
+    #[cfg(test)]
+    pub fn reconnect_for_test(&mut self, path: &Path, home: &Path, state: &State) -> Result<()> {
+        for a in state
+            .agents
+            .values()
+            .filter(|a| a.backend == session::Backend::Codex)
+        {
+            self.for_agent(home, a)?;
+        }
+        let directory = codex_home()?;
+        let group = self.group(state, &directory);
+        self.accounts
+            .get_mut(&directory)
+            .context("missing test account")?
+            .reconnect_for_test(path, home, &group)
+    }
+}
+impl Adapter for Runtime {
+    fn hire(&mut self, home: &Path, state: &State, agent: &mut Agent) -> Result<Option<Launch>> {
+        self.for_agent(home, agent)?;
+        let directory = self.bindings[&agent.execution].clone();
+        let group = self.group(state, &directory);
+        self.accounts
+            .get_mut(&directory)
+            .unwrap()
+            .hire(home, &group, agent)
+    }
+    fn bootstrap(&mut self, home: &Path, agent: &Agent) -> Result<String> {
+        self.for_agent(home, agent)?.bootstrap(home, agent)
+    }
+    fn reopen(&mut self, home: &Path, state: &State, agent: &Agent) -> Result<()> {
+        // Bind the whole saved roster before reconnecting, so only this daemon's conversations
+        // are reconciled, including peers which have not reopened their terminal UI yet.
+        for a in state
+            .agents
+            .values()
+            .filter(|a| a.backend == session::Backend::Codex)
+        {
+            let _ = self.for_agent(home, a);
+        }
+        self.for_agent(home, agent)?;
+        let directory = self.bindings[&agent.execution].clone();
+        let group = self.group(state, &directory);
+        self.accounts
+            .get_mut(&directory)
+            .unwrap()
+            .reopen(home, &group, agent)
+    }
+    fn launch(&mut self, home: &Path, agent: &Agent, resume: bool) -> Result<Launch> {
+        self.for_agent(home, agent)?.launch(home, agent, resume)
+    }
+    fn turns_outlive_ui(&self) -> bool {
+        true
+    }
+    fn accepts_tickets(&self, _: &Agent) -> bool {
+        true
+    }
+    fn deliver(&mut self, home: &Path, agent: &Agent, t: &Ticket) -> Result<Option<String>> {
+        self.for_agent(home, agent)?.deliver(home, agent, t)
+    }
+    fn poll(&mut self, home: &Path, state: &State) -> Result<Events<'static>> {
+        let mut events = Vec::new();
+        for a in state
+            .agents
+            .values()
+            .filter(|a| a.backend == session::Backend::Codex)
+        {
+            let known = self.unavailable.contains(&a.execution);
+            match self.for_agent(home, a) {
+                Ok(runtime) if known => {
+                    // Connecting makes every cook of the account ready. When another cook already
+                    // holds the connection, only this one is checked against it.
+                    let only = State {
+                        agents: BTreeMap::from([(a.name.clone(), a.clone())]),
+                        ..Default::default()
+                    };
+                    if runtime.client.is_some()
+                        && let Err(error) = runtime.reconcile(home, &only)
+                    {
+                        eprintln!("Codex reconcile {}: {error:#}", a.name);
+                    }
+                    self.unavailable.remove(&a.execution);
+                }
+                Ok(_) => {}
+                // Every event saves the state, so this is told once, not on every poll.
+                Err(_) if known => {}
+                Err(error) => {
+                    self.unavailable.insert(a.execution.clone());
+                    events.push((a.name.clone(), Lifecycle::Ready(false)));
+                    events.push((
+                        a.name.clone(),
+                        Lifecycle::Notice {
+                            // A later outage is reported again.
+                            key: format!("{}:account:{}", a.execution, crate::pause::now()),
+                            text: format!(
+                                "Codex account unavailable: {error:#}. {}'s tickets wait until it can be used again. If its window has closed by then, run kitchen open --resume.",
+                                a.name
+                            ),
+                            outcome: "warning",
+                        },
+                    ));
+                }
+            }
+        }
+        self.bindings.retain(|execution, _| {
+            state
+                .agents
+                .values()
+                .any(|a| a.backend == session::Backend::Codex && a.execution == *execution)
+        });
+        self.unavailable
+            .retain(|execution| state.agents.values().any(|a| a.execution == *execution));
+        self.accounts
+            .retain(|path, _| self.bindings.values().any(|p| p == path));
+        for directory in self.accounts.keys().cloned().collect::<Vec<_>>() {
+            let group = self.group(state, &directory);
+            let runtime = self.accounts.get_mut(&directory).unwrap();
+            match runtime.poll(home, &group) {
+                Ok(facts) => events.extend(facts),
+                Err(error) => {
+                    eprintln!("Codex account disconnected: {error:#}");
+                    runtime.client = None;
+                    events.extend(
+                        group
+                            .agents
+                            .values()
+                            .map(|a| (a.name.clone(), Lifecycle::Ready(false))),
+                    );
+                }
+            }
+        }
+        Ok(events)
+    }
+}
+
+#[derive(Default)]
+struct AccountRuntime {
+    directory: PathBuf,
+    named: bool,
     client: Option<Client>,
     last_connect: Option<Instant>,
     /// Facts found while reconnecting, held until the next poll hands them to the supervisor,
     /// each with the execution it was found for.
     pending: Vec<(String, (String, Lifecycle<'static>))>,
-}
-impl Runtime {
+    /// A test runtime talks to a mock server, so no Codex install or sign-in is needed.
     #[cfg(test)]
-    pub fn for_test(path: &Path) -> Self {
+    mocked: bool,
+}
+impl AccountRuntime {
+    #[cfg(test)]
+    pub fn for_test(path: &Path, directory: PathBuf) -> Self {
         Self {
-            client: Some(Client::connect_at(path).unwrap()),
+            client: Some(Client::connect_at(path, &directory).unwrap()),
+            directory,
+            named: false,
             last_connect: None,
             pending: Vec::new(),
+            mocked: true,
         }
+    }
+    fn check_login(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.mocked {
+            return Ok(());
+        }
+        check_login(&self.directory, self.named)
     }
 
     pub fn client(&mut self) -> Result<&mut Client> {
@@ -549,12 +884,12 @@ impl Runtime {
             return Ok(());
         }
         self.last_connect = Some(Instant::now());
-        self.client = Some(Client::connect()?);
+        self.client = Some(Client::connect(&self.directory, self.named)?);
         self.reconcile(home, state)
     }
     #[cfg(test)]
     pub fn reconnect_for_test(&mut self, path: &Path, home: &Path, state: &State) -> Result<()> {
-        self.client = Some(Client::connect_at(path)?);
+        self.client = Some(Client::connect_at(path, &self.directory)?);
         self.reconcile(home, state)
     }
     /// Checks each saved Codex conversation against the server after a (re)connect.
@@ -721,7 +1056,8 @@ impl Runtime {
                     }
                 } else {
                     Lifecycle::Notice {
-                        key: format!("codex-request:{}", event["id"]),
+                        // Each daemon numbers its own requests.
+                        key: format!("codex-request:{}:{}", self.directory.display(), event["id"]),
                         text,
                         outcome: "blocked",
                     }
@@ -772,6 +1108,7 @@ impl Runtime {
                         percent: max
                             .filter(|m| *m > 0)
                             .map(|m| (input.saturating_mul(100) / m) as f64),
+                        rate_limits: None,
                     })
                 }
                 _ => continue,
@@ -782,17 +1119,17 @@ impl Runtime {
     }
 }
 
-impl Adapter for Runtime {
+impl Adapter for AccountRuntime {
     fn hire(&mut self, home: &Path, state: &State, agent: &mut Agent) -> Result<Option<Launch>> {
         if agent.name == "sous" {
             bail!("the sous must use Claude");
         }
-        check_login()?;
+        self.check_login()?;
         if agent.overlay.is_null() {
-            agent.overlay = overlay(home)?;
+            agent.overlay = overlay(home, &self.directory)?;
         }
         self.connect(home, state)?;
-        let environment = environment(home, agent)?;
+        let environment = environment(home, agent, &self.directory)?;
         agent.session = Some(self.client()?.start_thread(agent, environment)?);
         Ok(None)
     }
@@ -815,7 +1152,7 @@ impl Adapter for Runtime {
         if resume {
             self.client()?.prepare_ui_resume(agent)?;
         }
-        launch(home, agent)
+        launch(home, agent, &self.directory)
     }
     fn turns_outlive_ui(&self) -> bool {
         true

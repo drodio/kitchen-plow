@@ -1,7 +1,9 @@
+mod acp;
 mod agy;
 mod claude;
 mod codex;
 mod context;
+mod hermes;
 mod host;
 mod kitchen_json;
 mod pause;
@@ -18,6 +20,7 @@ mod statusline;
 mod supervisor;
 #[cfg(feature = "test-host")]
 mod test_host;
+mod transcript;
 mod update;
 
 use anyhow::{Context, Result, bail};
@@ -97,9 +100,23 @@ enum Action {
         /// Reasoning effort; Claude Code maps ultra to max.
         #[arg(long)]
         effort: Option<String>,
+        /// Run a Claude or Codex cook under an account named in kitchen.json's accounts.
+        #[arg(long)]
+        account: Option<String>,
     },
     /// Stop a cook and mark its outstanding work interrupted.
     ClockOut { name: String },
+    /// Move a Claude cook to another kitchen.json account, keeping its conversation: it relaunches
+    /// there once its current turn ends (a paused cook moves at once). Without --account it moves
+    /// back to your own login.
+    Move {
+        name: String,
+        #[arg(long)]
+        account: Option<String>,
+        /// Resume the sous on the new account now, interrupting any active turn.
+        #[arg(long)]
+        cutover: bool,
+    },
     /// Queue a task for a cook or another kitchen’s sous.
     Ticket {
         name: String,
@@ -136,7 +153,7 @@ enum Action {
         /// Filter ticket and report history by ticket ID. Separate full or short IDs with commas. Requires --full.
         #[arg(long, requires = "full", value_delimiter = ',')]
         tickets: Option<Vec<String>>,
-        /// Filter ticket and report history to the tickets the current agents hold and each current agent's latest report. Requires --full.
+        /// Filter ticket and report history to the tickets the current agents hold and each current agent's latest report that isn't archived. Requires --full.
         #[arg(long, requires = "full", conflicts_with_all = ["since", "tickets"])]
         latest: bool,
     },
@@ -161,6 +178,17 @@ enum Action {
         /// Include all available scrollback.
         #[arg(long)]
         full: bool,
+    },
+    /// Show what was said to a Claude or Codex agent and what it said, as JSON turns without tool
+    /// calls or their output.
+    ///
+    /// Without --since it prints no turns, only the cursor for now: pass that to the next call.
+    /// `more: true` means further turns wait behind the new cursor.
+    Transcript {
+        name: String,
+        /// Print the turns after the cursor from an earlier `kitchen transcript` of this agent.
+        #[arg(long)]
+        since: Option<String>,
     },
     /// Press one key when the expected text is present.
     Press {
@@ -326,6 +354,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
     }
     let mut warnings = Vec::new();
     let mut extra = serde_json::Map::new();
+    let mut transcript_since = None;
     let mut stopped = None;
     let wait_for_check_in = matches!(
         cli.command,
@@ -396,6 +425,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             cwd,
             model,
             effort,
+            account,
         } => {
             kitchen_json::read(&home)?;
             if backend != session::Backend::Claude {
@@ -420,9 +450,21 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
                 cwd,
                 model,
                 effort,
+                account,
             }
         }
         Action::ClockOut { name } => Request::ClockOut { name },
+        Action::Move {
+            name,
+            account,
+            cutover,
+        } => {
+            if cutover {
+                Request::Cutover { name, account }
+            } else {
+                Request::Move { name, account }
+            }
+        }
         Action::Ticket {
             name,
             text,
@@ -506,6 +548,10 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
         },
         Action::Release { name } => Request::Release { name },
         Action::Peek { name, full } => Request::Peek { name, full },
+        Action::Transcript { name, since } => {
+            transcript_since = since;
+            Request::Transcript { name }
+        }
         Action::Press { name, key, expect } => Request::Press { name, key, expect },
         Action::Type { name, text, expect } => Request::Type { name, text, expect },
         Action::Hook
@@ -536,6 +582,9 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
                 Request::StatusChanges { .. } | Request::StatusLatest if unknown => anyhow::anyhow!(
                     "This kitchen's supervisor does not support status filters. Run `kitchen status --full` without filters."
                 ),
+                Request::Transcript { .. } if unknown => anyhow::anyhow!(
+                    "UNSUPPORTED: This kitchen's supervisor does not support transcripts. Restart the supervisor with a version that supports `kitchen transcript`."
+                ),
                 _ if schedules && unknown => anyhow::anyhow!(
                     "UNSUPPORTED: This kitchen's supervisor does not support schedules. Restart the supervisor with a version that supports `kitchen schedule`."
                 ),
@@ -543,6 +592,10 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             }
         })?,
     };
+    if matches!(request, Request::Transcript { .. }) {
+        let source = serde_json::from_value(response)?;
+        return output(&transcript::read(&source, transcript_since.as_deref())?);
+    }
     if request == Request::ScheduleLs {
         return output(&response["schedules"]);
     }
@@ -677,6 +730,13 @@ fn main() {
         for name in session::inherited_vars() {
             // SAFETY: no other thread exists yet to read the environment concurrently.
             unsafe { env::remove_var(name) };
+        }
+        if let Some(home) = env::var_os(codex::DEFAULT_HOME) {
+            // SAFETY: as above.
+            unsafe {
+                env::set_var("CODEX_HOME", home);
+                env::remove_var(codex::DEFAULT_HOME);
+            }
         }
     }
     match command.as_deref() {

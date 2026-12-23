@@ -52,8 +52,55 @@ pub struct Agent {
     /// A Codex cook's `.kitchen.json` thread config from its hire, sent again on every resume.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub overlay: serde_json::Value,
+    /// The kitchen.json account a Claude or Codex cook was hired under, kept for every relaunch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// `kitchen move` changed `account`; the session relaunches on it once its turn has ended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moving: bool,
+    /// `kitchen move` changed `account` and its transcript is not yet in that account's config
+    /// folder; the next resume copies it there, whether or not the queued relaunch succeeded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub carry: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutover: Option<LeadCutover>,
+}
+
+/// An account change stays separate from the effective account until the new lead checks in.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LeadCutover {
+    pub account: Option<String>,
+    pub phase: CutoverPhase,
+    pub interrupted: bool,
+    /// This execution belongs to a rejected replacement, even while an explicit retry stops it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed_replacement: bool,
+}
+
+impl LeadCutover {
+    pub fn checking_replacement(&self) -> bool {
+        matches!(
+            self.phase,
+            CutoverPhase::AwaitingSession | CutoverPhase::AwaitingMailbox
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CutoverPhase {
+    Requested,
+    Stopping,
+    AwaitingSession,
+    AwaitingMailbox,
+    Failed,
 }
 impl Agent {
+    /// Blocked only because its delivery mod takes no tickets. Anything else that blocks it
+    /// takes over, since that is what someone must act on.
+    pub fn is_stalled(&self) -> bool {
+        self.blocked.as_ref().and_then(|b| b.kind) == Some(BlockKind::Unclaimed)
+    }
     /// The lifecycle label shown by `status` and `peek`; `alive` is the host's
     /// view of whether the session process is still running.
     pub fn state(&self, alive: bool) -> &'static str {
@@ -74,9 +121,27 @@ impl Agent {
         }
     }
 }
+/// Why an agent is blocked, for programs that read `status`; `reason` says it to people.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockKind {
+    /// Its session waits for someone to allow or refuse something.
+    Approval,
+    /// It has not checked in, or could not be restarted.
+    Startup,
+    /// Its Claude was stopped and takes no tickets until someone types at it.
+    Stopped,
+    /// Its delivery mod leaves a posted ticket unclaimed. The block ends if the mod takes it.
+    Unclaimed,
+    /// A ticket it claimed has had no outcome, so it may have run or may still run.
+    Unconfirmed,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Blocked {
     pub id: String,
+    /// Absent on a block saved before kinds were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<BlockKind>,
     pub reason: String,
     pub since: u64,
     /// Always true: a block is reported when it starts. Version 2 readers require the field.
@@ -100,6 +165,9 @@ pub struct Ticket {
     /// When the ticket was queued, unix seconds; absent on tickets saved before it was recorded.
     #[serde(default)]
     pub queued_at: Option<u64>,
+    /// When the ticket stopped being pending, unix seconds; a prune ages a finished ticket from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Report {
@@ -120,6 +188,25 @@ pub struct Report {
     #[serde(default)]
     pub received_at: Option<u64>,
 }
+/// A committed roster change, retained even after the agent leaves the roster.
+/// Requester identity is not available on the control protocol and is not inferred.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LifecycleRecord {
+    pub id: String,
+    /// Unix seconds at the source, independent of a later status read.
+    pub at: u64,
+    pub kind: LifecycleKind,
+    pub agent: String,
+    pub execution: String,
+    pub reason: String,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleKind {
+    Hired,
+    ClockedOut,
+}
+
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
@@ -131,10 +218,22 @@ pub struct State {
     pub tickets: Vec<Ticket>,
     pub reports: Vec<Report>,
     #[serde(default)]
+    pub lifecycle: Vec<LifecycleRecord>,
+    #[serde(default)]
     pub schedules: Vec<crate::schedule::Schedule>,
 }
 impl State {
-    /// A new ticket's id, unlike any ticket's before it: lookups by id take the first match.
+    pub fn record_lifecycle(&mut self, agent: &Agent, kind: LifecycleKind, reason: &str) {
+        self.lifecycle.push(LifecycleRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            at: crate::pause::now(),
+            kind,
+            agent: agent.name.clone(),
+            execution: agent.execution.clone(),
+            reason: reason.into(),
+        });
+    }
+    /// A new ticket's id, unlike any ticket's still in the state: lookups by id take the first match.
     pub fn ticket_id(&self) -> String {
         self.unused_id(short_id)
     }
@@ -155,21 +254,31 @@ impl State {
         }
     }
     /// Blocks an agent and reports it. The sous is blocked only at startup, and only in status.
-    pub fn block(&mut self, name: &str, id: String, reason: String) {
+    pub fn block(&mut self, name: &str, kind: BlockKind, id: String, reason: String) {
         let text = format!("{reason}\nLook at its screen with kitchen peek {name}.");
-        self.block_with(name, id, reason, text);
+        let key = format!("attention:{}", uuid::Uuid::new_v4());
+        self.block_with(name, kind, id, reason, text, key);
     }
-    /// Blocks an agent for `reason`, reporting `text`.
-    pub fn block_with(&mut self, name: &str, id: String, reason: String, text: String) {
-        if name == "sous" && id != "startup" {
+    /// Blocks an agent for `reason`, reporting `text` unless `key` was reported before.
+    pub fn block_with(
+        &mut self,
+        name: &str,
+        kind: BlockKind,
+        id: String,
+        reason: String,
+        text: String,
+        key: String,
+    ) {
+        if name == "sous" && kind != BlockKind::Startup {
             return;
         }
         let a = self.agents.get_mut(name).unwrap();
-        if a.blocked.is_some() {
+        if a.blocked.is_some() && (!a.is_stalled() || kind == BlockKind::Unclaimed) {
             return;
         }
         a.blocked = Some(Blocked {
             id,
+            kind: Some(kind),
             reason,
             since: crate::pause::now(),
             reported: true,
@@ -177,12 +286,7 @@ impl State {
         if name == "sous" {
             return;
         }
-        self.untracked(
-            name,
-            format!("attention:{}", uuid::Uuid::new_v4()),
-            text,
-            "blocked",
-        );
+        self.untracked(name, key, text, "blocked");
     }
 
     pub fn finish_turn(
@@ -259,6 +363,7 @@ impl State {
         }
         if let Some(t) = self.tickets.iter_mut().find(|t| t.id == ticket) {
             t.status = outcome.into();
+            t.finished_at = Some(crate::pause::now());
             self.reports.push(Report {
                 id: uuid::Uuid::new_v4().simple().to_string(),
                 cook: t.cook.clone(),
@@ -273,6 +378,68 @@ impl State {
                 received_at: Some(crate::pause::now()),
             });
         }
+    }
+}
+
+/// How long a finished ticket and a read report stay in the saved state. The supervisor rewrites
+/// the whole state on every change, so everything kept is written again many times a minute.
+pub const RETENTION_SECS: u64 = 6 * 3600;
+/// What `State::prune` took out, and which of the tickets and reports before it each kept.
+#[derive(Debug, Default)]
+pub struct Pruned {
+    pub tickets: Vec<Ticket>,
+    pub reports: Vec<Report>,
+    pub kept_tickets: Vec<bool>,
+    pub kept_reports: Vec<bool>,
+}
+impl State {
+    /// Which tickets and reports outlive a prune as of `now`, with nothing taken out yet. Read
+    /// reports and finished tickets older than `RETENTION_SECS` go. A ticket stays while it has an
+    /// unread or recent report, an agent holds it, or a schedule names it. A ticket is aged from
+    /// when it finished, or when it was queued if it finished before that was recorded; one saved
+    /// before either was recorded counts as old.
+    pub fn prunable(&self, now: u64) -> Pruned {
+        let old = |at: Option<u64>| at.is_none_or(|at| now.saturating_sub(at) > RETENTION_SECS);
+        let kept_reports: Vec<bool> = self
+            .reports
+            .iter()
+            .map(|r| !r.acknowledged || !old(r.received_at))
+            .collect();
+        let reported: std::collections::HashSet<&String> = (self.reports.iter().zip(&kept_reports))
+            .filter(|(_, kept)| **kept)
+            .filter_map(|(r, _)| r.ticket.as_ref())
+            .collect();
+        let held = |id: &String| {
+            self.agents.values().any(|a| a.active.as_ref() == Some(id))
+                || self
+                    .schedules
+                    .iter()
+                    .any(|s| s.last_ticket.as_ref() == Some(id) || s.counted.as_ref() == Some(id))
+                || reported.contains(id)
+        };
+        let kept_tickets = (self.tickets.iter())
+            .map(|t| t.is_pending() || !old(t.finished_at.or(t.queued_at)) || held(&t.id))
+            .collect();
+        Pruned {
+            kept_tickets,
+            kept_reports,
+            ..Pruned::default()
+        }
+    }
+    /// Takes out what `prunable` would, returning it.
+    pub fn prune(&mut self, now: u64) -> Pruned {
+        fn split<T>(items: &mut Vec<T>, kept: &[bool]) -> Vec<T> {
+            let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(items)
+                .into_iter()
+                .zip(kept)
+                .partition(|(_, kept)| **kept);
+            *items = keep.into_iter().map(|(item, _)| item).collect();
+            gone.into_iter().map(|(item, _)| item).collect()
+        }
+        let mut pruned = self.prunable(now);
+        pruned.tickets = split(&mut self.tickets, &pruned.kept_tickets);
+        pruned.reports = split(&mut self.reports, &pruned.kept_reports);
+        pruned
     }
 }
 
@@ -310,6 +477,12 @@ impl Report {
     }
 }
 impl Ticket {
+    /// Whether `agent` holds this ticket and its delivery has not settled: `delivering`, or
+    /// `queued` again while its post waits for a delivery mod that stopped taking tickets.
+    pub fn is_posted_to(&self, agent: &Agent) -> bool {
+        agent.active.as_ref() == Some(&self.id)
+            && matches!(self.status.as_str(), "queued" | "delivering")
+    }
     /// Not finished yet: waiting in the queue, being delivered, or with its agent.
     pub fn is_pending(&self) -> bool {
         matches!(self.status.as_str(), "queued" | "delivering" | "delivered")
@@ -352,6 +525,125 @@ mod tests {
             })
             .collect();
         assert_eq!(shown_ids(&reports), expected);
+    }
+
+    fn ticket(id: &str, status: &str, queued_at: Option<u64>) -> Ticket {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "cook": "eng", "text": "work", "status": status, "queued_at": queued_at
+        }))
+        .unwrap()
+    }
+    fn report(ticket: Option<&str>, acknowledged: bool, received_at: Option<u64>) -> Report {
+        serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::new_v4().simple().to_string(), "cook": "eng", "ticket": ticket,
+            "text": "done", "outcome": "completed", "acknowledged": acknowledged,
+            "sent_to": null, "received_at": received_at
+        }))
+        .unwrap()
+    }
+    #[test]
+    fn prune_drops_only_finished_tickets_and_read_reports_past_retention() {
+        let now = 1_000_000;
+        let old = Some(now - RETENTION_SECS - 1);
+        let new = Some(now - 60);
+        let mut state = State {
+            tickets: vec![
+                ticket("done-old", "completed", old),
+                ticket("done-new", "completed", new),
+                ticket("queued-old", "queued", old),
+                ticket("delivered-old", "delivered", old),
+                ticket("unread-old", "completed", old),
+                ticket("untimed", "interrupted", None),
+                ticket("scheduled", "completed", old),
+            ],
+            reports: vec![
+                report(Some("done-old"), true, old),
+                report(Some("done-new"), true, new),
+                report(Some("unread-old"), false, old),
+                report(None, true, old),
+                report(None, false, old),
+                report(None, true, None),
+                report(Some("untimed"), true, None),
+            ],
+            ..State::default()
+        };
+        let schedule: crate::schedule::Schedule = serde_json::from_value(serde_json::json!({
+            "name": "nightly", "when": {"every": 3600}, "to": "eng", "text": "go",
+            "next_run": now, "last_ticket": "scheduled", "failures": 0
+        }))
+        .unwrap();
+        state.schedules.push(schedule);
+        let pruned = state.prune(now);
+        let ids: Vec<_> = state.tickets.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "done-new",
+                "queued-old",
+                "delivered-old",
+                "unread-old",
+                "scheduled"
+            ]
+        );
+        assert_eq!(
+            pruned.kept_tickets,
+            [false, true, true, true, true, false, true]
+        );
+        assert_eq!(
+            pruned.kept_reports,
+            [false, true, true, false, true, false, false]
+        );
+        let gone: Vec<_> = pruned.tickets.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(gone, ["done-old", "untimed"]);
+        assert_eq!(pruned.reports.len(), 4);
+        assert_eq!(state.reports.len(), 3);
+        assert!(
+            state
+                .reports
+                .iter()
+                .all(|r| !r.acknowledged || r.received_at == new)
+        );
+        // Nothing is left to prune a second time.
+        let again = state.prune(now);
+        assert!(again.tickets.is_empty() && again.reports.is_empty());
+    }
+    #[test]
+    fn a_ticket_is_aged_from_when_it_finished() {
+        let now = 1_000_000;
+        let mut state = State {
+            tickets: vec![
+                ticket("late", "queued", Some(0)),
+                ticket("quiet", "completed", Some(0)),
+            ],
+            ..State::default()
+        };
+        state.report("late", "done".into(), "completed");
+        state.reports[0].acknowledged = true;
+        state.tickets[1].finished_at = Some(now - 60);
+        for r in &mut state.reports {
+            r.received_at = Some(now - 60);
+        }
+        assert!(state.tickets[0].finished_at.is_some());
+        assert!(state.prune(now).tickets.is_empty());
+        assert_eq!(state.tickets.len(), 2);
+    }
+    #[test]
+    fn a_ticket_an_agent_still_holds_is_kept() {
+        let now = 1_000_000;
+        let mut state = State {
+            tickets: vec![ticket("held", "paused", Some(0))],
+            ..State::default()
+        };
+        state.agents.insert(
+            "eng".into(),
+            serde_json::from_value(serde_json::json!({
+                "name": "eng", "role": "eng", "cwd": "/", "execution": "e", "handle": "Starting",
+                "ready": true, "busy": false, "prompt": null, "active": "held"
+            }))
+            .unwrap(),
+        );
+        assert!(state.prune(now).tickets.is_empty());
+        assert_eq!(state.tickets.len(), 1);
     }
 
     #[test]

@@ -246,7 +246,7 @@ impl Run {
     pub fn finished(&mut self) -> Option<Ran> {
         use std::os::unix::process::ExitStatusExt;
         let seconds = self.started.elapsed().as_secs();
-        let exited = self.exited();
+        let exited = crate::platform::exited(&self.child);
         if !exited && seconds < self.timeout {
             return None;
         }
@@ -266,22 +266,10 @@ impl Run {
             tail: tail(&mut self.output),
         })
     }
-    /// Whether the shell has exited, leaving it unreaped so its group id stays its own.
-    fn exited(&self) -> bool {
-        // SAFETY: waitid only fills `info`; WNOWAIT leaves the shell to be reaped by `kill`.
-        unsafe {
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-            libc::waitid(libc::P_PID, self.child.id(), &mut info, flags) != 0 || info.si_pid() != 0
-        }
-    }
     /// Kills the run's whole process group, then reaps the shell.
     fn kill(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        // SAFETY: kill only sends a signal. The shell is not reaped yet, so the group id is still
-        // the one made at spawn.
-        unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) };
         self.reaped = true;
-        self.child.wait()
+        crate::platform::kill_group(&mut self.child)
     }
 }
 impl Drop for Run {

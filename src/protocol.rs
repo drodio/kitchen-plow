@@ -22,14 +22,20 @@ use std::path::PathBuf;
 /// Version 6 adds command schedules; a version 5 supervisor would add one as a ticket schedule.
 /// Version 7 adds a hire's MCP grants; a version 6 supervisor would hire the cook without them.
 /// This build refuses a hire that carries them.
-pub const VERSION: u64 = 7;
+/// Version 8 adds a hire's `account`; a version 7 supervisor would hire the cook without it.
+pub const VERSION: u64 = 8;
 /// The state format this build writes and the newest it reads. It counts on from `VERSION` 5,
 /// which state shared until then, so a new field in state alone needs no new request format.
 /// Version 6 adds `schedules`; a version 5 binary would drop them on save.
 /// Version 7 adds command schedules; a version 6 binary would load one as a ticket schedule.
 /// Version 8 adds each cook's MCP grants; a version 7 binary would drop them on save, as this
 /// build does.
-pub const STATE_VERSION: u64 = 8;
+/// Version 9 adds each cook's `account`; a version 8 binary would drop it on save and resume the
+/// cook under the default login.
+/// Version 10 saves pending lead account cutovers, which must survive a supervisor restart.
+/// Version 11 permits a Codex account; version 10 would resume it on the default daemon.
+/// Version 12 retains roster lifecycle history; a version 11 binary would drop it on save.
+pub const STATE_VERSION: u64 = 12;
 /// One control-socket request. Variant and field names are the wire format; old clients send them
 /// without `version`, so fields they never sent need a default.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -61,9 +67,25 @@ pub enum Request {
         model: Option<String>,
         #[serde(default)]
         effort: Option<String>,
+        /// The kitchen.json account the cook runs under; none is the user's own login.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
     },
     ClockOut {
         name: String,
+    },
+    /// Relaunch a Claude cook under another kitchen.json account (none: the user's own login),
+    /// resuming its conversation once its current turn has ended.
+    Move {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+    },
+    /// Relaunch the lead on another account without waiting for its current turn.
+    Cutover {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
     },
     Ticket {
         name: String,
@@ -103,7 +125,8 @@ pub enum Request {
         tickets: Vec<String>,
     },
     /// A full status whose tickets are only those the current agents hold, and whose reports are
-    /// only each current agent's latest (`status --full --latest`). A supervisor that predates it
+    /// only each current agent's latest that isn't in `archive.jsonl` (`status --full --latest`).
+    /// It has no roster history. A supervisor that predates it
     /// refuses the op, so the CLI never gets a full status in its place.
     StatusLatest,
     Attach {
@@ -114,6 +137,10 @@ pub enum Request {
         name: String,
         #[serde(default)]
         full: bool,
+    },
+    /// Where an agent's conversation is saved; the CLI reads it.
+    Transcript {
+        name: String,
     },
     Press {
         name: String,
@@ -331,6 +358,7 @@ mod tests {
                 cwd: "/w".into(),
                 model: None,
                 effort: None,
+                account: None,
             }
         );
         for request in [
@@ -479,6 +507,44 @@ mod tests {
             let reloaded = read_state(saved.clone(), "state file").unwrap();
             assert_eq!(stamp_state(&reloaded).unwrap(), saved);
         }
+    }
+
+    #[test]
+    fn version_9_claude_accounts_remain_readable() {
+        let mut input: Value = serde_json::from_str(&fixture("state.json")).unwrap();
+        input["version"] = json!(9);
+        input["agents"]["worker"]["account"] = json!("claude-work");
+        let state = read_state(input, "state file").unwrap();
+        assert_eq!(
+            state.agents["worker"].account.as_deref(),
+            Some("claude-work")
+        );
+        let saved = stamp_state(&state).unwrap();
+        assert_eq!(saved["version"], json!(12));
+        assert_eq!(saved["agents"]["worker"]["account"], "claude-work");
+    }
+
+    #[test]
+    fn version_10_account_moves_and_cutovers_remain_readable() {
+        let input = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v10/state.json"
+        ));
+        let state = read_state(serde_json::from_str(input).unwrap(), "state file").unwrap();
+        let saved = stamp_state(&state).unwrap();
+        assert_eq!(saved["version"], json!(12));
+        let worker = &saved["agents"]["worker"];
+        assert_eq!(worker["account"], "claude-work");
+        assert_eq!(
+            (&worker["moving"], &worker["carry"]),
+            (&json!(true), &json!(true))
+        );
+        assert_eq!(
+            saved["agents"]["sous"]["cutover"],
+            json!({"account":"claude-work","phase":"requested","interrupted":false})
+        );
+        assert_eq!(saved["tickets"][0]["finished_at"], 1700000000);
+        assert!(saved["agents"]["reviewer"].get("account").is_none());
     }
 
     #[test]

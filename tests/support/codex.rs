@@ -23,6 +23,7 @@ struct State {
     archived_error: Option<Value>,
     threads: HashMap<String, Vec<Value>>,
     released: Vec<String>,
+    saved_at_turn_start: Option<Vec<u8>>,
 }
 pub struct Server {
     state: Arc<Mutex<State>>,
@@ -95,6 +96,12 @@ impl Server {
             .get_mut(thread)
             .unwrap()
             .retain(|t| t["id"] != turn);
+    }
+    /// The kitchen's `state.json` as it was when the last turn was asked for: what a supervisor
+    /// that stopped during that request would leave behind.
+    #[allow(dead_code)] // Only the supervisor's unit tests read it.
+    pub fn saved_at_turn_start(&self) -> Option<Vec<u8>> {
+        self.state.lock().unwrap().saved_at_turn_start.clone()
     }
     pub fn requests(&self) -> Vec<Value> {
         self.state.lock().unwrap().requests.clone()
@@ -173,6 +180,9 @@ fn serve(stream: UnixStream, state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, di
         let method = request["method"].as_str().unwrap();
         let mut state = state.lock().unwrap();
         state.requests.push(request.clone());
+        if method == "turn/start" {
+            state.saved_at_turn_start = fs::read(dir.join("state.json")).ok();
+        }
         if state.rejected.iter().any(|m| m == method) {
             send(
                 &mut ws,

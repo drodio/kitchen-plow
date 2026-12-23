@@ -13,8 +13,8 @@ Fix at the cause; never with a workaround that leaves the cause in place. A guar
 
 **What it is.** `kitchen`, one Rust binary that runs a team of coding agents
 on one machine. A **sous** (always Claude) takes work from a person (the head
-chef) and dispatches it as **tickets** to **cooks** (Claude, Codex, or
-Antigravity sessions it hires); each cook's finished turn comes back to the
+chef) and dispatches it as **tickets** to **cooks** (Claude, Codex,
+Antigravity or Hermes sessions it hires); each cook's finished turn comes back to the
 sous as a **report**. Agents live in a **session host** (tmux first), where a
 person can attach and watch or take over any of them.
 
@@ -45,7 +45,8 @@ speculative abstractions, error taxonomy, or flags beyond the stated scope.
 - **Tickets go through each agent's own message interface**, not typed
   keystrokes: for Claude, a mailbox file kitchen's delivery mod submits as a
   prompt; for Codex, the app-server's `turn/start`; for Antigravity (`agy`),
-  its local server.
+  its local server; for Hermes, ACP's `session/prompt` on the `hermes acp`
+  process the supervisor owns.
 - **Reports come back through hooks** (`kitchen hook`) or backend events, saved
   to state before the sous is told through its mailbox, and replayed until the
   sous acknowledges them. The fallback is the sous pulling `kitchen reports`,

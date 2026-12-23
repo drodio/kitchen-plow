@@ -1,10 +1,10 @@
 use crate::{
-    agy, claude, codex, platform,
+    agy, claude, codex, hermes, platform,
     protocol::{self, Request},
     schedule::{self, Schedule},
-    session::{Adapter, Backend, Handle, Host, Lifecycle},
+    session::{Adapter, Backend, Handle, Host, Lifecycle, Living},
     settings::{self, Permissions},
-    state::{Agent, State, Ticket, short},
+    state::{Agent, BlockKind, CutoverPhase, LeadCutover, LifecycleKind, State, Ticket, short},
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -16,18 +16,35 @@ use std::{
     time::Duration,
 };
 
+const CUTOVER_NOTICE_SENDER: &str = "kitchen-supervisor";
+
 /// Seconds since kitchen posted the agent's Claude ticket, once it has waited unclaimed longer
 /// than `claude::UNCONFIRMED`.
 fn delivering_seconds(home: &Path, state: &State, a: &Agent) -> Option<u64> {
-    let t = state
-        .tickets
-        .iter()
-        .find(|t| a.active.as_ref() == Some(&t.id))?;
-    if t.status != "delivering" || a.backend != Backend::Claude {
+    let t = state.tickets.iter().find(|t| t.is_posted_to(a))?;
+    if a.backend != Backend::Claude {
         return None;
     }
     let age = claude::posted_for(home, a, &t.id)?;
     (age > claude::UNCONFIRMED).then_some(age.as_secs())
+}
+
+/// Puts the agent's Claude ticket back in the queue if its delivery mod has not claimed it; true
+/// if it did. The post is withdrawn first, so the ticket can't also run from the mailbox.
+fn requeue_unclaimed(home: &Path, a: &mut Agent, tickets: &mut [Ticket]) -> bool {
+    let posted = |t: &&mut Ticket| a.backend == Backend::Claude && t.is_posted_to(a);
+    let Some(t) = tickets.iter_mut().find(posted) else {
+        return false;
+    };
+    if !claude::withdraw(home, a, &t.id) {
+        return false;
+    }
+    t.status = "queued".into();
+    a.active = None;
+    if a.is_stalled() {
+        a.blocked = None;
+    }
+    true
 }
 
 pub struct Supervisor {
@@ -42,10 +59,15 @@ pub struct Supervisor {
     claude: claude::Claude,
     codex: codex::Runtime,
     agy: agy::Agy,
+    hermes: hermes::Hermes,
     changes: Changes,
     /// Command schedules' runs in progress, by schedule name.
     runs: HashMap<String, schedule::Run>,
+    /// When finished work was last moved out of the saved state; `None` until the first tick.
+    last_prune: Option<std::time::Instant>,
 }
+/// How often a running supervisor moves finished work out of the saved state.
+const PRUNE_EVERY: Duration = Duration::from_secs(600);
 /// A relaunch on the delivery mod in progress. Its slow steps are polled from tick to tick, so the
 /// supervisor keeps answering requests meanwhile.
 struct Relaunch {
@@ -57,10 +79,13 @@ struct Relaunch {
     /// When the old session was stopped; it is resumed once its process has exited, which is
     /// forced after 10 seconds.
     since: std::time::Instant,
+    /// A `kitchen move`: the new account's session doesn't inherit the old one's limit pause.
+    moved: bool,
 }
 /// What `status --since` counts as changed: each ticket and report as the last status read saw it,
-/// with the read that first saw it that way. Tickets and reports are only ever appended, so an
-/// index names the same one between reads. Kept in memory only: each supervisor run has its own
+/// with the read that first saw it that way. Tickets and reports are appended, and a prune takes
+/// the same ones out of both lists, so an index names the same one between reads. Kept in memory
+/// only: each supervisor run has its own
 /// epoch, so a cursor from an earlier run is refused rather than trusted against a state it
 /// never saw.
 #[derive(Default)]
@@ -70,6 +95,7 @@ struct Changes {
     seq: u64,
     tickets: Vec<(u64, Ticket)>,
     reports: Vec<(u64, crate::state::Report)>,
+    lifecycle: Vec<(u64, crate::state::LifecycleRecord)>,
     /// Each report's shown ID length, which grows when a later report shares its prefix.
     shown: Vec<usize>,
 }
@@ -91,6 +117,7 @@ impl Changes {
         let next = self.seq + 1;
         let mut changed = diff(&mut self.tickets, &state.tickets, next);
         changed |= diff(&mut self.reports, &state.reports, next);
+        changed |= diff(&mut self.lifecycle, &state.lifecycle, next);
         let shown = crate::state::shown_ids(&state.reports);
         let shown: Vec<_> = shown.iter().map(|id| id.len()).collect();
         for (i, len) in shown.iter().enumerate() {
@@ -104,6 +131,17 @@ impl Changes {
         if changed || self.seq == 0 {
             self.seq = next;
         }
+    }
+    /// Drops what a prune took out of the state, so the indexes still line up. Anything appended
+    /// since the last read is not seen yet, and has no entry to drop.
+    fn retain(&mut self, pruned: &crate::state::Pruned) {
+        fn keep<T>(seen: &mut Vec<T>, kept: &[bool]) {
+            let mut kept = kept.iter();
+            seen.retain(|_| kept.next().copied().unwrap_or(true));
+        }
+        keep(&mut self.tickets, &pruned.kept_tickets);
+        keep(&mut self.reports, &pruned.kept_reports);
+        keep(&mut self.shown, &pruned.kept_reports);
     }
     /// The read a cursor names, refused unless this run gave it out.
     fn after(&self, cursor: &str, kitchen: &str) -> Result<u64> {
@@ -130,12 +168,14 @@ fn adapter<'a>(
     claude: &'a mut claude::Claude,
     codex: &'a mut codex::Runtime,
     agy: &'a mut agy::Agy,
+    hermes: &'a mut hermes::Hermes,
     backend: Backend,
 ) -> &'a mut dyn Adapter {
     match backend {
         Backend::Claude => claude,
         Backend::Codex => codex,
         Backend::Agy => agy,
+        Backend::Hermes => hermes,
     }
 }
 /// Kitchen `home`'s saved state, or a new kitchen's empty one.
@@ -169,7 +209,9 @@ impl Supervisor {
             claude: claude::Claude::default(),
             codex: codex::Runtime::default(),
             agy: agy::Agy::default(),
+            hermes: hermes::Hermes::default(),
             runs: HashMap::new(),
+            last_prune: None,
             changes: Changes {
                 epoch: crate::state::short_id(),
                 ..Changes::default()
@@ -187,11 +229,58 @@ impl Supervisor {
                 .join(", ")
         )
     }
+    /// Takes a cook off the roster and records its departure; the sous isn't a roster cook.
+    fn remove_agent(&mut self, name: &str) -> Agent {
+        let agent = self
+            .state
+            .agents
+            .remove(name)
+            .expect("removed cook is on the roster");
+        if name != "sous" {
+            self.state
+                .record_lifecycle(&agent, LifecycleKind::ClockedOut, "clocked_out");
+        }
+        agent
+    }
     fn save(&self) -> Result<()> {
         platform::atomic(
             &self.home.join("state.json"),
             &serde_json::to_vec_pretty(&protocol::stamp_state(&self.state)?)?,
         )
+    }
+    /// Moves read reports and finished tickets past their retention into `archive.jsonl`, one JSON
+    /// line each, and saves the smaller state. The archive is written before anything leaves the
+    /// state, so a failed write loses nothing.
+    fn prune_state(&mut self, now: u64) -> Result<()> {
+        let plan = self.state.prunable(now);
+        let gone = |kept: &[bool], i: usize| !kept[i];
+        let mut lines = Vec::new();
+        for (i, t) in self.state.tickets.iter().enumerate() {
+            if gone(&plan.kept_tickets, i) {
+                serde_json::to_writer(&mut lines, &json!({"archived_at": now, "ticket": t}))?;
+                lines.push(b'\n');
+            }
+        }
+        for (i, r) in self.state.reports.iter().enumerate() {
+            if gone(&plan.kept_reports, i) {
+                serde_json::to_writer(&mut lines, &json!({"archived_at": now, "report": r}))?;
+                lines.push(b'\n');
+            }
+        }
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let path = self.home.join("archive.jsonl");
+        let mut archive = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        std::io::Write::write_all(&mut archive, &lines)
+            .and_then(|()| archive.sync_data())
+            .with_context(|| format!("archiving finished work to {}", path.display()))?;
+        let pruned = self.state.prune(now);
+        self.changes.retain(&pruned);
+        self.save()
     }
     fn attach_command(&mut self) -> Option<String> {
         self.host.attach_kitchen().ok().map(|args| {
@@ -201,6 +290,14 @@ impl Supervisor {
                 .join(" ")
         })
     }
+    /// Every running agent, for a pass over all of them.
+    fn living(&mut self) -> Option<Living> {
+        let mut agents = self.state.agents.values();
+        if !agents.any(|a| matches!(a.handle, Handle::Hosted(_))) {
+            return None;
+        }
+        self.host.living()
+    }
     /// The full status, with only the tickets and reports whose index the filters keep, and with
     /// `cursor` the cursor for a later `status --since`.
     fn full(
@@ -208,8 +305,10 @@ impl Supervisor {
         cursor: bool,
         ticket: impl Fn(usize) -> bool,
         report: impl Fn(usize) -> bool,
+        lifecycle: impl Fn(usize) -> bool,
     ) -> Result<Value> {
         let attach = self.attach_command();
+        let living = self.living();
         let (all, reports) = (&self.state.tickets, &self.state.reports);
         let shown = crate::state::shown_ids(reports);
         let tickets: Vec<_> = (0..all.len())
@@ -228,9 +327,17 @@ impl Supervisor {
                 report
             })
             .collect();
+        let lifecycle: Vec<_> = self
+            .state
+            .lifecycle
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| lifecycle(*i))
+            .map(|(_, event)| event)
+            .collect();
         // A cook's saved overlay can hold secrets from .kitchen.json.
-        let agents:Vec<_>=self.state.agents.values().map(|a|json!({"agent":Agent{overlay:Value::Null,..a.clone()},"alive":a.handle.alive(&mut *self.host),"view":a.handle.view(&*self.host),"delivering_seconds":delivering_seconds(&self.home, &self.state, a)})).collect();
-        let mut status = json!({"kitchen":crate::project::read(&self.home).ok(),"kitchen_id":self.home.file_name().map(|s|s.to_string_lossy()),"attach_command":attach,"wiki":crate::project::wiki(&self.home)?.0,"notes":self.home.join("notes"),"supervisor_pid":std::process::id(),"agents":agents,"tickets":tickets,"reports":reports,"schedules":self.schedules()});
+        let agents:Vec<_>=self.state.agents.values().map(|a|json!({"agent":Agent{overlay:Value::Null,..a.clone()},"alive":a.handle.alive_in(living.as_ref(), &mut *self.host),"view":a.handle.view(&*self.host),"delivering_seconds":delivering_seconds(&self.home, &self.state, a)})).collect();
+        let mut status = json!({"kitchen":crate::project::read(&self.home).ok(),"kitchen_id":self.home.file_name().map(|s|s.to_string_lossy()),"attach_command":attach,"wiki":crate::project::wiki(&self.home)?.0,"notes":self.home.join("notes"),"supervisor_pid":std::process::id(),"agents":agents,"tickets":tickets,"reports":reports,"lifecycle":lifecycle,"schedules":self.schedules()});
         if cursor {
             status["cursor"] = json!(format!("{}.{}", self.changes.epoch, self.changes.seq));
         }
@@ -259,19 +366,12 @@ impl Supervisor {
     fn settle(&mut self, name: &str, reason: &str) {
         let a = self.state.agents.get_mut(name).unwrap();
         let mut reason = reason.to_owned();
-        let delivering = a.active.clone().filter(|id| {
-            let t = self.state.tickets.iter().find(|t| t.id == *id);
-            t.is_some_and(|t| t.status == "delivering")
-        });
-        if let Some(id) = delivering {
-            claude::withdraw(&self.home, a, &id);
+        let posted = self.state.tickets.iter().find(|t| t.is_posted_to(a));
+        if let Some(id) = posted.map(|t| t.id.clone())
+            && !requeue_unclaimed(&self.home, a, &mut self.state.tickets)
+        {
             match claude::pickup(&self.home, a, &id) {
-                claude::Pickup::Waiting => {
-                    a.active = None;
-                    for t in self.state.tickets.iter_mut().filter(|t| t.id == id) {
-                        t.status = "queued".into();
-                    }
-                }
+                claude::Pickup::Waiting => {}
                 claude::Pickup::Claimed => reason.push_str("; Claude had taken the ticket but its turn was never seen to start, so it may not have run: check the cook's transcript before sending it again"),
                 claude::Pickup::Accepted => {}
                 claude::Pickup::Refused(why) => {
@@ -306,7 +406,8 @@ impl Supervisor {
         let Some(mut r) = self.relaunch.take() else {
             return match self.next_relaunch()? {
                 Some((name, why)) => {
-                    self.state.block(&name, "startup".into(), why);
+                    self.state
+                        .block(&name, BlockKind::Startup, "startup".into(), why);
                     self.save()
                 }
                 None => Ok(()),
@@ -316,6 +417,7 @@ impl Supervisor {
         if !self.state.agents.get(&r.name).is_some_and(current) {
             return Ok(());
         }
+        let cutover = self.state.agents[&r.name].cutover.is_some();
         let why = if let Some(login) = r.login.take() {
             if !login.is_finished() {
                 r.login = Some(login);
@@ -330,10 +432,36 @@ impl Supervisor {
             self.drain_events()?;
             let a = &self.state.agents[&r.name];
             // A folder deleted during the check is blocked on the next tick, before anything stops.
-            if ready.is_ok() && (a.busy || a.released.is_some() || !a.cwd.is_dir()) {
+            if !cutover && ready.is_ok() && (a.busy || a.released.is_some() || !a.cwd.is_dir()) {
                 return Ok(());
             }
-            fs::create_dir_all(claude::mailbox(&self.home, a))?;
+            let ready = ready.and_then(|()| {
+                if cutover {
+                    let a = &self.state.agents[&r.name];
+                    if !a.cwd.is_dir() {
+                        bail!("its project folder no longer exists");
+                    }
+                    if !claude::can_resume(a) {
+                        bail!("its saved transcript is missing");
+                    }
+                    if let Some(account) = a.cutover.as_ref().and_then(|p| p.account.as_deref()) {
+                        crate::kitchen_json::read(&self.home)?
+                            .account_config_dir(&self.home, account)?;
+                    }
+                }
+                Ok(())
+            });
+            let mailbox =
+                fs::create_dir_all(claude::mailbox(&self.home, &self.state.agents[&r.name]));
+            let ready = if cutover {
+                ready
+                    .and(mailbox.map_err(Into::into))
+                    .and_then(|()| self.begin_lead_stop())
+            } else {
+                mailbox?;
+                ready
+            };
+            let a = &self.state.agents[&r.name];
             match ready.and_then(|()| a.handle.stop(&mut *self.host)) {
                 Ok(()) => {
                     // Until its old Claude exits, the agent is that process to status, open and
@@ -345,20 +473,37 @@ impl Supervisor {
                     self.relaunch = Some(r);
                     return self.save();
                 }
-                Err(e) => cant_restart(&r.name, &e),
+                Err(e) => {
+                    if cutover
+                        && self.state.agents[&r.name]
+                            .cutover
+                            .as_ref()
+                            .is_some_and(|p| p.phase == CutoverPhase::Stopping)
+                        && let Some(process) = r.process.clone()
+                    {
+                        self.state.agents.get_mut(&r.name).unwrap().handle =
+                            Handle::Terminal(process);
+                    }
+                    cant_restart(&r.name, &e)
+                }
             }
         } else {
-            let (process, waited) = (r.process.as_ref().unwrap(), r.since.elapsed());
-            if process.alive() && waited < Duration::from_secs(12) {
+            let process = r.process.as_ref().filter(|p| p.alive());
+            let waited = r.since.elapsed();
+            if let Some(process) = process
+                && waited < Duration::from_secs(12)
+            {
                 if waited >= Duration::from_secs(10) {
                     platform::kill(process.pid);
                 }
                 self.relaunch = Some(r);
                 return Ok(());
             }
-            let pid = process.pid;
-            let resumed = if process.alive() {
-                Err(anyhow::anyhow!("its old Claude (pid {pid}) did not exit"))
+            let resumed = if let Some(process) = process {
+                Err(anyhow::anyhow!(
+                    "its old Claude (pid {}) did not exit",
+                    process.pid
+                ))
             } else {
                 // The relaunch checked the login just before it stopped the session.
                 self.claude.login_checked = true;
@@ -367,20 +512,41 @@ impl Supervisor {
                 resumed
             };
             match resumed {
+                Ok(()) if r.moved => {
+                    if let Some(a) = self.state.agents.get_mut(&r.name) {
+                        a.paused = None;
+                    }
+                    return self.save();
+                }
                 Ok(()) => return Ok(()),
                 Err(e) => restart_failed(&r.name, &e),
             }
         };
-        self.state.block(&r.name, "startup".into(), why);
+        if cutover {
+            self.fail_lead_cutover(why);
+            return self.save();
+        }
+        // One attempt per move: a relaunch that fails blocks the cook instead of retrying.
+        if let Some(a) = self.state.agents.get_mut(&r.name) {
+            a.moving = false;
+        }
+        self.state
+            .block(&r.name, BlockKind::Startup, "startup".into(), why);
         self.save()
     }
     /// Whether the agent is an idle session from before the delivery mod, waiting to be relaunched.
     fn awaits_relaunch(&self, a: &Agent) -> bool {
+        if let Some(cutover) = &a.cutover {
+            return matches!(
+                cutover.phase,
+                CutoverPhase::Requested | CutoverPhase::Stopping
+            );
+        }
         a.backend == Backend::Claude
             && !a.busy
             && a.released.is_none()
             && matches!(a.handle, Handle::Hosted(_))
-            && !claude::mailbox(&self.home, a).exists()
+            && (a.moving || !claude::mailbox(&self.home, a).exists())
     }
     /// Starts relaunching the next idle session that predates the delivery mod, or returns the
     /// block for one that can't be.
@@ -390,15 +556,40 @@ impl Supervisor {
             .agents
             .values()
             .filter(|a| self.awaits_relaunch(a));
-        let names: Vec<_> = names.map(|a| a.name.clone()).collect();
+        let mut names: Vec<_> = names.map(|a| a.name.clone()).collect();
+        names.sort_by_key(|name| self.state.agents[name].cutover.is_none());
         for name in names {
             // A session that exited has its mailbox retired; it is not this one.
             let a = &self.state.agents[&name];
-            if !a.handle.alive(&mut *self.host) {
+            let alive = a.handle.alive(&mut *self.host);
+            let cutover = a.cutover.as_ref();
+            if let Some(plan) = cutover
+                && (!alive
+                    || (plan.phase == CutoverPhase::Stopping
+                        && matches!(a.handle, Handle::Terminal(_))))
+            {
+                let (execution, process) = (a.execution.clone(), a.handle.process(&*self.host));
+                self.begin_lead_stop()?;
+                self.relaunch = Some(Relaunch {
+                    name,
+                    execution,
+                    process,
+                    login: None,
+                    since: std::time::Instant::now(),
+                    moved: false,
+                });
+                return Ok(None);
+            }
+            if !alive {
                 continue;
             }
             // A launch can't enter a deleted folder, so the session stays until the folder is back.
             if !a.cwd.is_dir() {
+                if cutover.is_some() {
+                    self.fail_lead_cutover("Its project folder no longer exists.".into());
+                    self.save()?;
+                    continue;
+                }
                 if a.blocked.is_none() {
                     let why = format!(
                         "{name}'s Claude started before kitchen's delivery mod, and kitchen left it running because its folder {} no longer exists. Recreate the folder and kitchen restarts it on the mod with its conversation, or run kitchen clock-out {name}.",
@@ -409,21 +600,35 @@ impl Supervisor {
                 continue;
             }
             if !claude::can_resume(a) {
+                if cutover.is_some() {
+                    self.fail_lead_cutover("Its saved transcript is missing.".into());
+                    self.save()?;
+                    continue;
+                }
                 fs::create_dir_all(claude::mailbox(&self.home, a))?;
+                self.state.agents.get_mut(&name).unwrap().moving = false;
                 let e = anyhow::anyhow!("its saved transcript is missing");
                 return Ok(Some((name.clone(), cant_restart(&name, &e))));
             }
             // What a relaunch needs is checked while the original still runs.
-            let process = match &a.handle {
-                Handle::Hosted(h) => self.host.process(h),
-                _ => None,
+            let process = a.handle.process(&*self.host);
+            // The supervisor's own login says nothing about another account's; that launch is
+            // checked by starting it.
+            let account = cutover.map_or(&a.account, |p| &p.account);
+            let login: fn() -> Result<()> = if (a.moving || cutover.is_some()) && account.is_some()
+            {
+                || Ok(())
+            } else {
+                self.login
             };
+            let (execution, moved) = (a.execution.clone(), a.moving);
             self.relaunch = Some(Relaunch {
                 name,
-                execution: a.execution.clone(),
+                execution,
                 process,
-                login: Some(std::thread::spawn(self.login)),
+                login: Some(std::thread::spawn(login)),
                 since: std::time::Instant::now(),
+                moved,
             });
             return Ok(None);
         }
@@ -457,8 +662,14 @@ impl Supervisor {
         }
         self.drain_events()?;
         if let Some(a) = self.state.agents.get(name) {
-            let outlives = adapter(&mut self.claude, &mut self.codex, &mut self.agy, a.backend)
-                .turns_outlive_ui();
+            let outlives = adapter(
+                &mut self.claude,
+                &mut self.codex,
+                &mut self.agy,
+                &mut self.hermes,
+                a.backend,
+            )
+            .turns_outlive_ui();
             if (outlives && a.prompt.is_some()) || a.handle.alive(&mut *self.host) {
                 bail!(
                     "agent already running: {name}; send a ticket or clock it out before rehiring"
@@ -476,6 +687,8 @@ impl Supervisor {
             effort,
             permissions,
             overlay,
+            account,
+            record_lifecycle,
         } = profile;
         if role != "sous" {
             claude::write_role(&self.home, role)?;
@@ -506,32 +719,54 @@ impl Supervisor {
             transcript: None,
             imported: false,
             reported_turns: None,
+            moving: false,
+            carry: false,
+            cutover: None,
             overlay,
+            account,
         };
-        let hired = adapter(&mut self.claude, &mut self.codex, &mut self.agy, backend).hire(
-            &self.home,
-            &self.state,
-            &mut agent,
-        )?;
+        let hired = adapter(
+            &mut self.claude,
+            &mut self.codex,
+            &mut self.agy,
+            &mut self.hermes,
+            backend,
+        )
+        .hire(&self.home, &self.state, &mut agent)?;
         if let Some(launch) = &hired {
             agent.handle = match terminal {
                 Some(pid) => Handle::Terminal(platform::Process::capture(pid)?),
                 None => Handle::Hosted(self.host.start(launch)?),
             };
         }
-        let replaced = self.state.agents.contains_key(name);
+        let replaced_agent = self.state.agents.get(name).cloned();
+        let replaced = replaced_agent.is_some();
         if hired.is_none() {
             // A new cook's conversation already exists outside kitchen, so it is saved before its
             // first turn. A replaced cook stays on record until that turn starts, even if the
             // supervisor stops first.
             if !replaced {
                 self.state.agents.insert(name.into(), agent.clone());
+                if record_lifecycle {
+                    self.state
+                        .record_lifecycle(&agent, LifecycleKind::Hired, "hired");
+                }
                 self.save()?;
             }
-            let turn = adapter(&mut self.claude, &mut self.codex, &mut self.agy, backend)
-                .bootstrap(&self.home, &agent);
+            let turn = adapter(
+                &mut self.claude,
+                &mut self.codex,
+                &mut self.agy,
+                &mut self.hermes,
+                backend,
+            )
+            .bootstrap(&self.home, &agent);
             if turn.is_err() && !replaced {
                 self.state.agents.remove(name);
+                // No status read runs during a hire, so no client has seen this record.
+                self.state
+                    .lifecycle
+                    .retain(|event| event.execution != execution);
                 self.save()?;
             }
             let turn = turn?;
@@ -544,8 +779,18 @@ impl Supervisor {
         if replaced {
             self.interrupt(name, "agent replaced before completing its tickets");
         }
+        // A new cook saved before its first turn has its hire on record already.
+        let recorded = hired.is_none() && !replaced;
         let foreground = terminal.and(hired);
         let view = agent.handle.view(&*self.host);
+        if record_lifecycle && !recorded {
+            if let Some(old) = &replaced_agent {
+                self.state
+                    .record_lifecycle(old, LifecycleKind::ClockedOut, "replaced");
+            }
+            self.state
+                .record_lifecycle(&agent, LifecycleKind::Hired, "hired");
+        }
         self.state.agents.insert(name.into(), agent);
         self.save()?;
         Ok(json!({"agent":name,"execution":execution,"view":view,"launch":foreground}))
@@ -559,8 +804,229 @@ impl Supervisor {
             }
         }
     }
+    /// Points a Claude cook at another account and queues its relaunch there, which resumes its
+    /// conversation once its turn has ended. The transcript is copied at that relaunch, after the
+    /// old session has exited, so the copy holds the whole conversation.
+    fn move_agent(&mut self, name: &str, account: Option<String>) -> Result<Value> {
+        self.drain_events()?;
+        let a = self
+            .state
+            .agents
+            .get(name)
+            .with_context(|| self.unknown_agent(name))?;
+        if a.backend != Backend::Claude {
+            bail!(
+                "kitchen move is for Claude cooks; clock {name} out and hire it again on the other account"
+            );
+        }
+        if a.cutover.is_some() {
+            bail!("the sous already has an account cutover");
+        }
+        if a.account == account {
+            bail!("{name} already runs on that account");
+        }
+        if let Some(account) = &account {
+            crate::kitchen_json::read(&self.home)?.launcher(account)?;
+        }
+        if !claude::can_resume(a) {
+            bail!(
+                "{name} has no saved conversation to move; clock it out and hire it again with --account"
+            );
+        }
+        let from = a.account.clone();
+        let a = self.state.agents.get_mut(name).unwrap();
+        a.account = account.clone();
+        (a.moving, a.carry) = (true, true);
+        let label = |x: &Option<String>| x.clone().unwrap_or_else(|| "your own login".into());
+        let text = format!(
+            "{name} moves from {} to {} when its current turn ends.",
+            label(&from),
+            label(&account)
+        );
+        let key = format!("{}:move", a.execution);
+        self.state.untracked(name, key, text.clone(), "moved");
+        self.save()?;
+        Ok(json!({"agent": name, "from": from, "to": account, "message": text}))
+    }
+
+    fn cutover_lead(&mut self, name: &str, account: Option<String>) -> Result<Value> {
+        if name != "sous" {
+            bail!("--cutover is for the sous");
+        }
+        self.drain_events()?;
+        let a = self
+            .state
+            .agents
+            .get(name)
+            .context("the sous is not running")?;
+        if a.role != "sous" || a.backend != Backend::Claude {
+            bail!("--cutover requires the real Claude sous");
+        }
+        let failed = a
+            .cutover
+            .as_ref()
+            .filter(|plan| plan.phase == CutoverPhase::Failed);
+        if (a.cutover.is_some() && failed.is_none())
+            || a.moving
+            || a.carry
+            || self.relaunch.as_ref().is_some_and(|r| r.name == name)
+        {
+            bail!("the sous already has a restart or account move pending");
+        }
+        if failed.is_none() && a.account == account {
+            bail!("the sous already runs on that account");
+        }
+        if failed.is_none()
+            && (!a.ready || !a.handle.process(&*self.host).is_some_and(|p| p.alive()))
+        {
+            bail!("the sous is not running a ready Claude session");
+        }
+        // A failed launch may still be exiting. The normal stop-and-wait sequence may finish
+        // stopping it, but a live process without a known identity must never be replaced.
+        if failed.is_some()
+            && a.handle.alive(&mut *self.host)
+            && !a.handle.process(&*self.host).is_some_and(|p| p.alive())
+        {
+            bail!(
+                "cannot identify the failed sous process; stop it from its terminal before trying the cutover again"
+            );
+        }
+        if !a.cwd.is_dir() || !claude::can_resume(a) {
+            bail!("the sous needs its project folder and saved transcript for an account cutover");
+        }
+        if let Some(account) = &account {
+            crate::kitchen_json::read(&self.home)?.account_config_dir(&self.home, account)?;
+        }
+        let from = a.account.clone();
+        let interrupted = failed.is_some_and(|p| p.interrupted);
+        let failed_replacement = failed.is_some_and(|p| p.failed_replacement);
+        let previous = self
+            .state
+            .agents
+            .get_mut(name)
+            .unwrap()
+            .cutover
+            .replace(LeadCutover {
+                account: account.clone(),
+                phase: CutoverPhase::Requested,
+                interrupted,
+                failed_replacement,
+            });
+        if let Err(error) = self.save() {
+            self.state.agents.get_mut(name).unwrap().cutover = previous;
+            return Err(error);
+        }
+        Ok(json!({"agent": name, "from": from, "to": account, "status": "pending"}))
+    }
+
+    fn begin_lead_stop(&mut self) -> Result<()> {
+        let lead = self.state.agents.get_mut("sous").unwrap();
+        let cutover = lead.cutover.as_mut().unwrap();
+        let previous = cutover.clone();
+        cutover.phase = CutoverPhase::Stopping;
+        // A posted but unclaimed ticket has no prompt of its own. Its original queue entry will
+        // go back to waiting after the old process exits.
+        if !cutover.failed_replacement {
+            cutover.interrupted |= lead.prompt.is_some()
+                || lead.released.is_some()
+                || (lead.busy && lead.active.is_none());
+        }
+        if let Err(error) = self.save() {
+            self.state.agents.get_mut("sous").unwrap().cutover = Some(previous);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn fail_lead_cutover(&mut self, mut reason: String) {
+        let lead = self.state.agents.get_mut("sous").unwrap();
+        let plan = lead.cutover.as_mut().unwrap();
+        if plan.phase == CutoverPhase::Requested
+            && !plan.failed_replacement
+            && lead.handle.alive(&mut *self.host)
+            && lead.handle.process(&*self.host).is_some_and(|p| p.alive())
+        {
+            lead.cutover = None;
+            self.state.untracked(
+                "sous",
+                format!("cutover-failed:{}", uuid::Uuid::new_v4()),
+                format!("Kitchen kept the sous on its current account. The account cutover failed before stopping it: {reason}"),
+                "warning",
+            );
+            return;
+        }
+        let checking_replacement = plan.checking_replacement();
+        plan.failed_replacement |= checking_replacement;
+        if checking_replacement && lead.handle.alive(&mut *self.host) {
+            if let Some(process) = lead.handle.process(&*self.host) {
+                if let Err(error) = lead.handle.stop(&mut *self.host) {
+                    reason.push_str(&format!(
+                        " Kitchen could not stop the failed replacement: {error:#}."
+                    ));
+                }
+                // A pane can be gone even when its process is still exiting, including after
+                // a stop error. Keep the exact process on record through an explicit retry.
+                lead.handle = Handle::Terminal(process);
+            } else {
+                reason.push_str(" Kitchen could not identify the failed replacement's process. Stop it from its terminal before retrying.");
+            }
+        }
+        plan.phase = CutoverPhase::Failed;
+        reason.push_str(" After the old process exits, run kitchen open --resume to restore the previous login. Run kitchen move --cutover --account NAME -- sous to choose a named login, or kitchen move --cutover -- sous to use your own login.");
+        lead.blocked = None;
+        lead.ready = false;
+        lead.context = None;
+        lead.startup_deadline = None;
+        self.state
+            .block("sous", BlockKind::Startup, "startup".into(), reason);
+    }
+
+    /// Copies a moved cook's transcript into its new account's config folder, where `--resume`
+    /// looks for it, and points the cook at the copy. Run once the old session has exited, so
+    /// nothing more is written to the original. A transcript that is gone is left for the resume
+    /// to find missing, which starts a fresh conversation.
+    fn carry_transcript(&mut self, name: &str) -> Result<()> {
+        let a = &self.state.agents[name];
+        let Some(transcript) = a.transcript.clone().filter(|t| t.is_file()) else {
+            if a.cutover.is_some() {
+                bail!("the sous's saved transcript is missing");
+            }
+            return Ok(());
+        };
+        let account = a.cutover.as_ref().map_or(&a.account, |p| &p.account);
+        let config = match account {
+            Some(account) => {
+                crate::kitchen_json::read(&self.home)?.account_config_dir(&self.home, account)?
+            }
+            None => claude::own_config_dir(),
+        };
+        let project = transcript.parent().and_then(Path::file_name);
+        let copy = config
+            .join("projects")
+            .join(project.unwrap_or_default())
+            .join(transcript.file_name().unwrap_or_default());
+        if copy != transcript {
+            fs::create_dir_all(copy.parent().unwrap())?;
+            let mut private = tempfile::NamedTempFile::new_in(copy.parent().unwrap())?;
+            std::io::copy(&mut fs::File::open(&transcript)?, &mut private)?;
+            private
+                .persist(&copy)
+                .with_context(|| format!("copy {name}'s conversation to {}", copy.display()))?;
+        }
+        self.state.agents.get_mut(name).unwrap().transcript = Some(copy);
+        Ok(())
+    }
     fn resume_agent(&mut self, name: &str, terminal: Option<u32>) -> Result<Value> {
         self.drain_events()?;
+        let agent = &self.state.agents[name];
+        // A queued relaunch may have observed a dead pane without finding a PID. Check the
+        // saved handle again before launch, including when an operator runs open --resume.
+        if agent.cutover.is_some() && agent.handle.alive(&mut *self.host) {
+            bail!("the sous's previous process has not exited");
+        }
+        if self.state.agents[name].carry || self.state.agents[name].cutover.is_some() {
+            self.carry_transcript(name)?;
+        }
         let saved = &self.state.agents[name];
         // A cook saved with the sous role by an older release has no cook prompt to write, and a
         // Codex thread keeps the role text it was hired with.
@@ -568,12 +1034,18 @@ impl Supervisor {
             claude::write_role(&self.home, &saved.role)?;
         }
         let backend = saved.backend;
-        let reopened = adapter(&mut self.claude, &mut self.codex, &mut self.agy, backend).reopen(
-            &self.home,
-            &self.state,
-            saved,
-        );
+        let reopened = adapter(
+            &mut self.claude,
+            &mut self.codex,
+            &mut self.agy,
+            &mut self.hermes,
+            backend,
+        )
+        .reopen(&self.home, &self.state, saved);
         if let Err(error) = reopened {
+            if saved.cutover.is_some() {
+                return Err(error.context("could not resume the sous's saved conversation"));
+            }
             return self.fresh_after_resume_failure(name, terminal, &format!("{error:#}"));
         }
         // Reconnecting may have reconciled the saved turn.
@@ -586,10 +1058,35 @@ impl Supervisor {
         a.execution = uuid::Uuid::new_v4().to_string();
         a.ready = false;
         a.blocked = None;
+        // Whichever restart this is, it launches on the account a move chose.
+        (a.moving, a.carry) = (false, false);
         a.startup_deadline = Some(crate::pause::now() + 30);
-        let adapter = adapter(&mut self.claude, &mut self.codex, &mut self.agy, backend);
-        let launch = adapter.launch(&self.home, &a, true)?;
-        if !adapter.turns_outlive_ui() {
+        if let Some(plan) = &mut a.cutover {
+            a.account = plan.account.clone();
+            a.context = None;
+            a.paused = None;
+            a.released = None;
+            plan.phase = CutoverPhase::AwaitingSession;
+            plan.failed_replacement = false;
+        }
+        // A named account launches through its own login instead of the supervisor's login.
+        let named_cutover = a.cutover.is_some() && a.account.is_some();
+        let login_checked = self.claude.login_checked;
+        self.claude.login_checked |= named_cutover;
+        let adapter = adapter(
+            &mut self.claude,
+            &mut self.codex,
+            &mut self.agy,
+            &mut self.hermes,
+            backend,
+        );
+        let launch = adapter.launch(&self.home, &a, true);
+        let turns_outlive_ui = adapter.turns_outlive_ui();
+        if named_cutover {
+            self.claude.login_checked = login_checked;
+        }
+        let launch = launch?;
+        if !turns_outlive_ui {
             if let Some(ticket) = &a.active {
                 self.state.report(
                     ticket,
@@ -606,6 +1103,11 @@ impl Supervisor {
             Some(pid) => Handle::Terminal(platform::Process::capture(pid)?),
             None => Handle::Hosted(self.host.start(&launch)?),
         };
+        if a.cutover.is_some() {
+            // The new process has not checked in yet. Keep reporting the previous account until
+            // Claude confirms it reopened the same conversation on the new launch.
+            a.account = old.account.clone();
+        }
         let result = json!({"agent":name,"execution":a.execution,"session":a.session,"resumed":true,"view":a.handle.view(&*self.host),"launch":terminal.map(|_| launch)});
         self.state.agents.insert(name.into(), a);
         if name == "sous" {
@@ -628,6 +1130,7 @@ impl Supervisor {
         self.drain_events()?;
         let old = self.state.agents[name].clone();
         self.codex.retire(&old);
+        self.hermes.retire(&old);
         self.drain_events()?;
         let old = self.state.agents[name].clone();
         old.handle.stop(&mut *self.host)?;
@@ -643,6 +1146,8 @@ impl Supervisor {
                 effort: old.effort.clone(),
                 permissions: old.permissions,
                 overlay: old.overlay.clone(),
+                account: old.account.clone(),
+                record_lifecycle: false,
             },
         );
         match fresh {
@@ -686,12 +1191,13 @@ impl Supervisor {
                 .and_then(|p| p.file_name())
                 .map(|k| format!("kitchen:{}", k.to_string_lossy()))
         };
+        let living = self.living();
         let agents: Vec<_> = self
             .state
             .agents
             .values()
             .map(|a| {
-                let state = a.state(a.handle.alive(&mut *self.host));
+                let state = a.state(a.handle.alive_in(living.as_ref(), &mut *self.host));
                 let own_sous = if a.name == "sous" { None } else { sous.clone() };
                 json!({"name": a.name, "role": a.role, "state": state, "busy": state == "busy", "sous": own_sous})
             })
@@ -722,7 +1228,7 @@ impl Supervisor {
     }
     pub fn command(&mut self, request: &Request) -> Result<Value> {
         match request {
-            Request::Wake => Ok(json!({"ok":true,"backends":["claude","codex","agy"]})),
+            Request::Wake => Ok(json!({"ok":true,"backends":["claude","codex","agy","hermes"]})),
             Request::Open {
                 resume,
                 attach,
@@ -772,6 +1278,15 @@ impl Supervisor {
                 if let Some(a) = self.state.agents.get("sous")
                     && a.handle.alive(&mut *self.host)
                 {
+                    if *resume
+                        && a.cutover
+                            .as_ref()
+                            .is_some_and(|p| p.phase == CutoverPhase::Failed)
+                    {
+                        bail!(
+                            "the sous process from a failed cutover is still running; wait for it to exit or retry with kitchen move --cutover"
+                        );
+                    }
                     if *attach && let Handle::Hosted(h) = &a.handle {
                         let attach = self.host.attach(h)?;
                         return self.opened(json!({"attach":attach,"warnings":warnings}));
@@ -791,9 +1306,35 @@ impl Supervisor {
                         .get("sous")
                         .is_some_and(|a| a.session.is_some())
                 {
-                    let mut result = self.resume_agent("sous", *terminal_pid)?;
+                    let lead = self.state.agents.get_mut("sous").unwrap();
+                    let failed = lead
+                        .cutover
+                        .as_mut()
+                        .filter(|p| p.phase == CutoverPhase::Failed);
+                    let restoring = failed.is_some();
+                    if let Some(plan) = failed {
+                        plan.account.clone_from(&lead.account);
+                    }
+                    let result = self.resume_agent("sous", *terminal_pid);
+                    if let Err(error) = &result
+                        && restoring
+                    {
+                        self.fail_lead_cutover(format!(
+                            "Kitchen could not restore the sous's previous login: {error:#}."
+                        ));
+                        self.save()?;
+                    }
+                    let mut result = result?;
                     result["warnings"] = json!(warnings);
                     return self.opened(result);
+                }
+                if self
+                    .state
+                    .agents
+                    .get("sous")
+                    .is_some_and(|a| a.cutover.is_some())
+                {
+                    bail!("the sous has a saved account cutover; use kitchen open --resume");
                 }
                 let result = self.add(
                     "sous",
@@ -806,6 +1347,8 @@ impl Supervisor {
                         effort: effort.clone(),
                         permissions,
                         overlay: Value::Null,
+                        account: None,
+                        record_lifecycle: false,
                     },
                 )?;
                 self.opened(result)
@@ -817,6 +1360,7 @@ impl Supervisor {
                 cwd,
                 model,
                 effort,
+                account,
             } => {
                 if name == "sous" {
                     bail!("sous is reserved");
@@ -826,6 +1370,20 @@ impl Supervisor {
                 }
                 if !self.state.agents.contains_key("sous") {
                     bail!("open the kitchen first");
+                }
+                if let Some(account) = account {
+                    let file = crate::kitchen_json::read(&self.home)?;
+                    match backend {
+                        Backend::Claude => {
+                            file.launcher(account)?;
+                        }
+                        Backend::Codex => {
+                            file.codex_home(account)?;
+                        }
+                        Backend::Agy | Backend::Hermes => {
+                            bail!("--account is for Claude or Codex cooks; hire without it")
+                        }
+                    }
                 }
                 self.add(
                     name,
@@ -838,6 +1396,8 @@ impl Supervisor {
                         effort: effort.clone(),
                         permissions: settings::for_kitchen(&self.home)?.permissions,
                         overlay: Value::Null,
+                        account: account.clone(),
+                        record_lifecycle: true,
                     },
                 )
             }
@@ -855,7 +1415,14 @@ impl Supervisor {
                     .get(name)
                     .with_context(|| self.unknown_agent(name))?;
 
-                if !matches!(a.handle, Handle::Starting) && !a.handle.alive(&mut *self.host) {
+                let lead_moving = a
+                    .cutover
+                    .as_ref()
+                    .is_some_and(|p| p.phase != CutoverPhase::Failed);
+                if !lead_moving
+                    && !matches!(a.handle, Handle::Starting)
+                    && !a.handle.alive(&mut *self.host)
+                {
                     if name == "sous" {
                         let kitchen = self
                             .home
@@ -888,6 +1455,7 @@ impl Supervisor {
                     from: from.clone(),
                     notice: *notice,
                     queued_at: Some(crate::pause::now()),
+                    finished_at: None,
                 });
                 self.save()?;
                 Ok(json!({"ticket":id,"status":"queued"}))
@@ -942,7 +1510,16 @@ impl Supervisor {
             }
             Request::Release { name } => {
                 let error = self.unknown_agent(name);
+                let a = self.state.agents.get(name);
+                // A stalled ticket goes back to the head of the queue; one just posted is given up.
+                let stalled = a.is_some_and(|a| {
+                    let mut tickets = self.state.tickets.iter();
+                    tickets.any(|t| t.is_posted_to(a) && t.status == "queued")
+                });
                 let a = self.state.agents.get_mut(name).context(error)?;
+                if stalled {
+                    requeue_unclaimed(&self.home, a, &mut self.state.tickets);
+                }
                 a.paused = None;
                 a.blocked = None;
                 let taken = a.active.clone();
@@ -957,8 +1534,9 @@ impl Supervisor {
             Request::Status { full, .. } => {
                 if !*full {
                     let attach = self.attach_command();
+                    let living = self.living();
                     let agents:Vec<_>=self.state.agents.values().map(|a| {
-                        let alive=a.handle.alive(&mut *self.host);
+                        let alive=a.handle.alive_in(living.as_ref(), &mut *self.host);
                         let mut row = json!({"name":a.name,"role":a.role,"backend":a.backend,"model":a.model,"effort":a.effort,"state":a.state(alive),"active":a.active.as_deref().map(crate::state::short),"queued":self.state.tickets.iter().filter(|t|t.cook==a.name && t.status=="queued").count(),"unread":self.state.reports.iter().filter(|r|r.cook==a.name && !r.acknowledged).count(),"ctx_percent":a.context.as_ref().and_then(|c|c.percent),"blocked":a.blocked,"ready":a.ready});
                         let active = self.state.tickets.iter().find(|t| a.active.as_ref() == Some(&t.id));
                         if let Some(at) = active.and_then(|t| t.queued_at) {
@@ -966,6 +1544,18 @@ impl Supervisor {
                         }
                         if let Some(seconds) = delivering_seconds(&self.home, &self.state, a) {
                             row["delivering_seconds"] = json!(seconds);
+                        }
+                        if let Some(limits) = a.context.as_ref().and_then(|c| c.rate_limits.as_ref()) {
+                            row["rate_limits"] = limits.clone();
+                        }
+                        if let Some(account) = &a.account {
+                            row["account"] = json!(account);
+                        }
+                        if a.name == "sous" && a.role == "sous" && a.backend == Backend::Claude {
+                            row["lead_cutover"] = json!({
+                                "account": a.account,
+                                "moving": a.cutover.as_ref().is_some_and(|p| p.phase != CutoverPhase::Failed),
+                            });
                         }
                         if a.permissions != Permissions::Auto {
                             row["permissions"] = json!(a.permissions);
@@ -977,7 +1567,7 @@ impl Supervisor {
                     );
                 }
                 self.changes.observe(&self.state);
-                self.full(true, |_| true, |_| true)
+                self.full(true, |_| true, |_| true, |_| true)
             }
             Request::StatusChanges { since, tickets } => {
                 if let Some(since) = since {
@@ -987,7 +1577,8 @@ impl Supervisor {
                     let (t, r) = (&self.changes.tickets, &self.changes.reports);
                     let t: Vec<_> = t.iter().map(|x| x.0 > after).collect();
                     let r: Vec<_> = r.iter().map(|x| x.0 > after).collect();
-                    return self.full(true, |i| t[i], |i| r[i]);
+                    let l: Vec<_> = self.changes.lifecycle.iter().map(|x| x.0 > after).collect();
+                    return self.full(true, |i| t[i], |i| r[i], |i| l[i]);
                 }
                 let all = &self.state.tickets;
                 let mut ids = Vec::new();
@@ -998,7 +1589,9 @@ impl Supervisor {
                     }
                     match named.as_slice() {
                         [] => bail!(
-                            "No ticket with ID {id} in this kitchen. Run `kitchen status --full` to find ticket IDs."
+                            "No ticket with ID {id} in this kitchen. Run `kitchen status --full` to find ticket IDs. Tickets finished over {} hours ago are in {}.",
+                            crate::state::RETENTION_SECS / 3600,
+                            self.home.join("archive.jsonl").display()
                         ),
                         [t] => ids.push(&t.id),
                         _ => bail!(
@@ -1012,7 +1605,7 @@ impl Supervisor {
                     .map(|r| r.ticket.as_ref().is_some_and(|id| ids.contains(&id)))
                     .collect();
                 let t: Vec<_> = all.iter().map(|t| ids.contains(&&t.id)).collect();
-                self.full(false, |i| t[i], |i| r[i])
+                self.full(false, |i| t[i], |i| r[i], |_| false)
             }
             Request::StatusLatest => {
                 let agents = &self.state.agents;
@@ -1030,7 +1623,7 @@ impl Supervisor {
                         latest[i] = true;
                     }
                 }
-                self.full(false, |i| t[i], |i| latest[i])
+                self.full(false, |i| t[i], |i| latest[i], |_| false)
             }
             Request::Attach { name: None } => Ok(json!({"attach":self.host.attach_kitchen()?})),
             Request::Attach { name: Some(name) } => {
@@ -1104,6 +1697,23 @@ impl Supervisor {
                     json!({"agent":a.name,"state":a.state(alive),"lines":screen.lines().collect::<Vec<_>>()}),
                 )
             }
+            Request::Transcript { name } => {
+                let a = self
+                    .state
+                    .agents
+                    .get(name)
+                    .with_context(|| self.unknown_agent(name))?;
+                Ok(serde_json::to_value(crate::transcript::Source {
+                    agent: a.name.clone(),
+                    backend: a.backend,
+                    session: a.session.clone(),
+                    path: a.transcript.clone(),
+                    codex_home: match a.backend {
+                        Backend::Codex => Some(crate::codex::home_of(&self.home, a)?),
+                        _ => None,
+                    },
+                })?)
+            }
             Request::Press {
                 name,
                 key: input,
@@ -1144,6 +1754,10 @@ impl Supervisor {
                     Ok(json!({"typed":true}))
                 }
             }
+            Request::Move { name, account } => self.move_agent(name, account.clone()),
+            Request::Cutover { name, account } => self
+                .cutover_lead(name, account.clone())
+                .context("lead cutover refused"),
             Request::ClockOut { name } => {
                 if name == "sous" {
                     bail!("use close to stop the sous");
@@ -1154,13 +1768,13 @@ impl Supervisor {
                     .agents
                     .get(name)
                     .with_context(|| self.unknown_agent(name))?;
-                let warnings = self.codex.retire(a);
+                let mut warnings = self.codex.retire(a);
+                warnings.extend(self.hermes.retire(a));
                 self.drain_events()?;
                 self.state.agents[name].handle.stop(&mut *self.host)?;
                 self.interrupt(name, "cook clocked out");
-                if let Some(a) = self.state.agents.remove(name) {
-                    claude::retire(&self.home, &a);
-                }
+                let a = self.remove_agent(name);
+                claude::retire(&self.home, &a);
                 self.save()?;
                 Ok(json!({"clocked_out":name,"warnings":warnings}))
             }
@@ -1176,8 +1790,10 @@ impl Supervisor {
                 for a in self.state.agents.values() {
                     if suspend {
                         warnings.extend(self.codex.interrupt(a));
+                        warnings.extend(self.hermes.interrupt(a));
                     } else {
-                        let failures = self.codex.retire(a);
+                        let mut failures = self.codex.retire(a);
+                        failures.extend(self.hermes.retire(a));
                         if !failures.is_empty() {
                             unconfirmed.insert(a.name.clone());
                         }
@@ -1235,7 +1851,7 @@ impl Supervisor {
                         .collect();
                     for name in names {
                         self.interrupt(&name, "kitchen closed");
-                        self.state.agents.remove(&name);
+                        self.remove_agent(&name);
                     }
                     if self.home.join("notes").exists() {
                         fs::remove_dir_all(self.home.join("notes"))?;
@@ -1293,14 +1909,58 @@ impl Supervisor {
             self.event(&name, fact);
         }
     }
+
+    fn check_in(&mut self, name: &str) {
+        let a = self.state.agents.get_mut(name).unwrap();
+        if let Some(plan) = &a.cutover {
+            if plan.phase != CutoverPhase::AwaitingMailbox {
+                return;
+            }
+            let plan = a.cutover.take().unwrap();
+            a.account = plan.account;
+            if plan.interrupted {
+                let ticket = Ticket {
+                    id: self.state.ticket_id(),
+                    cook: name.into(),
+                    text: "Your account changed while you were working. Continue the interrupted work from this conversation. Check what already happened before repeating any action.".into(),
+                    status: "queued".into(),
+                    origin: None,
+                    reply_to: None,
+                    from: Some(CUTOVER_NOTICE_SENDER.into()),
+                    notice: true,
+                    queued_at: Some(crate::pause::now()),
+                    finished_at: None,
+                };
+                self.state.tickets.push(ticket);
+            }
+        }
+        self.state.check_in(name);
+    }
+
     fn event(&mut self, name: &str, kind: Lifecycle<'_>) {
         let Some(a) = self.state.agents.get_mut(name) else {
             return;
         };
+        if a.cutover.as_ref().is_some_and(|p| p.failed_replacement) {
+            return;
+        }
         match kind {
             Lifecycle::Started { session } => {
                 let ready = a.backend != Backend::Claude || claude::mod_ready(&self.home, a);
                 let changed = a.session.as_deref().unwrap_or(&a.execution) != session;
+                if let Some(plan) = &mut a.cutover
+                    && plan.checking_replacement()
+                {
+                    if changed {
+                        self.fail_lead_cutover("Claude started a different conversation. The saved sous conversation and queue were kept.".into());
+                        return;
+                    }
+                    plan.phase = CutoverPhase::AwaitingMailbox;
+                    if ready {
+                        self.check_in(name);
+                    }
+                    return;
+                }
                 a.session = Some(session.into());
                 if changed {
                     a.busy = false;
@@ -1308,12 +1968,14 @@ impl Supervisor {
                     a.blocked = None;
                     a.ticket_prompt = None;
                     a.context = None;
-                    if let Some(id) = a.active.take() {
+                    if !requeue_unclaimed(&self.home, a, &mut self.state.tickets)
+                        && let Some(id) = a.active.take()
+                    {
                         self.state.report(&id,"conversation switched before the ticket finished; send a new ticket if needed".into(),"interrupted");
                     }
                 }
                 if ready {
-                    self.state.check_in(name);
+                    self.check_in(name);
                 }
             }
             Lifecycle::Prompt { prompt, tickets } => {
@@ -1321,6 +1983,14 @@ impl Supervisor {
                 a.busy = true;
                 a.paused = None;
                 a.prompt = prompt.map(String::from);
+                if let Some(plan) = &mut a.cutover
+                    && matches!(
+                        plan.phase,
+                        CutoverPhase::Requested | CutoverPhase::Stopping | CutoverPhase::Failed
+                    )
+                {
+                    plan.interrupted = true;
+                }
                 // A turn starts only once the one before it ended, so a released turn is over.
                 if prompt.is_some() && a.released.is_some() && a.prompt != a.released {
                     a.released = None;
@@ -1338,20 +2008,33 @@ impl Supervisor {
             }
             Lifecycle::Blocked { prompt, text } => {
                 if Some(prompt) == a.prompt.as_deref() {
-                    self.state.block(name, prompt.into(), text);
+                    self.state
+                        .block(name, BlockKind::Approval, prompt.into(), text);
                 }
             }
             Lifecycle::UiRead => {
                 if matches!(a.handle, Handle::Hosted(_)) && a.startup_deadline.is_some() {
-                    self.state.check_in(name);
+                    self.check_in(name);
                 }
             }
-            Lifecycle::Approval { id, text } => self.state.block(name, id, text),
+            Lifecycle::Approval { id, text } => {
+                self.state.block(name, BlockKind::Approval, id, text)
+            }
             Lifecycle::Finished {
                 prompt,
                 text,
                 silent,
             } => {
+                if let Some(plan) = &mut a.cutover
+                    && matches!(
+                        plan.phase,
+                        CutoverPhase::Requested | CutoverPhase::Stopping | CutoverPhase::Failed
+                    )
+                    && (a.prompt.as_deref() == Some(prompt)
+                        || (!a.busy && a.released.as_deref() == Some(prompt)))
+                {
+                    plan.interrupted = false;
+                }
                 self.state
                     .finish_turn(name, Some(prompt), text, "completed", silent);
             }
@@ -1406,14 +2089,18 @@ impl Supervisor {
             Lifecycle::Context(usage) => a.context = Some(usage),
             Lifecycle::Transcript(path) => a.transcript = Some(path.into()),
             Lifecycle::Checkpoint(turns) => a.reported_turns = Some(turns),
-            Lifecycle::CheckedIn => self.state.check_in(name),
+            Lifecycle::CheckedIn => self.check_in(name),
             // Its queue waits; the report key is the stop's mark, so one stop is reported once.
             Lifecycle::Stopped(Some(mark)) => {
                 let text = format!(
                     "Cook {name} was stopped (Esc or Ctrl+C). Its Claude takes no kitchen tickets until someone types at it, so its queue waits.\nTo resume, type any line and press Enter: `kitchen type {name} ok --expect ❯`, then `kitchen press {name} Enter --expect ok`. Its queued tickets then go out on their own."
                 );
+                if a.is_stalled() {
+                    a.blocked = None;
+                }
                 a.blocked.get_or_insert(crate::state::Blocked {
                     id: claude::STOPPED.into(),
+                    kind: Some(BlockKind::Stopped),
                     reason: "stopped; Claude takes no tickets until someone types at it".into(),
                     since: crate::pause::now(),
                     reported: true,
@@ -1431,10 +2118,18 @@ impl Supervisor {
                     a.blocked = None;
                 }
                 match refused {
-                    None if name == "sous" => (t.status, a.active) = ("completed".into(), None),
+                    None if name == "sous" => {
+                        (t.status, a.active) = ("completed".into(), None);
+                        t.finished_at = Some(crate::pause::now());
+                    }
                     None => t.status = "delivered".into(),
                     Some(why) => {
-                        (a.active, a.busy, a.prompt, a.ticket_prompt) = (None, false, None, None);
+                        // A turn someone typed at a cook goes on; only the refused prompt's own is
+                        // over. The sous's prompts aren't matched to its tickets.
+                        if name == "sous" || a.prompt == a.ticket_prompt || a.prompt.is_none() {
+                            (a.busy, a.prompt) = (false, None);
+                        }
+                        (a.active, a.ticket_prompt) = (None, None);
                         let why = format!("Claude refused the ticket: {why}");
                         self.state.report(&ticket, why, "failed");
                     }
@@ -1463,16 +2158,18 @@ impl Supervisor {
                     );
                     let reason =
                         format!("{lost} Run `kitchen peek {name}` before releasing the cook.");
-                    self.state.block_with(name, ticket, reason, text);
+                    let key = format!("attention:{}", uuid::Uuid::new_v4());
+                    let kind = BlockKind::Unconfirmed;
+                    self.state.block_with(name, kind, ticket, reason, text, key);
                 }
             }
-            // Never claimed, the ticket cannot have run, so it goes back to the head of the queue.
-            // A claim that wins the race keeps the ticket for the claimed path instead.
-            Lifecycle::Unclaimed { ticket } => {
-                if !claude::withdraw(&self.home, a, &ticket) {
+            // It cannot have run, so it counts as queued, but it stays posted: a mod that starts
+            // polling again takes it and ends the block. Any other prompt clears the block too; while the post still waits it comes
+            // back, and one wait is reported once.
+            Lifecycle::Unclaimed { ticket, posted } => {
+                if claude::pickup(&self.home, a, &ticket) != claude::Pickup::Waiting {
                     return;
                 }
-                a.active = None;
                 if a.prompt.is_none() {
                     a.busy = false;
                 }
@@ -1480,12 +2177,26 @@ impl Supervisor {
                     t.status = "queued".into();
                 }
                 let short = crate::state::short(&ticket);
-                let stalled = "Claude stopped picking up tickets; ticket requeued";
+                let stalled = "Claude stopped picking up tickets";
                 let text = format!(
-                    "Cook {name} did not take ticket {short} within two minutes. {stalled}. To restart only this cook, keeping its conversation and queue: quit its Claude with /exit in its window (`kitchen attach {name}`; close any open dialog first), then run `kitchen open --resume`."
+                    "Cook {name} did not take ticket {short} within two minutes. {stalled}. The ticket still waits, and goes out on its own if {name} starts taking tickets again. If it doesn't, restart only this cook, keeping its conversation and queue: quit its Claude with /exit in its window (`kitchen attach {name}`; close any open dialog first), then run `kitchen open --resume`."
                 );
-                let reason = format!("{stalled}; restart the cook.");
-                self.state.block_with(name, ticket, reason, text);
+                let reason = format!(
+                    "{stalled}; its ticket waits and goes out if it starts again. If it doesn't, restart the cook."
+                );
+                let key = format!("unclaimed:{ticket}:{posted}");
+                let kind = BlockKind::Unclaimed;
+                self.state.block_with(name, kind, ticket, reason, text, key);
+            }
+            Lifecycle::Claimed { ticket } => {
+                claude::restart_claim(&self.home, a, &ticket);
+                if a.is_stalled() {
+                    a.blocked = None;
+                }
+                a.busy = true;
+                if let Some(t) = self.state.tickets.iter_mut().find(|t| t.id == ticket) {
+                    t.status = "delivering".into();
+                }
             }
             Lifecycle::Notice { key, text, outcome } => {
                 if outcome == "blocked" {
@@ -1534,9 +2245,15 @@ impl Supervisor {
                 }
                 if matches!(a.handle, Handle::Starting) {
                     let failure = if outcome == "completed" {
-                        match adapter(&mut self.claude, &mut self.codex, &mut self.agy, a.backend)
-                            .launch(&self.home, a, false)
-                            .and_then(|launch| self.host.start(&launch))
+                        match adapter(
+                            &mut self.claude,
+                            &mut self.codex,
+                            &mut self.agy,
+                            &mut self.hermes,
+                            a.backend,
+                        )
+                        .launch(&self.home, a, false)
+                        .and_then(|launch| self.host.start(&launch))
                         {
                             Ok(handle) => {
                                 a.handle = Handle::Hosted(handle);
@@ -1545,14 +2262,23 @@ impl Supervisor {
                                 None
                             }
                             Err(error) => Some(format!(
-                                "Codex role finished but UI launch failed: {error:#}"
+                                "{:?} role finished but UI launch failed: {error:#}",
+                                a.backend
                             )),
                         }
                     } else {
-                        Some(format!("Codex role bootstrap {outcome}: {text}"))
+                        Some(format!("{:?} role bootstrap {outcome}: {text}", a.backend))
                     };
                     if let Some(text) = failure {
-                        let fact = self.codex.failed(a, text);
+                        let fact = if a.backend == Backend::Hermes {
+                            self.hermes.retire(a);
+                            Lifecycle::RecoveryFailed {
+                                text: format!("{text}\nClock out and rehire {name} to continue."),
+                                interrupted: true,
+                            }
+                        } else {
+                            self.codex.failed(a, text)
+                        };
                         self.event(name, fact);
                     }
                 } else if outcome == "failed" {
@@ -1564,7 +2290,16 @@ impl Supervisor {
     fn drain_events(&mut self) -> Result<()> {
         let mut filled_context = false;
         for a in self.state.agents.values_mut() {
-            let adapter = adapter(&mut self.claude, &mut self.codex, &mut self.agy, a.backend);
+            if a.cutover.as_ref().is_some_and(|p| p.failed_replacement) {
+                continue;
+            }
+            let adapter = adapter(
+                &mut self.claude,
+                &mut self.codex,
+                &mut self.agy,
+                &mut self.hermes,
+                a.backend,
+            );
             if let Some(usage) = adapter.context(&self.home, a) {
                 a.context = Some(usage);
                 for report in self.state.reports.iter_mut().filter(|r| {
@@ -1604,8 +2339,14 @@ impl Supervisor {
             fs::remove_file(path)?;
         }
         for &backend in <Backend as clap::ValueEnum>::value_variants() {
-            let events = adapter(&mut self.claude, &mut self.codex, &mut self.agy, backend)
-                .poll(&self.home, &self.state)?;
+            let events = adapter(
+                &mut self.claude,
+                &mut self.codex,
+                &mut self.agy,
+                &mut self.hermes,
+                backend,
+            )
+            .poll(&self.home, &self.state)?;
             if !events.is_empty() {
                 for (name, fact) in events {
                     self.event(&name, fact);
@@ -1777,11 +2518,19 @@ impl Supervisor {
             from: Some(format!("schedule:{schedule}")),
             notice,
             queued_at: Some(now),
+            finished_at: None,
         });
         id
     }
     fn tick(&mut self) -> Result<()> {
         self.drain_events()?;
+        if self.last_prune.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
+            self.last_prune = Some(std::time::Instant::now());
+            // Housekeeping: a failed prune leaves the state whole and is tried again later.
+            if let Err(e) = self.prune_state(crate::pause::now()) {
+                eprintln!("{e:#}");
+            }
+        }
         self.relaunch_without_mod()?;
         self.fire_schedules(crate::pause::now())?;
         let now = crate::pause::now();
@@ -1800,6 +2549,13 @@ impl Supervisor {
         let changed = !overdue.is_empty();
         for name in overdue {
             let a = self.state.agents.get_mut(&name).unwrap();
+            if a.cutover.is_some() {
+                self.fail_lead_cutover(
+                    "The sous did not check in on the saved conversation after changing accounts."
+                        .into(),
+                );
+                continue;
+            }
             let reason = match a.backend {
                 Backend::Claude if !claude::mailbox(&self.home, a).exists() => match a.released {
                     Some(_) => format!(
@@ -1814,7 +2570,8 @@ impl Supervisor {
                     .into(),
             };
             a.ready = false;
-            self.state.block(&name, "startup".into(), reason);
+            self.state
+                .block(&name, BlockKind::Startup, "startup".into(), reason);
         }
         let names: Vec<_> = self.state.agents.keys().cloned().collect();
         if changed {
@@ -1825,23 +2582,36 @@ impl Supervisor {
             .is_none_or(|last| last.elapsed() >= Duration::from_secs(3))
         {
             self.last_liveness = Some(std::time::Instant::now());
+            let living = self.living();
             for name in &names {
                 let a = &self.state.agents[name];
-                // A Claude cook's queued tickets wait for its next execution.
+                if a.cutover.is_some() {
+                    continue;
+                }
+                // A Claude cook's queued tickets wait for its next execution, one still posted to
+                // this execution aside.
                 let outstanding = self.state.tickets.iter().any(|t| {
                     t.cook == *name
                         && t.is_pending()
-                        && (t.status != "queued" || a.backend != Backend::Claude)
+                        && (t.status != "queued"
+                            || a.backend != Backend::Claude
+                            || t.is_posted_to(a))
                 });
                 if matches!(a.handle, Handle::Starting) {
                     continue;
                 }
                 if (a.ready || outstanding || a.startup_deadline.is_some())
-                    && !a.handle.alive(&mut *self.host)
+                    && !a.handle.alive_in(living.as_ref(), &mut *self.host)
                 {
                     // The turn keeps running in the backend; only its UI is gone.
-                    if adapter(&mut self.claude, &mut self.codex, &mut self.agy, a.backend)
-                        .turns_outlive_ui()
+                    if adapter(
+                        &mut self.claude,
+                        &mut self.codex,
+                        &mut self.agy,
+                        &mut self.hermes,
+                        a.backend,
+                    )
+                    .turns_outlive_ui()
                     {
                         let a = self.state.agents.get_mut(name).unwrap();
                         a.ready = false;
@@ -1881,31 +2651,60 @@ impl Supervisor {
         }
         for name in names {
             let a = self.state.agents[&name].clone();
-            if !a.ready || a.busy || a.active.is_some() || a.paused.is_some() || a.blocked.is_some()
+            if !a.ready
+                || a.busy
+                || a.active.is_some()
+                || a.paused.is_some()
+                || a.blocked.is_some()
+                || a.cutover.is_some()
             {
                 continue;
             }
-            if !adapter(&mut self.claude, &mut self.codex, &mut self.agy, a.backend)
-                .accepts_tickets(&a)
+            if !adapter(
+                &mut self.claude,
+                &mut self.codex,
+                &mut self.agy,
+                &mut self.hermes,
+                a.backend,
+            )
+            .accepts_tickets(&a)
                 || (a.backend == Backend::Claude && !claude::mod_ready(&self.home, &a))
             {
                 continue;
             }
-            let Some(index) = self
+            let mut pending = self
                 .state
                 .tickets
                 .iter()
-                .position(|t| t.cook == name && t.status == "queued")
-            else {
+                .enumerate()
+                .filter(|(_, t)| t.cook == name && t.status == "queued");
+            let Some((first, ticket)) = pending.next() else {
                 continue;
+            };
+            // Resume the interrupted lead turn before opening another ticket. The history stays
+            // append-only so status cursors continue to name the same records.
+            let is_continuation =
+                |t: &Ticket| t.notice && t.from.as_deref() == Some(CUTOVER_NOTICE_SENDER);
+            let index = if name == "sous" && !is_continuation(ticket) {
+                pending
+                    .find(|(_, t)| is_continuation(t))
+                    .map_or(first, |(i, _)| i)
+            } else {
+                first
             };
             let t = self.state.tickets[index].clone();
             self.state.tickets[index].status = "delivering".into();
             self.state.agents.get_mut(&name).unwrap().active = Some(t.id.clone());
             self.state.agents.get_mut(&name).unwrap().busy = true;
             self.save()?;
-            let delivered = adapter(&mut self.claude, &mut self.codex, &mut self.agy, a.backend)
-                .deliver(&self.home, &a, &t);
+            let delivered = adapter(
+                &mut self.claude,
+                &mut self.codex,
+                &mut self.agy,
+                &mut self.hermes,
+                a.backend,
+            )
+            .deliver(&self.home, &a, &t);
             match delivered {
                 // A posted Claude ticket stays delivering until its prompt is seen to start.
                 Ok(prompt) => {
@@ -1933,7 +2732,7 @@ impl Supervisor {
         let Some(sous) = self.state.agents.get("sous").cloned() else {
             return Ok(());
         };
-        if !sous.ready {
+        if !sous.ready || sous.cutover.is_some() {
             return Ok(());
         }
         for index in 0..self.state.reports.len() {
@@ -2127,6 +2926,9 @@ struct Profile {
     permissions: Permissions,
     /// A replacement thread keeps the saved cook's `.kitchen.json` overlay; a hire reads the file.
     overlay: Value,
+    account: Option<String>,
+    /// Only an explicit roster addition records a hire, not open or resume recovery.
+    record_lifecycle: bool,
 }
 /// The host `state` keeps its agents in: the one its first agent was saved with, tmux for a
 /// kitchen saved before that was kept, else the settings' choice.

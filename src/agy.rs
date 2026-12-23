@@ -338,6 +338,7 @@ impl Adapter for Agy {
             program: "sh".into(),
             args,
             env: crate::session::environment(home, &agent.name, &agent.execution)?,
+            unset: Vec::new(),
             cwd: agent.cwd.clone(),
         })
     }

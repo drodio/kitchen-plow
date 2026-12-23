@@ -22,9 +22,10 @@ terminal unless detached; `attach` takes over the terminal without printing JSON
 - `kitchen roles`: list roles; the default is `_default`.
 - `kitchen ls`: list known kitchens and running supervisors; a kitchen's `attach_command` attaches it from any folder, and is null while it is stopped or before any agent runs in the background.
 - `kitchen status`: agent state, active tickets and how long they have been open, unread reports, and context use. `kitchen status --full` includes history.
-- `kitchen release eng`: free a paused, blocked or stuck cook; its open ticket is reported interrupted and queued work moves on. A Claude cook stopped with Esc takes nothing until someone types at it: follow its blocked report's `kitchen type`/`kitchen press` steps.
+- `kitchen release eng`: free a paused, blocked or stuck cook; its open ticket is reported interrupted and queued work moves on. If `kitchen status` shows its `blocked.kind` as `unclaimed`, that ticket goes back to the head of its queue instead. A Claude cook stopped with Esc takes nothing until someone types at it: follow its blocked report's `kitchen type`/`kitchen press` steps.
 - `kitchen attach eng`: view a hosted agent in the user’s terminal, or, in a kitchen hosted by Rex, select its tab in the Rex app. `kitchen attach` with no name shows the kitchen's hosted session.
 - `kitchen peek eng`: agent state and screen lines as JSON; `kitchen peek eng --full` includes scrollback.
+- `kitchen transcript eng --since CURSOR`: what was said to and by a Claude or Codex cook since that cursor, as JSON turns, without tool calls or their output. Without `--since` it prints only the cursor for now.
 - `kitchen reports`: list unacknowledged reports. Acknowledge a report after reading it with `kitchen reports --ack a1b2c3d4`, using its unique displayed ID prefix.
 - `kitchen clock-out eng`: stop a cook and mark outstanding tickets interrupted.
 
@@ -67,6 +68,11 @@ Tickets can queue while its role is bootstrapping.
 Use `kitchen hire gem --backend agy` for a Google
 Antigravity (Gemini) cook. It needs `agy` installed and signed in; `agy models`
 lists the models `--model` takes.
+
+Use `kitchen hire hal --backend hermes` for a Hermes cook. It needs `hermes`
+installed and a model provider set up (`hermes setup`), and takes no `--model`.
+It has no interactive UI: its pane is a transcript, and `kitchen press`/`type`
+do nothing useful there.
 
 To give a cook its own checkout, add a worktree with
 `git worktree add ../eng-work -b eng-work`, then hire the cook there with

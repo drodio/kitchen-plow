@@ -13,11 +13,33 @@ pub struct Launch {
     pub program: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    /// Variables the agent must not inherit from the supervisor, on top of [`SESSION_VARS`]: names,
+    /// or name prefixes ending in `*`. They are cleared before `env` is exported, so `env` still
+    /// sets any of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unset: Vec<String>,
     pub cwd: PathBuf,
 }
 impl Launch {
     pub fn shell(&self) -> String {
         let mut script = format!("unset {}; ", SESSION_VARS.join(" "));
+        // Only names and prefixes reach the script; anything else could be shell syntax.
+        let patterns: Vec<&str> = self
+            .unset
+            .iter()
+            .map(String::as_str)
+            .filter(|p| {
+                let name = p.strip_suffix('*').unwrap_or(p);
+                name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+            .collect();
+        if !patterns.is_empty() {
+            script.push_str(&format!(
+                "for __kitchen_v in $(compgen -e); do case $__kitchen_v in {}) unset \"$__kitchen_v\";; esac; done; unset __kitchen_v; ",
+                patterns.join("|")
+            ));
+        }
         for (key, value) in &self.env {
             script.push_str(&format!(
                 "export {}; ",
@@ -62,12 +84,20 @@ pub fn named_key(key: &str) -> Result<bool> {
     }
 }
 
+/// The handles of the agents a host found running.
+pub type Living = std::collections::HashSet<String>;
+
 pub trait Host {
     fn process(&self, _handle: &str) -> Option<crate::platform::Process> {
         None
     }
     fn start(&mut self, launch: &Launch) -> Result<String>;
     fn alive(&mut self, handle: &str) -> bool;
+    /// Every running agent, from one look at the host, or None if the host can't tell that way.
+    /// It ages at once: ask `alive` about an agent before typing into it or stopping it.
+    fn living(&mut self) -> Option<Living> {
+        None
+    }
     fn owns_hook(&self, _handle: &str, _parent: u32) -> bool {
         false
     }
@@ -121,6 +151,13 @@ impl Handle {
             Self::Starting => false,
             Self::Hosted(h) => host.alive(h),
             Self::Terminal(p) => p.alive(),
+        }
+    }
+    /// `alive`, answered from `living` where the host gave one.
+    pub fn alive_in(&self, living: Option<&Living>, host: &mut dyn Host) -> bool {
+        match (self, living) {
+            (Self::Hosted(h), Some(living)) => living.contains(h),
+            _ => self.alive(host),
         }
     }
     pub fn stop(&self, host: &mut dyn Host) -> Result<()> {
@@ -188,6 +225,7 @@ pub enum Backend {
     Claude,
     Codex,
     Agy,
+    Hermes,
 }
 
 impl Backend {
@@ -196,6 +234,10 @@ impl Backend {
             Self::Claude => &crate::codex::TIERS,
             Self::Codex => &["fable", "sonnet", "opus"],
             Self::Agy => &[],
+            Self::Hermes if model.is_some() => {
+                bail!("Hermes runs the model chosen in `hermes setup`; hire it without --model")
+            }
+            Self::Hermes => &[],
         };
         if model.is_some_and(|m| other.contains(&m)) {
             bail!("model shorthand belongs to the other backend; select the matching backend")
@@ -354,8 +396,14 @@ pub enum Lifecycle<'a> {
     Unconfirmed {
         ticket: String,
     },
-    /// A cook's posted ticket has waited `UNCONFIRMED` without its delivery mod claiming it.
+    /// A cook's ticket, posted at the unix time `posted`, has waited `UNCONFIRMED` without its
+    /// delivery mod claiming it.
     Unclaimed {
+        ticket: String,
+        posted: u64,
+    },
+    /// The delivery mod took a stalled ticket.
+    Claimed {
         ticket: String,
     },
 }
@@ -396,4 +444,33 @@ pub trait Adapter {
     }
     /// Facts the backend reported since the last call.
     fn poll(&mut self, home: &Path, state: &crate::state::State) -> Result<Events<'static>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_unsets_only_names_and_prefixes() {
+        let launch = Launch {
+            program: "claude".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            unset: vec![
+                "ANTHROPIC_*".into(),
+                "X;touch /tmp/owned".into(),
+                "$(id)".into(),
+            ],
+            cwd: PathBuf::from("/"),
+        };
+        let script = launch.shell();
+        assert!(
+            script.contains("case $__kitchen_v in ANTHROPIC_*) unset"),
+            "{script}"
+        );
+        assert!(
+            !script.contains("owned") && !script.contains("$(id)"),
+            "{script}"
+        );
+    }
 }
