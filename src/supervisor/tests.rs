@@ -1893,6 +1893,9 @@ fn stalled() -> (TestHome, Supervisor, PathBuf) {
     s.state.tickets.push(next);
     s.tick().unwrap();
     backdate(&mailbox.join("t1.json"), 121);
+    let status = s.command(&request(json!({"op":"status"}))).unwrap();
+    let row = &status["agents"][0];
+    assert!(row["delivering_seconds"].as_u64().unwrap() >= 121, "{row}");
     s.tick().unwrap();
     assert_eq!(blocked_kind(&mut s), "unclaimed");
     (home, s, mailbox)
@@ -1911,8 +1914,12 @@ fn a_ticket_the_mod_never_takes_blocks_the_cook_and_goes_out_once_released() {
     s.tick().unwrap();
     let status = s.command(&request(json!({"op":"status"}))).unwrap();
     let row = &status["agents"][0];
-    assert!(row["delivering_seconds"].as_u64().unwrap() >= 121, "{row}");
-    assert_eq!(row["state"], "blocked");
+    // It can't have run, so it is queued to anyone reading status, though it is still posted.
+    assert_eq!(
+        (&row["state"], &row["queued"]),
+        (&json!("blocked"), &json!(2))
+    );
+    assert_eq!(s.state.tickets[0].status, "queued");
     assert!(mailbox.join("t1.json").exists() && !mailbox.join("t2.json").exists());
     assert_eq!(s.state.reports.len(), 1);
     let report = &s.state.reports[0];
@@ -1948,6 +1955,7 @@ fn a_stalled_cook_frees_itself_once_its_mod_takes_the_ticket() {
     // The claim keeps the old post's time until the mod marks it; its two minutes start now.
     assert_eq!(blocked_kind(&mut s), Value::Null);
     assert!(s.state.agents["eng"].busy);
+    assert_eq!(s.state.tickets[0].status, "delivering");
     s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"UserPromptSubmit","prompt_id":"p2","prompt":"Kitchen ticket t1"}}), "e1");
     fs::write(mailbox.join("t1.accepted"), "").unwrap();
     s.tick().unwrap();

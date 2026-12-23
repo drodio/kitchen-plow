@@ -35,9 +35,8 @@ fn delivering_seconds(home: &Path, state: &State, a: &Agent) -> Option<u64> {
 /// Puts the agent's Claude ticket back in the queue if its delivery mod has not claimed it; true
 /// if it did. The post is withdrawn first, so the ticket can't also run from the mailbox.
 fn requeue_unclaimed(home: &Path, a: &mut Agent, tickets: &mut [Ticket]) -> bool {
-    let Some(t) = tickets.iter_mut().find(|t| {
-        a.active.as_ref() == Some(&t.id) && t.status == "delivering" && a.backend == Backend::Claude
-    }) else {
+    let posted = |t: &&mut Ticket| a.backend == Backend::Claude && t.is_posted_to(a);
+    let Some(t) = tickets.iter_mut().find(posted) else {
         return false;
     };
     if !claude::withdraw(home, a, &t.id) {
@@ -330,11 +329,8 @@ impl Supervisor {
     fn settle(&mut self, name: &str, reason: &str) {
         let a = self.state.agents.get_mut(name).unwrap();
         let mut reason = reason.to_owned();
-        let delivering = a.active.clone().filter(|id| {
-            let t = self.state.tickets.iter().find(|t| t.id == *id);
-            t.is_some_and(|t| t.status == "delivering")
-        });
-        if let Some(id) = delivering
+        let posted = self.state.tickets.iter().find(|t| t.is_posted_to(a));
+        if let Some(id) = posted.map(|t| t.id.clone())
             && !requeue_unclaimed(&self.home, a, &mut self.state.tickets)
         {
             match claude::pickup(&self.home, a, &id) {
@@ -1422,8 +1418,10 @@ impl Supervisor {
                 let error = self.unknown_agent(name);
                 let a = self.state.agents.get(name);
                 // A stalled ticket goes back to the head of the queue; one just posted is given up.
-                let stalled =
-                    a.is_some_and(|a| delivering_seconds(&self.home, &self.state, a).is_some());
+                let stalled = a.is_some_and(|a| {
+                    let mut tickets = self.state.tickets.iter();
+                    tickets.any(|t| t.is_posted_to(a) && t.status == "queued")
+                });
                 let a = self.state.agents.get_mut(name).context(error)?;
                 if stalled {
                     requeue_unclaimed(&self.home, a, &mut self.state.tickets);
@@ -2024,8 +2022,8 @@ impl Supervisor {
                     self.state.block_with(name, kind, ticket, reason, text, key);
                 }
             }
-            // The ticket stays posted, so a mod that starts polling again takes it and ends the
-            // block. Any other prompt clears the block too; while the post still waits it comes
+            // It cannot have run, so it counts as queued, but it stays posted: a mod that starts
+            // polling again takes it and ends the block. Any other prompt clears the block too; while the post still waits it comes
             // back, and one wait is reported once.
             Lifecycle::Unclaimed { ticket, posted } => {
                 if claude::pickup(&self.home, a, &ticket) != claude::Pickup::Waiting {
@@ -2033,6 +2031,9 @@ impl Supervisor {
                 }
                 if a.prompt.is_none() {
                     a.busy = false;
+                }
+                if let Some(t) = self.state.tickets.iter_mut().find(|t| t.id == ticket) {
+                    t.status = "queued".into();
                 }
                 let short = crate::state::short(&ticket);
                 let stalled = "Claude stopped picking up tickets";
@@ -2049,6 +2050,9 @@ impl Supervisor {
             Lifecycle::Claimed { ticket } => {
                 claude::restart_claim(&self.home, a, &ticket);
                 (a.blocked, a.busy) = (None, true);
+                if let Some(t) = self.state.tickets.iter_mut().find(|t| t.id == ticket) {
+                    t.status = "delivering".into();
+                }
             }
             Lifecycle::Notice { key, text, outcome } => {
                 if outcome == "blocked" {

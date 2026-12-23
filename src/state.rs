@@ -442,6 +442,12 @@ impl Report {
 }
 impl Ticket {
     /// Not finished yet: waiting in the queue, being delivered, or with its agent.
+    /// Whether `agent` holds this ticket and its delivery has not settled: `delivering`, or
+    /// `queued` again while its post waits for a delivery mod that stopped taking tickets.
+    pub fn is_posted_to(&self, agent: &Agent) -> bool {
+        agent.active.as_ref() == Some(&self.id)
+            && matches!(self.status.as_str(), "queued" | "delivering")
+    }
     pub fn is_pending(&self) -> bool {
         matches!(self.status.as_str(), "queued" | "delivering" | "delivered")
     }

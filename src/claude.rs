@@ -200,9 +200,7 @@ impl Adapter for Claude {
             if a.name != "sous" && stopped.is_some() != blocked {
                 facts.push((a.name.clone(), Lifecycle::Stopped(stopped)));
             }
-            let delivering =
-                |t: &&Ticket| a.active.as_ref() == Some(&t.id) && t.status == "delivering";
-            let Some(t) = state.tickets.iter().find(delivering) else {
+            let Some(t) = state.tickets.iter().find(|t| t.is_posted_to(a)) else {
                 continue;
             };
             let refused = match pickup(home, a, &t.id) {
