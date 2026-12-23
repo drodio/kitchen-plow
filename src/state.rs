@@ -116,9 +116,27 @@ impl Agent {
         }
     }
 }
+/// Why an agent is blocked, for programs that read `status`; `reason` says it to people.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockKind {
+    /// Its session waits for someone to allow or refuse something.
+    Approval,
+    /// It has not checked in, or could not be restarted.
+    Startup,
+    /// Its Claude was stopped and takes no tickets until someone types at it.
+    Stopped,
+    /// Its delivery mod leaves a posted ticket unclaimed. The block ends if the mod takes it.
+    Unclaimed,
+    /// A ticket it claimed has had no outcome, so it may have run or may still run.
+    Unconfirmed,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Blocked {
     pub id: String,
+    /// Absent on a block saved before kinds were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<BlockKind>,
     pub reason: String,
     pub since: u64,
     /// Always true: a block is reported when it starts. Version 2 readers require the field.
@@ -200,13 +218,22 @@ impl State {
         }
     }
     /// Blocks an agent and reports it. The sous is blocked only at startup, and only in status.
-    pub fn block(&mut self, name: &str, id: String, reason: String) {
+    pub fn block(&mut self, name: &str, kind: BlockKind, id: String, reason: String) {
         let text = format!("{reason}\nLook at its screen with kitchen peek {name}.");
-        self.block_with(name, id, reason, text);
+        let key = format!("attention:{}", uuid::Uuid::new_v4());
+        self.block_with(name, kind, id, reason, text, key);
     }
-    /// Blocks an agent for `reason`, reporting `text`.
-    pub fn block_with(&mut self, name: &str, id: String, reason: String, text: String) {
-        if name == "sous" && id != "startup" {
+    /// Blocks an agent for `reason`, reporting `text` unless `key` was reported before.
+    pub fn block_with(
+        &mut self,
+        name: &str,
+        kind: BlockKind,
+        id: String,
+        reason: String,
+        text: String,
+        key: String,
+    ) {
+        if name == "sous" && kind != BlockKind::Startup {
             return;
         }
         let a = self.agents.get_mut(name).unwrap();
@@ -215,6 +242,7 @@ impl State {
         }
         a.blocked = Some(Blocked {
             id,
+            kind: Some(kind),
             reason,
             since: crate::pause::now(),
             reported: true,
@@ -222,12 +250,7 @@ impl State {
         if name == "sous" {
             return;
         }
-        self.untracked(
-            name,
-            format!("attention:{}", uuid::Uuid::new_v4()),
-            text,
-            "blocked",
-        );
+        self.untracked(name, key, text, "blocked");
     }
 
     pub fn finish_turn(

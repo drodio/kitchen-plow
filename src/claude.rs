@@ -1,5 +1,5 @@
 use crate::session::{Adapter, Backend, Events, Lifecycle};
-use crate::state::{Agent, State, Ticket};
+use crate::state::{Agent, BlockKind, State, Ticket};
 use crate::{platform, session::Launch, settings::Permissions};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -208,6 +208,13 @@ impl Adapter for Claude {
             let refused = match pickup(home, a, &t.id) {
                 Pickup::Accepted => None,
                 Pickup::Refused(why) => Some(why),
+                Pickup::Claimed
+                    if a.blocked.as_ref().and_then(|b| b.kind) == Some(BlockKind::Unclaimed) =>
+                {
+                    let ticket = t.id.clone();
+                    facts.push((a.name.clone(), Lifecycle::Claimed { ticket }));
+                    continue;
+                }
                 // Once the agent is blocked or its ticket turn started, the event changes nothing.
                 Pickup::Claimed
                     if claimed_for(home, a, &t.id) > Some(UNCONFIRMED)
@@ -226,7 +233,8 @@ impl Adapter for Claude {
                         && posted_for(home, a, &t.id) > Some(UNCONFIRMED) =>
                 {
                     let ticket = t.id.clone();
-                    facts.push((a.name.clone(), Lifecycle::Unclaimed { ticket }));
+                    let posted = posted_at(home, a, &t.id);
+                    facts.push((a.name.clone(), Lifecycle::Unclaimed { ticket, posted }));
                     continue;
                 }
                 Pickup::Waiting | Pickup::Claimed => continue,
@@ -654,6 +662,20 @@ pub fn posted_for(home: &Path, agent: &Agent, key: &str) -> Option<std::time::Du
 /// How long ago the mod claimed the delivery for `key`.
 pub fn claimed_for(home: &Path, agent: &Agent, key: &str) -> Option<std::time::Duration> {
     age(&mailbox(home, agent).join(format!("{key}.claimed")))
+}
+/// When a delivery for `key` was posted, unix seconds; 0 if it is gone.
+fn posted_at(home: &Path, agent: &Agent, key: &str) -> u64 {
+    let post = mailbox(home, agent).join(format!("{key}.json"));
+    let at = fs::metadata(post).and_then(|m| m.modified()).ok();
+    at.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |at| at.as_secs())
+}
+/// Counts a claim from now. A claim is the renamed post, so until the mod touches it, it carries
+/// the time of a post that may already have waited longer than `UNCONFIRMED`.
+pub fn restart_claim(home: &Path, agent: &Agent, key: &str) {
+    if let Ok(file) = fs::File::open(mailbox(home, agent).join(format!("{key}.claimed"))) {
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
 }
 fn age(path: &Path) -> Option<std::time::Duration> {
     let made = fs::metadata(path).and_then(|m| m.modified()).ok()?;

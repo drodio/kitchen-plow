@@ -376,8 +376,14 @@ pub enum Lifecycle<'a> {
     Unconfirmed {
         ticket: String,
     },
-    /// A cook's posted ticket has waited `UNCONFIRMED` without its delivery mod claiming it.
+    /// A cook's ticket, posted at the unix time `posted`, has waited `UNCONFIRMED` without its
+    /// delivery mod claiming it.
     Unclaimed {
+        ticket: String,
+        posted: u64,
+    },
+    /// The delivery mod took a ticket it had left unclaimed.
+    Claimed {
         ticket: String,
     },
 }
