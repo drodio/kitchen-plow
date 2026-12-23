@@ -753,7 +753,11 @@ mod tests {
         assert_eq!(process_args(std::process::id()), Some(ours));
         // Both are valid lengths: Linux's sleep exits at once on anything else.
         let mut sleeper = Command::new("sleep").args(["30", " 0"]).spawn().unwrap();
-        let args = process_args(sleeper.id());
+        // On Linux they read as empty until the child's exec has finished.
+        let args = (0..500).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            process_args(sleeper.id())
+        });
         sleeper.kill().unwrap();
         sleeper.wait().unwrap();
         assert_eq!(args, Some(vec!["sleep".into(), "30".into(), " 0".into()]));
