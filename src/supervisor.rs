@@ -1,5 +1,5 @@
 use crate::{
-    agy, claude, codex, platform,
+    agy, claude, codex, hermes, platform,
     protocol::{self, Request},
     schedule::{self, Schedule},
     session::{Adapter, Backend, Handle, Host, Lifecycle},
@@ -59,6 +59,7 @@ pub struct Supervisor {
     claude: claude::Claude,
     codex: codex::Runtime,
     agy: agy::Agy,
+    hermes: hermes::Hermes,
     changes: Changes,
     /// Command schedules' runs in progress, by schedule name.
     runs: HashMap<String, schedule::Run>,
@@ -167,12 +168,14 @@ fn adapter<'a>(
     claude: &'a mut claude::Claude,
     codex: &'a mut codex::Runtime,
     agy: &'a mut agy::Agy,
+    hermes: &'a mut hermes::Hermes,
     backend: Backend,
 ) -> &'a mut dyn Adapter {
     match backend {
         Backend::Claude => claude,
         Backend::Codex => codex,
         Backend::Agy => agy,
+        Backend::Hermes => hermes,
     }
 }
 /// Kitchen `home`'s saved state, or a new kitchen's empty one.
@@ -206,6 +209,7 @@ impl Supervisor {
             claude: claude::Claude::default(),
             codex: codex::Runtime::default(),
             agy: agy::Agy::default(),
+            hermes: hermes::Hermes::default(),
             runs: HashMap::new(),
             last_prune: None,
             changes: Changes {
@@ -649,8 +653,14 @@ impl Supervisor {
         }
         self.drain_events()?;
         if let Some(a) = self.state.agents.get(name) {
-            let outlives = adapter(&mut self.claude, &mut self.codex, &mut self.agy, a.backend)
-                .turns_outlive_ui();
+            let outlives = adapter(
+                &mut self.claude,
+                &mut self.codex,
+                &mut self.agy,
+                &mut self.hermes,
+                a.backend,
+            )
+            .turns_outlive_ui();
             if (outlives && a.prompt.is_some()) || a.handle.alive(&mut *self.host) {
                 bail!(
                     "agent already running: {name}; send a ticket or clock it out before rehiring"
@@ -706,11 +716,14 @@ impl Supervisor {
             overlay,
             account,
         };
-        let hired = adapter(&mut self.claude, &mut self.codex, &mut self.agy, backend).hire(
-            &self.home,
-            &self.state,
-            &mut agent,
-        )?;
+        let hired = adapter(
+            &mut self.claude,
+            &mut self.codex,
+            &mut self.agy,
+            &mut self.hermes,
+            backend,
+        )
+        .hire(&self.home, &self.state, &mut agent)?;
         if let Some(launch) = &hired {
             agent.handle = match terminal {
                 Some(pid) => Handle::Terminal(platform::Process::capture(pid)?),
@@ -731,8 +744,14 @@ impl Supervisor {
                 }
                 self.save()?;
             }
-            let turn = adapter(&mut self.claude, &mut self.codex, &mut self.agy, backend)
-                .bootstrap(&self.home, &agent);
+            let turn = adapter(
+                &mut self.claude,
+                &mut self.codex,
+                &mut self.agy,
+                &mut self.hermes,
+                backend,
+            )
+            .bootstrap(&self.home, &agent);
             if turn.is_err() && !replaced {
                 self.state.agents.remove(name);
                 // No status read runs during a hire, so no client has seen this record.
@@ -1006,11 +1025,14 @@ impl Supervisor {
             claude::write_role(&self.home, &saved.role)?;
         }
         let backend = saved.backend;
-        let reopened = adapter(&mut self.claude, &mut self.codex, &mut self.agy, backend).reopen(
-            &self.home,
-            &self.state,
-            saved,
-        );
+        let reopened = adapter(
+            &mut self.claude,
+            &mut self.codex,
+            &mut self.agy,
+            &mut self.hermes,
+            backend,
+        )
+        .reopen(&self.home, &self.state, saved);
         if let Err(error) = reopened {
             if saved.cutover.is_some() {
                 return Err(error.context("could not resume the sous's saved conversation"));
@@ -1042,7 +1064,13 @@ impl Supervisor {
         let named_cutover = a.cutover.is_some() && a.account.is_some();
         let login_checked = self.claude.login_checked;
         self.claude.login_checked |= named_cutover;
-        let adapter = adapter(&mut self.claude, &mut self.codex, &mut self.agy, backend);
+        let adapter = adapter(
+            &mut self.claude,
+            &mut self.codex,
+            &mut self.agy,
+            &mut self.hermes,
+            backend,
+        );
         let launch = adapter.launch(&self.home, &a, true);
         let turns_outlive_ui = adapter.turns_outlive_ui();
         if named_cutover {
@@ -1093,6 +1121,7 @@ impl Supervisor {
         self.drain_events()?;
         let old = self.state.agents[name].clone();
         self.codex.retire(&old);
+        self.hermes.retire(&old);
         self.drain_events()?;
         let old = self.state.agents[name].clone();
         old.handle.stop(&mut *self.host)?;
@@ -1189,7 +1218,7 @@ impl Supervisor {
     }
     pub fn command(&mut self, request: &Request) -> Result<Value> {
         match request {
-            Request::Wake => Ok(json!({"ok":true,"backends":["claude","codex","agy"]})),
+            Request::Wake => Ok(json!({"ok":true,"backends":["claude","codex","agy","hermes"]})),
             Request::Open {
                 resume,
                 attach,
@@ -1341,7 +1370,7 @@ impl Supervisor {
                         Backend::Codex => {
                             file.codex_home(account)?;
                         }
-                        Backend::Agy => {
+                        Backend::Agy | Backend::Hermes => {
                             bail!("--account is for Claude or Codex cooks; hire without it")
                         }
                     }
@@ -1721,7 +1750,8 @@ impl Supervisor {
                 {
                     bail!("not_idle: cook {name} is not idle or has unfinished work");
                 }
-                let warnings = self.codex.retire(a);
+                let mut warnings = self.codex.retire(a);
+                warnings.extend(self.hermes.retire(a));
                 self.drain_events()?;
                 self.state.agents[name].handle.stop(&mut *self.host)?;
                 self.interrupt(name, "cook clocked out");
@@ -1742,8 +1772,10 @@ impl Supervisor {
                 for a in self.state.agents.values() {
                     if suspend {
                         warnings.extend(self.codex.interrupt(a));
+                        warnings.extend(self.hermes.interrupt(a));
                     } else {
-                        let failures = self.codex.retire(a);
+                        let mut failures = self.codex.retire(a);
+                        failures.extend(self.hermes.retire(a));
                         if !failures.is_empty() {
                             unconfirmed.insert(a.name.clone());
                         }
@@ -2195,9 +2227,15 @@ impl Supervisor {
                 }
                 if matches!(a.handle, Handle::Starting) {
                     let failure = if outcome == "completed" {
-                        match adapter(&mut self.claude, &mut self.codex, &mut self.agy, a.backend)
-                            .launch(&self.home, a, false)
-                            .and_then(|launch| self.host.start(&launch))
+                        match adapter(
+                            &mut self.claude,
+                            &mut self.codex,
+                            &mut self.agy,
+                            &mut self.hermes,
+                            a.backend,
+                        )
+                        .launch(&self.home, a, false)
+                        .and_then(|launch| self.host.start(&launch))
                         {
                             Ok(handle) => {
                                 a.handle = Handle::Hosted(handle);
@@ -2206,14 +2244,23 @@ impl Supervisor {
                                 None
                             }
                             Err(error) => Some(format!(
-                                "Codex role finished but UI launch failed: {error:#}"
+                                "{:?} role finished but UI launch failed: {error:#}",
+                                a.backend
                             )),
                         }
                     } else {
-                        Some(format!("Codex role bootstrap {outcome}: {text}"))
+                        Some(format!("{:?} role bootstrap {outcome}: {text}", a.backend))
                     };
                     if let Some(text) = failure {
-                        let fact = self.codex.failed(a, text);
+                        let fact = if a.backend == Backend::Hermes {
+                            self.hermes.retire(a);
+                            Lifecycle::RecoveryFailed {
+                                text: format!("{text}\nClock out and rehire {name} to continue."),
+                                interrupted: true,
+                            }
+                        } else {
+                            self.codex.failed(a, text)
+                        };
                         self.event(name, fact);
                     }
                 } else if outcome == "failed" {
@@ -2228,7 +2275,13 @@ impl Supervisor {
             if a.cutover.as_ref().is_some_and(|p| p.failed_replacement) {
                 continue;
             }
-            let adapter = adapter(&mut self.claude, &mut self.codex, &mut self.agy, a.backend);
+            let adapter = adapter(
+                &mut self.claude,
+                &mut self.codex,
+                &mut self.agy,
+                &mut self.hermes,
+                a.backend,
+            );
             if let Some(usage) = adapter.context(&self.home, a) {
                 a.context = Some(usage);
                 for report in self.state.reports.iter_mut().filter(|r| {
@@ -2268,8 +2321,14 @@ impl Supervisor {
             fs::remove_file(path)?;
         }
         for &backend in <Backend as clap::ValueEnum>::value_variants() {
-            let events = adapter(&mut self.claude, &mut self.codex, &mut self.agy, backend)
-                .poll(&self.home, &self.state)?;
+            let events = adapter(
+                &mut self.claude,
+                &mut self.codex,
+                &mut self.agy,
+                &mut self.hermes,
+                backend,
+            )
+            .poll(&self.home, &self.state)?;
             if !events.is_empty() {
                 for (name, fact) in events {
                     self.event(&name, fact);
@@ -2526,8 +2585,14 @@ impl Supervisor {
                     && !a.handle.alive(&mut *self.host)
                 {
                     // The turn keeps running in the backend; only its UI is gone.
-                    if adapter(&mut self.claude, &mut self.codex, &mut self.agy, a.backend)
-                        .turns_outlive_ui()
+                    if adapter(
+                        &mut self.claude,
+                        &mut self.codex,
+                        &mut self.agy,
+                        &mut self.hermes,
+                        a.backend,
+                    )
+                    .turns_outlive_ui()
                     {
                         let a = self.state.agents.get_mut(name).unwrap();
                         a.ready = false;
@@ -2576,8 +2641,14 @@ impl Supervisor {
             {
                 continue;
             }
-            if !adapter(&mut self.claude, &mut self.codex, &mut self.agy, a.backend)
-                .accepts_tickets(&a)
+            if !adapter(
+                &mut self.claude,
+                &mut self.codex,
+                &mut self.agy,
+                &mut self.hermes,
+                a.backend,
+            )
+            .accepts_tickets(&a)
                 || (a.backend == Backend::Claude && !claude::mod_ready(&self.home, &a))
             {
                 continue;
@@ -2607,8 +2678,14 @@ impl Supervisor {
             self.state.agents.get_mut(&name).unwrap().active = Some(t.id.clone());
             self.state.agents.get_mut(&name).unwrap().busy = true;
             self.save()?;
-            let delivered = adapter(&mut self.claude, &mut self.codex, &mut self.agy, a.backend)
-                .deliver(&self.home, &a, &t);
+            let delivered = adapter(
+                &mut self.claude,
+                &mut self.codex,
+                &mut self.agy,
+                &mut self.hermes,
+                a.backend,
+            )
+            .deliver(&self.home, &a, &t);
             match delivered {
                 // A posted Claude ticket stays delivering until its prompt is seen to start.
                 Ok(prompt) => {

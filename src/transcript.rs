@@ -39,8 +39,10 @@ struct Turn {
 /// The turns after `since`, and the cursor to pass next time. Without `since` there are none, only
 /// the cursor for now. A cursor from an earlier conversation reads the current one from its start.
 pub fn read(source: &Source, since: Option<&str>) -> Result<Value> {
-    if source.backend == Backend::Agy {
-        bail!("UNSUPPORTED: kitchen can't read an agy cook's conversation");
+    match source.backend {
+        Backend::Agy => bail!("UNSUPPORTED: kitchen can't read an agy cook's conversation"),
+        Backend::Hermes => bail!("UNSUPPORTED: kitchen can't read a Hermes cook's conversation"),
+        Backend::Claude | Backend::Codex => {}
     }
     let since = since.map(parse_cursor).transpose()?;
     let answer = |turns: Vec<Turn>, cursor: Option<String>, more: bool| json!({"agent": source.agent, "turns": turns, "cursor": cursor, "more": more});
@@ -556,10 +558,15 @@ mod tests {
     }
 
     #[test]
-    fn an_agy_cook_is_refused() {
-        let mut source = claude_source(Path::new("x"), "s1");
-        source.backend = Backend::Agy;
-        let error = read(&source, None).unwrap_err().to_string();
-        assert!(error.starts_with("UNSUPPORTED"), "{error}");
+    fn agy_and_hermes_cooks_are_refused() {
+        for (backend, name) in [(Backend::Agy, "an agy"), (Backend::Hermes, "a Hermes")] {
+            let mut source = claude_source(Path::new("x"), "s1");
+            source.backend = backend;
+            let error = read(&source, None).unwrap_err().to_string();
+            assert_eq!(
+                error,
+                format!("UNSUPPORTED: kitchen can't read {name} cook's conversation")
+            );
+        }
     }
 }
