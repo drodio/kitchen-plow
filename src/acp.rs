@@ -15,6 +15,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 pub const PROTOCOL_VERSION: u64 = 1;
+/// Why a prompt failed when the agent went away before ending it.
+pub const GONE: &str = "the agent closed the connection mid-turn";
 /// How often a wait for a message checks that the agent is still running.
 const EXIT_CHECK: Duration = Duration::from_millis(100);
 /// How long an exited agent's last output may take to be read.
@@ -296,7 +298,7 @@ impl Client {
         open.into_iter()
             .map(|prompt| Event::Failed {
                 prompt,
-                message: "the agent closed the connection mid-turn".into(),
+                message: GONE.into(),
             })
             .chain([Event::Closed])
             .collect()

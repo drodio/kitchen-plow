@@ -22,6 +22,8 @@ const SETUP: Duration = Duration::from_secs(30);
 /// How soon an agent whose process is gone is first tried again; each failure doubles it.
 const RECONNECT: Duration = Duration::from_secs(3);
 const RECONNECT_MAX: Duration = Duration::from_secs(60);
+/// What the report of a turn that went with its process says.
+const LOST_TURN: &str = "Hermes stopped mid-turn; the turn was not resent";
 /// How long a stopped agent's cancelled turn may take to end before its process is killed.
 const STOP_WAIT: Duration = Duration::from_secs(2);
 
@@ -337,6 +339,7 @@ impl Hermes {
             let (outcome, text) = match result {
                 Ok(Stop::Refusal) => ("failed", format!("Hermes refused the turn. {reply}")),
                 Ok(stop) => (outcome(stop), reply.clone()),
+                Err(message) if message == acp::GONE => ("interrupted", LOST_TURN.into()),
                 Err(message) => ("failed", format!("Hermes turn failed: {message}")),
             };
             let text = if text.is_empty() {
@@ -369,7 +372,7 @@ impl Hermes {
                 Lifecycle::TurnFinished {
                     id,
                     outcome: "interrupted".into(),
-                    text: "Hermes stopped mid-turn; the turn was not resent".into(),
+                    text: LOST_TURN.into(),
                     silent: false,
                 },
             ));
@@ -756,14 +759,15 @@ mod tests {
     }
 
     #[test]
-    fn a_crashed_agent_fails_its_turn_and_resumes_its_session_without_replaying_it() {
+    fn a_crashed_agents_turn_is_interrupted_and_it_resumes_its_session_without_replaying_it() {
         let mut k = kitchen(true, "auto");
         k.ready();
         let turn = k.deliver("exit");
         k.agent().prompt = Some(turn.clone());
         let facts = k.until(|f| matches!(f, Lifecycle::Ready(false)));
         assert!(facts.iter().any(|f| matches!(f,
-            Lifecycle::TurnFinished { id, outcome, .. } if *id == turn && outcome == "failed")));
+            Lifecycle::TurnFinished { id, outcome, text, .. }
+                if *id == turn && outcome == "interrupted" && text.contains("not resent"))));
         k.agent().prompt = None;
         // Reconnecting resumes sess-1; its replayed history is not a new reply.
         let facts = k.until(|f| matches!(f, Lifecycle::Started { .. }));
