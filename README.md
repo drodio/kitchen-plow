@@ -326,6 +326,20 @@ working on its current login. If a replacement cannot resume, Kitchen keeps the 
 the failed replacement, and shows the startup error in status. Run `kitchen open --resume` after it exits to restore
 the previous login, or use `kitchen move --cutover` to retry the change or select another login.
 
+## Roster history
+
+`kitchen status --full` includes a `lifecycle` array of committed roster changes. Each record has a UUID `id`, `at`
+in Unix seconds, `kind` (`hired` or `clocked_out`), `agent`, `execution`, and `reason` (`hired`, `clocked_out`, or
+`replaced`). A cook that `kitchen close` stopped is `clocked_out` too. Who asked for the change isn't recorded.
+
+`execution` names the cook's launch at the time. Resuming or moving a cook starts a new one without a record, so pair a
+hire with its departure by `agent` and order, not by `execution`.
+
+The history is saved with the roster in `state.json`, so it includes cooks hired and gone between two status reads, and
+a restarted supervisor returns the same IDs and times. `--since` returns only new records and `--tickets` returns none.
+A failed hire, a resume, and a fresh conversation after a failed resume aren't hires. The history starts when a kitchen
+first runs on a build that keeps it, and `kitchen close` deletes it with the rest of the kitchen.
+
 ## Code review
 
 By default the sous reviews each chunk with a `reviewer` cook. To have it run the knightwatch CLI

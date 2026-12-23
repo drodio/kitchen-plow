@@ -34,7 +34,8 @@ pub const VERSION: u64 = 8;
 /// cook under the default login.
 /// Version 10 saves pending lead account cutovers, which must survive a supervisor restart.
 /// Version 11 permits a Codex account; version 10 would resume it on the default daemon.
-pub const STATE_VERSION: u64 = 11;
+/// Version 12 retains roster lifecycle history; a version 11 binary would drop it on save.
+pub const STATE_VERSION: u64 = 12;
 /// One control-socket request. Variant and field names are the wire format; old clients send them
 /// without `version`, so fields they never sent need a default.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -509,7 +510,7 @@ mod tests {
             Some("claude-work")
         );
         let saved = stamp_state(&state).unwrap();
-        assert_eq!(saved["version"], json!(11));
+        assert_eq!(saved["version"], json!(12));
         assert_eq!(saved["agents"]["worker"]["account"], "claude-work");
     }
 
@@ -521,7 +522,7 @@ mod tests {
         ));
         let state = read_state(serde_json::from_str(input).unwrap(), "state file").unwrap();
         let saved = stamp_state(&state).unwrap();
-        assert_eq!(saved["version"], json!(11));
+        assert_eq!(saved["version"], json!(12));
         let worker = &saved["agents"]["worker"];
         assert_eq!(worker["account"], "claude-work");
         assert_eq!(
