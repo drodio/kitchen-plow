@@ -153,6 +153,9 @@ enum Action {
         /// Filter ticket and report history by ticket ID. Separate full or short IDs with commas. Requires --full.
         #[arg(long, requires = "full", value_delimiter = ',')]
         tickets: Option<Vec<String>>,
+        /// Filter ticket and report history to the tickets the current agents hold and each current agent's latest report that isn't archived. Requires --full.
+        #[arg(long, requires = "full", conflicts_with_all = ["since", "tickets"])]
+        latest: bool,
     },
     /// List cook roles.
     Roles {
@@ -532,6 +535,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
         },
         Action::Attach { name } => Request::Attach { name },
         Action::Status { metadata: true, .. } => Request::StatusMetadata,
+        Action::Status { latest: true, .. } => Request::StatusLatest,
         Action::Status {
             since: None,
             tickets: None,
@@ -575,7 +579,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
         None => platform::request(&home, &request).map_err(|e| {
             let unknown = format!("{e:#}").contains("doesn't know the request op");
             match request {
-                Request::StatusChanges { .. } if unknown => anyhow::anyhow!(
+                Request::StatusChanges { .. } | Request::StatusLatest if unknown => anyhow::anyhow!(
                     "This kitchen's supervisor does not support status filters. Run `kitchen status --full` without filters."
                 ),
                 Request::Transcript { .. } if unknown => anyhow::anyhow!(

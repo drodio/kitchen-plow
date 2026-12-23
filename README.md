@@ -339,7 +339,8 @@ in Unix seconds, `kind` (`hired` or `clocked_out`), `agent`, `execution`, and `r
 hire with its departure by `agent` and order, not by `execution`.
 
 The history is saved with the roster in `state.json`, so it includes cooks hired and gone between two status reads, and
-a restarted supervisor returns the same IDs and times. `--since` returns only new records and `--tickets` returns none.
+a restarted supervisor returns the same IDs and times. `--since` returns only new records, and `--tickets` and
+`--latest` return none.
 A failed hire, a resume, and a fresh conversation after a failed resume aren't hires. The history starts when a kitchen
 first runs on a build that keeps it, and `kitchen close` deletes it with the rest of the kitchen.
 

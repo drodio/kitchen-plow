@@ -194,6 +194,11 @@ fn older_supervisor_refusals() {
             "status-changes",
             "ERR_KITCHEN This kitchen's supervisor does not support status filters. Run `kitchen status --full` without filters.",
         ),
+        (
+            &["status", "--full", "--latest"][..],
+            "status-latest",
+            "ERR_KITCHEN This kitchen's supervisor does not support status filters. Run `kitchen status --full` without filters.",
+        ),
     ] {
         let k = Kitchen::new();
         let home = k.home.path().join("kitchens/legacy");
@@ -253,10 +258,16 @@ fn status_since_and_tickets_narrow_a_full_status() {
     assert_eq!(changed["lifecycle"][0]["agent"], "flash");
     assert_eq!(named["lifecycle"], json!([]));
     assert!(changed["schedules"].is_array() && named["schedules"].is_array());
+    let latest = k.call(&["status", "--full", "--latest"]);
+    assert!(latest["tickets"].is_array() && latest["reports"].is_array());
+    assert!(latest.get("cursor").is_none(), "{latest}");
+    assert_eq!(latest["lifecycle"], json!([]));
     for args in [
         &["status", "--since", cursor][..],
         &["status", "--full", "--since", "stale.1"],
         &["status", "--full", "--tickets", "nope"],
+        &["status", "--latest"],
+        &["status", "--full", "--latest", "--tickets", &id],
     ] {
         let out = k.command().args(args).output().unwrap();
         assert!(!out.status.success() && out.stdout.is_empty(), "{args:?}");

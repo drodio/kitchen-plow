@@ -124,6 +124,11 @@ pub enum Request {
         #[serde(default)]
         tickets: Vec<String>,
     },
+    /// A full status whose tickets are only those the current agents hold, and whose reports are
+    /// only each current agent's latest that isn't in `archive.jsonl` (`status --full --latest`).
+    /// It has no roster history. A supervisor that predates it
+    /// refuses the op, so the CLI never gets a full status in its place.
+    StatusLatest,
     Attach {
         #[serde(default)]
         name: Option<String>,
@@ -372,6 +377,7 @@ mod tests {
                 since: Some("e.1".into()),
                 tickets: vec!["t1".into()],
             },
+            Request::StatusLatest,
             Request::Attach { name: None },
             Request::Press {
                 name: "eng".into(),
