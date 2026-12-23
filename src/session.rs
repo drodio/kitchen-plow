@@ -13,11 +13,33 @@ pub struct Launch {
     pub program: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    /// Variables the agent must not inherit from the supervisor, on top of [`SESSION_VARS`]: names,
+    /// or name prefixes ending in `*`. They are cleared before `env` is exported, so `env` still
+    /// sets any of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unset: Vec<String>,
     pub cwd: PathBuf,
 }
 impl Launch {
     pub fn shell(&self) -> String {
         let mut script = format!("unset {}; ", SESSION_VARS.join(" "));
+        // Only names and prefixes reach the script; anything else could be shell syntax.
+        let patterns: Vec<&str> = self
+            .unset
+            .iter()
+            .map(String::as_str)
+            .filter(|p| {
+                let name = p.strip_suffix('*').unwrap_or(p);
+                name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+            .collect();
+        if !patterns.is_empty() {
+            script.push_str(&format!(
+                "for __kitchen_v in $(compgen -e); do case $__kitchen_v in {}) unset \"$__kitchen_v\";; esac; done; unset __kitchen_v; ",
+                patterns.join("|")
+            ));
+        }
         for (key, value) in &self.env {
             script.push_str(&format!(
                 "export {}; ",
@@ -359,8 +381,14 @@ pub enum Lifecycle<'a> {
     Unconfirmed {
         ticket: String,
     },
-    /// A cook's posted ticket has waited `UNCONFIRMED` without its delivery mod claiming it.
+    /// A cook's ticket, posted at the unix time `posted`, has waited `UNCONFIRMED` without its
+    /// delivery mod claiming it.
     Unclaimed {
+        ticket: String,
+        posted: u64,
+    },
+    /// The delivery mod took a stalled ticket.
+    Claimed {
         ticket: String,
     },
 }
@@ -401,4 +429,33 @@ pub trait Adapter {
     }
     /// Facts the backend reported since the last call.
     fn poll(&mut self, home: &Path, state: &crate::state::State) -> Result<Events<'static>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_unsets_only_names_and_prefixes() {
+        let launch = Launch {
+            program: "claude".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            unset: vec![
+                "ANTHROPIC_*".into(),
+                "X;touch /tmp/owned".into(),
+                "$(id)".into(),
+            ],
+            cwd: PathBuf::from("/"),
+        };
+        let script = launch.shell();
+        assert!(
+            script.contains("case $__kitchen_v in ANTHROPIC_*) unset"),
+            "{script}"
+        );
+        assert!(
+            !script.contains("owned") && !script.contains("$(id)"),
+            "{script}"
+        );
+    }
 }

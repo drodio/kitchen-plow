@@ -7,12 +7,15 @@ function mailbox(
   on: Parameters<Parameters<typeof test>[1]>[1],
   files: Record<string, string>,
   listed = (_: Map<string, string>) => {},
+  list?: (box: Map<string, string>) => Promise<void> | void,
+  run?: (argv: string[]) => Promise<void> | void,
 ) {
   const box = new Map(Object.entries(files))
   mock.env(on, { KITCHEN_INSTANCE: '/k', KITCHEN_EXECUTION: 'x' })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.version', () => ({ value: { version: 'test' } }))
-  on('fs.list', () => {
+  on('fs.list', async () => {
+    await list?.(box)
     const value = [...box.keys()].map(name => ({ name, kind: 'file' as const, size: 0, mtimeMs: 0 }))
     listed(box)
     return { value }
@@ -21,7 +24,8 @@ function mailbox(
   on('fs.write', (_, e) => (box.set(e.path.slice(BOX.length + 1), e.text), { value: undefined }))
   on('fs.exists', (_, e) => ({ value: box.has(e.path.slice(BOX.length + 1)) }))
   on('fs.remove', (_, e) => (box.delete(e.path.slice(BOX.length + 1)), { value: undefined }))
-  on('process.run', (_, e) => {
+  on('process.run', async (_, e) => {
+    await run?.(e.argv)
     const [command, ...paths] = e.argv
     const [from, to] = paths.map(path => path.slice(BOX.length + 1))
     const ok = { value: { exitCode: 0, stdout: '', stderr: '' } }
@@ -114,4 +118,89 @@ test('after a Stop the mod claims nothing until a person sends input', async ($,
   await clock.advance(1000)
   expect(submitted).toEqual(['task done', 'ok', 'queued'])
   expect(box.has('t1.accepted') && box.has('t2.json')).toBe(true)
+})
+
+test('a listing that never answers holds up the mailbox only until the tick gives up on it', async ($, on) => {
+  const clock = mock.clock(on)
+  let calls = 0
+  const box = mailbox(on, { 't1.json': delivery('after the hang') }, undefined, () => {
+    if (++calls === 1) return new Promise<void>(() => {})
+  })
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => (submitted.push(e.text), { text: e.text }))
+  on('ui.toast', () => ({ value: undefined }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(19_000)
+  // One listing at a time: the hung one holds the ticks until it is given up on.
+  expect(calls).toBe(1)
+  expect(submitted).toEqual([])
+  await clock.advance(2000)
+  expect(submitted).toEqual(['after the hang'])
+  expect(box.has('t1.accepted')).toBe(true)
+})
+
+test('a tick that fails leaves the next tick to claim', async ($, on) => {
+  const clock = mock.clock(on)
+  let calls = 0
+  const box = mailbox(on, { 't1.json': delivery('after the failure') }, undefined, () => {
+    if (++calls === 1) throw new Error('EIO')
+  })
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => (submitted.push(e.text), { text: e.text }))
+  on('ui.toast', () => ({ value: undefined }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(1000)
+  await clock.advance(1000)
+  expect(submitted).toEqual(['after the failure'])
+  expect(box.has('t1.accepted')).toBe(true)
+})
+
+test('a claim that never answers is refused, not lost, and the mailbox goes on', async ($, on) => {
+  const clock = mock.clock(on)
+  const box = mailbox(on, { 't1.json': delivery('stuck'), 't2.json': delivery('next') }, undefined, undefined, argv => {
+    if (argv[0] === '/bin/mv' && argv[1].endsWith('t1.json')) return new Promise<void>(() => {})
+  })
+  const submitted: string[] = []
+  const toasts: string[] = []
+  on('prompt.submit', (_, e) => (submitted.push(e.text), { text: e.text }))
+  on('ui.toast', (_, e) => (toasts.push(String(e.text ?? e)), { value: undefined }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(21_000)
+  expect(box.get('t1.refused')).toContain('gave no answer')
+  expect(toasts).toHaveLength(1)
+  await clock.advance(2000)
+  // Refused, so never tried again or submitted.
+  expect(submitted).toEqual(['next'])
+  expect(box.has('t1.json')).toBe(true)
+  expect(box.has('t2.accepted')).toBe(true)
+})
+
+test('a touch that never answers still delivers', async ($, on) => {
+  const clock = mock.clock(on)
+  const box = mailbox(on, { 't1.json': delivery('touched late') }, undefined, undefined, argv => {
+    if (argv[0] === '/usr/bin/touch') return new Promise<void>(() => {})
+  })
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => (submitted.push(e.text), { text: e.text }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(21_000)
+  expect(submitted).toEqual(['touched late'])
+  expect(box.has('t1.accepted')).toBe(true)
+})
+
+test('a claim that fails outright is tried again on the next tick', async ($, on) => {
+  const clock = mock.clock(on)
+  let moves = 0
+  const box = mailbox(on, { 't1.json': delivery('second try') }, undefined, undefined, argv => {
+    if (argv[0] === '/bin/mv' && ++moves === 1) throw new Error('spawn failed')
+  })
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => (submitted.push(e.text), { text: e.text }))
+  on('ui.toast', () => ({ value: undefined }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(1000)
+  expect(box.has('t1.refused')).toBe(false)
+  await clock.advance(1000)
+  expect(submitted).toEqual(['second try'])
+  expect(box.has('t1.accepted')).toBe(true)
 })

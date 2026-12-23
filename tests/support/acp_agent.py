@@ -5,21 +5,31 @@ One JSON-RPC message per line. A prompt's last line decides what the agent does:
   "edit"    asks session/request_permission and says which option was picked
   "refuse"  ends the turn with stopReason "refusal"
   "exit"    closes stdout mid-turn
+  "orphan"  says something and exits mid-turn, leaving a child that holds its stdout open;
+            "orphan elsewhere" puts that child in a session of its own
   "error"   answers the prompt with a JSON-RPC error
   "junk"    writes a non-JSON line and a non-UTF-8 line, then echoes
+  "stray"   writes JSON lines carrying the prompt's id that aren't responses, then echoes
+  "env"     says the names of its environment variables, space-separated
   anything else is echoed back as one agent_message_chunk, then "end_turn"
 
 FAKE_ACP_PROVIDER=1 advertises a provider auth method next to the terminal setup one.
 FAKE_ACP_ASK=1 makes session/new first ask the client to read a file, and wait for the answer.
+Like Hermes, and against ACP, resuming a session replays its history before the answer. For the
+session "slow" both wait until the next message arrives. Also like Hermes, resuming a session it
+doesn't know starts a new, empty one under a fresh id without an error or saying that id, and a
+prompt for a session it doesn't know ends with "refusal".
 FAKE_ACP_LOG names a file that gets every message received, one per line.
 """
 
 import json
 import os
+import subprocess
 import sys
 
 log = open(os.environ["FAKE_ACP_LOG"], "a") if os.environ.get("FAKE_ACP_LOG") else None
 pending = []
+sessions = {"sess-1", "slow"}
 NO_REPLY = object()
 
 
@@ -61,6 +71,8 @@ def say(session, text):
 
 def prompt(rid, params):
     session = params["sessionId"]
+    if session not in sessions:
+        return {"stopReason": "refusal"}
     text = "".join(b.get("text", "") for b in params["prompt"])
     # Kitchen heads a ticket with a line naming it; the last line is the instruction.
     text = text.splitlines()[-1] if text else text
@@ -85,9 +97,20 @@ def prompt(rid, params):
         return {"stopReason": "refusal"}
     if text == "exit":
         sys.exit(0)
+    if text.startswith("orphan"):
+        subprocess.Popen(["sleep", "20"], stderr=subprocess.DEVNULL, start_new_session=text != "orphan")
+        say(session, "last words")
+        os._exit(0)
     if text == "error":
-        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "boom"}})
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "Internal error",
+              "data": {"details": "boom"}}})
         return NO_REPLY
+    if text == "env":
+        say(session, " ".join(sorted(os.environ)))
+        return {"stopReason": "end_turn"}
+    if text == "stray":
+        send({"id": rid, "message": "working"})
+        send({"jsonrpc": "2.0", "id": rid, "params": {}})
     if text == "junk":
         sys.stdout.write("not json\n")
         sys.stdout.flush()
@@ -114,6 +137,10 @@ def handle(message):
             wait_for(lambda m: m.get("id") == "ask-1" and "method" not in m)
         return {"sessionId": "sess-1"}
     if method == "session/resume":
+        if params["sessionId"] not in sessions:
+            return {}
+        if params["sessionId"] == "slow":
+            pending.append(receive())
         say(params["sessionId"], "earlier reply")
         return {}
     if method == "session/prompt":

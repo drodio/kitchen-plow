@@ -6,12 +6,15 @@ use crate::acp::{self, Client, Event, Permission, Stop};
 use crate::session::{self, Adapter, Backend, Events, Launch, Lifecycle};
 use crate::settings::Permissions;
 use crate::state::{Agent, State, Ticket};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 /// How long `initialize` and `session/new|resume` may take before the agent counts as broken.
@@ -37,6 +40,8 @@ struct Conn {
     /// The session id lent to `Lifecycle::Started`, leaked once per connection.
     started: &'static str,
     turn: Option<Turn>,
+    /// The session was resumed and no turn has shown yet that Hermes still has it.
+    unproven: bool,
     transcript: File,
     /// The agent's pane is up and it was reported started.
     checked_in: bool,
@@ -57,6 +62,24 @@ struct Lost {
     delay: Duration,
     /// The turn the process was running when it went has been reported.
     reported: bool,
+    /// The attempt under way.
+    opening: Option<Opening>,
+}
+
+/// A reconnect on a thread of its own: starting Hermes takes seconds, and one that hangs would
+/// hold up every other agent.
+struct Opening {
+    result: Receiver<Result<Client>>,
+    /// Ends Hermes when the attempt is dropped; taken once its client is in use.
+    stop: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.stop {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Lost {
@@ -65,6 +88,7 @@ impl Lost {
             next: Instant::now() + RECONNECT,
             delay: RECONNECT,
             reported: false,
+            opening: None,
         }
     }
 }
@@ -106,25 +130,43 @@ fn outcome(stop: Stop) -> &'static str {
     }
 }
 
+/// Waits for a started `hermes acp` and checks it can run turns.
+fn initialize(client: &mut Client) -> Result<acp::Agent> {
+    let info = client
+        .initialize(SETUP)
+        .context("`hermes acp` didn't start; run `hermes acp --check` to see why")?;
+    if !info.provider_ready {
+        bail!("Hermes has no model provider set up. Run `hermes setup`, then hire again");
+    }
+    Ok(info)
+}
+
+fn resume(mut client: Client, session: &str, cwd: &Path) -> Result<Client> {
+    if !initialize(&mut client)?.resume {
+        bail!("this Hermes can't resume a session");
+    }
+    client.resume_session(session, cwd, SETUP)?;
+    Ok(client)
+}
+
 impl Hermes {
-    /// Starts the agent's `hermes acp` and checks it can run turns.
-    fn spawn(&self, home: &Path, agent: &Agent) -> Result<(Client, acp::Agent)> {
+    /// Starts the agent's `hermes acp`.
+    fn spawn(&self, home: &Path, agent: &Agent) -> Result<Client> {
         let dir = home.join("agents").join(&agent.execution);
         fs::create_dir_all(&dir)?;
         let stderr = File::create(dir.join("hermes.err"))?;
         let vars = session::environment(home, &agent.name, &agent.execution)?;
-        let vars: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let (program, args) = self.command.split_first().context("no Hermes command")?;
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let mut client = Client::spawn(
-            Path::new(program),
-            &args,
-            &agent.cwd,
-            &vars,
-            Stdio::from(stderr),
-            permission(agent),
-        )
-        .map_err(|error| {
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .current_dir(&agent.cwd)
+            .envs(&vars)
+            .stderr(stderr);
+        for name in session::SESSION_VARS {
+            command.env_remove(name);
+        }
+        Client::spawn(command, permission(agent)).map_err(|error| {
             let missing = error
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -134,14 +176,7 @@ impl Hermes {
             } else {
                 error
             }
-        })?;
-        let info = client
-            .initialize(SETUP)
-            .context("`hermes acp` didn't start; run `hermes acp --check` to see why")?;
-        if !info.provider_ready {
-            bail!("Hermes has no model provider set up. Run `hermes setup`, then hire again");
-        }
-        Ok((client, info))
+        })
     }
 
     fn connect(
@@ -150,6 +185,7 @@ impl Hermes {
         agent: &Agent,
         client: Client,
         session: String,
+        resumed: bool,
     ) -> Result<()> {
         // The id names the transcript file, so it must stay one plain file name.
         if session.is_empty()
@@ -174,6 +210,7 @@ impl Hermes {
                 started: Box::leak(session.clone().into_boxed_str()),
                 session,
                 turn: None,
+                unproven: resumed,
                 transcript,
                 checked_in: false,
             },
@@ -226,7 +263,7 @@ impl Hermes {
                 // it says meanwhile is dropped: the stop already reports the ticket interrupted.
                 if let Some(turn) = conn.turn.as_ref().filter(|_| warnings.is_empty()) {
                     let deadline = Instant::now() + STOP_WAIT;
-                    'wait: while Instant::now() < deadline && !conn.client.closed() {
+                    'wait: while Instant::now() < deadline {
                         for event in conn.client.poll(deadline - Instant::now()) {
                             match event {
                                 Event::Finished { prompt, .. } | Event::Failed { prompt, .. }
@@ -272,6 +309,31 @@ impl Hermes {
             };
             let _ = writeln!(conn.transcript);
             let reply = turn.reply.trim().to_string();
+            // Resuming a session it doesn't know is no error to Hermes, which then refuses the
+            // first prompt to it.
+            if conn.unproven && matches!(result, Ok(Stop::Refusal)) && reply.is_empty() {
+                let text = format!(
+                    "Hermes no longer has this conversation, so the turn didn't run. Clock out and rehire {name} to continue."
+                );
+                events.push((
+                    name.to_string(),
+                    Lifecycle::TurnFinished {
+                        id: turn.id,
+                        outcome: "failed".into(),
+                        text: text.clone(),
+                        silent: false,
+                    },
+                ));
+                events.push((
+                    name.to_string(),
+                    Lifecycle::RecoveryFailed {
+                        text,
+                        interrupted: false,
+                    },
+                ));
+                continue;
+            }
+            conn.unproven &= result.is_err();
             let (outcome, text) = match result {
                 Ok(Stop::Refusal) => ("failed", format!("Hermes refused the turn. {reply}")),
                 Ok(stop) => (outcome(stop), reply.clone()),
@@ -313,8 +375,21 @@ impl Hermes {
             ));
         }
         lost.reported = true;
-        if let Err(error) = self.reopen_conn(home, agent) {
+        let opened = match lost.opening.as_mut().map(|o| (o.result.try_recv(), o)) {
+            None => self.start_reopening(home, agent),
+            Some((Err(TryRecvError::Empty), _)) => return events,
+            Some((Err(TryRecvError::Disconnected), _)) => Err(anyhow!("the reconnect failed")),
+            Some((Ok(client), opening)) => {
+                opening.stop = None;
+                client.and_then(|client| {
+                    let session = agent.session.clone().context("missing Hermes session id")?;
+                    self.connect(home, agent, client, session, true)
+                })
+            }
+        };
+        if let Err(error) = opened {
             let lost = self.lost.get_mut(&name).unwrap();
+            lost.opening = None;
             lost.delay = (lost.delay * 2).min(RECONNECT_MAX);
             lost.next = Instant::now() + lost.delay;
             events.push((
@@ -329,14 +404,21 @@ impl Hermes {
         events
     }
 
-    fn reopen_conn(&mut self, home: &Path, agent: &Agent) -> Result<()> {
+    fn start_reopening(&mut self, home: &Path, agent: &Agent) -> Result<()> {
         let session = agent.session.clone().context("missing Hermes session id")?;
-        let (mut client, info) = self.spawn(home, agent)?;
-        if !info.resume {
-            bail!("this Hermes can't resume a session");
-        }
-        client.resume_session(&session, &agent.cwd, SETUP)?;
-        self.connect(home, agent, client, session)
+        let client = self.spawn(home, agent)?;
+        let (stop, cwd) = (client.stopper(), agent.cwd.clone());
+        let (tx, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            // Nobody takes the client once the agent has been stopped; dropping it ends Hermes.
+            let _ = tx.send(resume(client, &session, &cwd));
+        });
+        let lost = self.lost.entry(agent.name.clone());
+        lost.or_insert_with(Lost::new).opening = Some(Opening {
+            result,
+            stop: Some(stop),
+        });
+        Ok(())
     }
 }
 
@@ -345,10 +427,11 @@ impl Adapter for Hermes {
         if agent.name == "sous" {
             bail!("the sous must use Claude");
         }
-        let (mut client, _) = self.spawn(home, agent)?;
+        let mut client = self.spawn(home, agent)?;
+        initialize(&mut client)?;
         let session = client.new_session(&agent.cwd, SETUP)?;
         agent.session = Some(session.clone());
-        self.connect(home, agent, client, session)?;
+        self.connect(home, agent, client, session, false)?;
         Ok(None)
     }
     fn bootstrap(&mut self, home: &Path, agent: &Agent) -> Result<String> {
@@ -365,7 +448,11 @@ impl Adapter for Hermes {
     fn reopen(&mut self, home: &Path, _: &State, agent: &Agent) -> Result<()> {
         match self.conns.get(&agent.name) {
             Some(conn) if Some(&conn.session) == agent.session.as_ref() => Ok(()),
-            _ => self.reopen_conn(home, agent),
+            _ => {
+                let session = agent.session.clone().context("missing Hermes session id")?;
+                let client = resume(self.spawn(home, agent)?, &session, &agent.cwd)?;
+                self.connect(home, agent, client, session, true)
+            }
         }
     }
     fn launch(&mut self, home: &Path, agent: &Agent, _resume: bool) -> Result<Launch> {
@@ -388,6 +475,7 @@ impl Adapter for Hermes {
             ],
             cwd: agent.cwd.clone(),
             env: session::environment(home, &agent.name, &agent.execution)?,
+            unset: Vec::new(),
         })
     }
     fn turns_outlive_ui(&self) -> bool {
@@ -450,7 +538,7 @@ impl Adapter for Hermes {
             let due = self
                 .lost
                 .get(&agent.name)
-                .is_none_or(|lost| Instant::now() >= lost.next);
+                .is_none_or(|lost| lost.opening.is_some() || Instant::now() >= lost.next);
             if due {
                 events.extend(self.recover(home, agent));
             }
@@ -638,7 +726,7 @@ mod tests {
         let (outcome, text, _) = k.finished(&turn);
         assert_eq!(
             (outcome.as_str(), text.as_str()),
-            ("failed", "Hermes turn failed: boom")
+            ("failed", "Hermes turn failed: Internal error: boom")
         );
     }
 
@@ -703,6 +791,8 @@ mod tests {
         let (outcome, text, _) = k.finished("hermes-old");
         assert_eq!(outcome, "interrupted");
         assert!(text.contains("not resent"), "{text}");
+        k.agent().prompt = None;
+        k.until(|f| matches!(f, Lifecycle::Started { .. }));
         let agent = k.state.agents["basil"].clone();
         assert!(k.hermes.accepts_tickets(&agent));
     }
@@ -718,6 +808,68 @@ mod tests {
         k.until(|f| matches!(f, Lifecycle::TurnFinished { id, .. } if *id == turn));
         k.until(|f| matches!(f, Lifecycle::Started { .. }));
         assert!(k.hermes.accepts_tickets(&agent));
+    }
+
+    #[test]
+    fn a_resume_that_hangs_holds_up_nobody_and_ends_with_a_clock_out() {
+        let mut k = kitchen(true, "auto");
+        // The home is an argument the fake ignores, so its process can be found.
+        let home = k.home.display().to_string();
+        k.hermes.command.push(home.clone());
+        let running = || {
+            let found = Command::new("pgrep").args(["-f", &home]).output().unwrap();
+            found.status.success()
+        };
+        // The fake answers this session's resume only once another message comes.
+        k.agent().session = Some("slow".into());
+        k.agent().handle = Handle::Hosted("%1:1".into());
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(1) || !running() {
+            assert!(started.elapsed() < WAIT, "Hermes never started");
+            let poll = Instant::now();
+            k.hermes.poll(&k.home, &k.state).unwrap();
+            assert!(poll.elapsed() < Duration::from_secs(1), "the poll waited");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let agent = k.state.agents["basil"].clone();
+        assert!(!k.hermes.accepts_tickets(&agent));
+        k.hermes.retire(&agent);
+        let stopped = Instant::now();
+        while running() {
+            assert!(
+                stopped.elapsed() < WAIT,
+                "hermes acp outlived the clock-out"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(k.hermes.poll(&k.home, &k.state).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_session_hermes_forgot_stops_the_agent_with_a_reason() {
+        let mut k = kitchen(true, "auto");
+        k.agent().session = Some("gone".into());
+        k.agent().handle = Handle::Hosted("%1:1".into());
+        k.until(|f| matches!(f, Lifecycle::Started { .. }));
+        let turn = k.deliver("hello");
+        let facts = k.until(|f| matches!(f, Lifecycle::RecoveryFailed { .. }));
+        assert!(matches!(&facts[..], [
+                Lifecycle::TurnFinished { id, outcome, .. },
+                Lifecycle::RecoveryFailed { text, .. },
+            ] if *id == turn && outcome == "failed" && text.contains("Clock out and rehire basil")));
+    }
+
+    #[test]
+    fn a_refusal_in_a_resumed_session_hermes_still_has_only_fails_the_turn() {
+        let mut k = kitchen(true, "auto");
+        k.agent().session = Some("sess-1".into());
+        k.agent().handle = Handle::Hosted("%1:1".into());
+        k.until(|f| matches!(f, Lifecycle::Started { .. }));
+        let turn = k.deliver("hello");
+        assert_eq!(k.finished(&turn).0, "completed");
+        let turn = k.deliver("refuse");
+        let facts = k.until(|f| matches!(f, Lifecycle::TurnFinished { id, .. } if *id == turn));
+        assert_eq!(facts.len(), 1);
     }
 
     #[test]

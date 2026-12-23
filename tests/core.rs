@@ -238,6 +238,7 @@ fn status_since_and_tickets_narrow_a_full_status() {
         .as_str()
         .unwrap()
         .to_owned();
+    k.call(&["hire", "flash"]);
     let changed = k.call(&["status", "--full", "--since", cursor]);
     let ids: Vec<_> = changed["tickets"]
         .as_array()
@@ -249,6 +250,8 @@ fn status_since_and_tickets_narrow_a_full_status() {
     assert!(agent(&changed, "sous")["ready"] == true);
     let named = k.call(&["status", "--full", "--tickets", &id]);
     assert_eq!(named["tickets"][0]["id"], json!(id));
+    assert_eq!(changed["lifecycle"][0]["agent"], "flash");
+    assert_eq!(named["lifecycle"], json!([]));
     assert!(changed["schedules"].is_array() && named["schedules"].is_array());
     for args in [
         &["status", "--since", cursor][..],
@@ -455,7 +458,11 @@ fn hook_ignores_state_from_a_newer_kitchen() {
         (6, true),
         (7, true),
         (8, true),
-        (9, false),
+        (9, true),
+        (10, true),
+        (11, true),
+        (12, true),
+        (13, false),
         (0, false),
     ] {
         let home = k.home.path().join(format!("kitchens/v{version}"));
@@ -865,6 +872,606 @@ fn write_global(k: &Kitchen, text: impl AsRef<[u8]>) -> PathBuf {
 }
 
 #[test]
+fn a_cook_hired_under_an_account_starts_through_its_launcher_on_every_launch() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"]}}})
+            .to_string(),
+    );
+    k.open();
+    let launch_env = |s: &Value, name: &str| -> Value {
+        let execution = agent(s, name)["execution"].as_str().unwrap().to_owned();
+        let path = k
+            .instance()
+            .join(format!("agents/{execution}/launch-env.json"));
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    k.call(&["hire", "eng", "--account", "work"]);
+    k.call(&["hire", "plain"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "plain")["ready"] == true);
+    assert_eq!(launch_env(&ready, "eng")["PROFILE_SENTINEL"], "work");
+    assert!(launch_env(&ready, "plain")["PROFILE_SENTINEL"].is_null());
+    // The launcher is given Claude's whole command line.
+    assert!(launch_args(&k, agent(&ready, "eng")).contains(&"--settings".to_owned()));
+    let row = |name: &str| {
+        k.call(&["status"])["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(row("eng")["account"], "work");
+    assert!(row("plain").get("account").is_none());
+
+    // A resumed cook starts through the same launcher.
+    let first = agent(&ready, "eng")["execution"].clone();
+    k.call(&["suspend"]);
+    k.call(&["open", "--resume", "--detach"]);
+    let resumed =
+        k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != first);
+    assert_eq!(launch_env(&resumed, "eng")["PROFILE_SENTINEL"], "work");
+    assert_eq!(row("eng")["account"], "work");
+}
+
+#[test]
+fn a_cook_under_an_account_does_not_inherit_the_default_accounts_login() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"]}}})
+            .to_string(),
+    );
+    // The default account's settings sign Claude in through a key helper, which outranks a token.
+    let default_config = k.home.path().join(".claude");
+    fs::create_dir_all(&default_config).unwrap();
+    fs::write(
+        default_config.join("settings.json"),
+        json!({"apiKeyHelper": "echo default-account-key"}).to_string(),
+    )
+    .unwrap();
+    // The supervisor runs with the default account's login in its environment.
+    let mut open = k.command();
+    for var in [
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CONFIG_DIR",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
+        "AWS_ACCESS_KEY_ID",
+    ] {
+        open.env(var, "default-account");
+    }
+    // Claude settings that don't choose a login still reach every cook.
+    open.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "1234");
+    assert!(
+        open.args(["open", "--detach"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    k.call(&["hire", "eng", "--account", "work"]);
+    k.call(&["hire", "plain"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "plain")["ready"] == true);
+    let launch_env = |name: &str| -> Value {
+        let execution = agent(&ready, name)["execution"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let path = k
+            .instance()
+            .join(format!("agents/{execution}/launch-env.json"));
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    let (eng, plain) = (launch_env("eng"), launch_env("plain"));
+    assert_eq!(eng["PROFILE_SENTINEL"], "work");
+    assert_eq!(eng["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "1234");
+    for var in [
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
+        "AWS_ACCESS_KEY_ID",
+    ] {
+        assert!(eng[var].is_null(), "{var} reached the work cook: {eng}");
+        // A cook without an account keeps the default login.
+        assert_eq!(plain[var], "default-account");
+    }
+    // The work cook reads a clean folder kitchen keeps for the account, not ~/.claude.
+    let config = PathBuf::from(eng["CLAUDE_CONFIG_DIR"].as_str().unwrap());
+    assert_eq!(
+        fs::canonicalize(&config).unwrap(),
+        fs::canonicalize(k.instance().join("accounts/work")).unwrap()
+    );
+    assert!(
+        !fs::read_dir(&config).unwrap().any(|_| true),
+        "{config:?} is not empty"
+    );
+    assert_eq!(plain["CLAUDE_CONFIG_DIR"], "default-account");
+}
+
+#[test]
+fn a_moved_cook_resumes_its_conversation_through_the_new_accounts_launcher() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"]}}})
+            .to_string(),
+    );
+    k.open();
+    k.call(&["hire", "eng"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true);
+    let (first, session) = (
+        agent(&ready, "eng")["execution"].clone(),
+        agent(&ready, "eng")["session"].as_str().unwrap().to_owned(),
+    );
+    let transcript = PathBuf::from(agent(&ready, "eng")["transcript"].as_str().unwrap());
+    fs::write(&transcript, "{\"turn\":1}\n").unwrap();
+    let launch_env = |s: &Value| -> Value {
+        let execution = agent(s, "eng")["execution"].as_str().unwrap().to_owned();
+        let path = k
+            .instance()
+            .join(format!("agents/{execution}/launch-env.json"));
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+
+    let moved = k.call(&["move", "eng", "--account", "work"]);
+    assert_eq!(moved["to"], "work");
+    assert!(moved["from"].is_null());
+    let after =
+        k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != first);
+    assert_eq!(launch_env(&after)["PROFILE_SENTINEL"], "work");
+    let args = launch_args(&k, agent(&after, "eng"));
+    let at = args.iter().position(|a| a == "--resume").expect("resumed");
+    assert_eq!(args[at + 1], session);
+    // Its conversation was copied to where the work account's Claude looks for it.
+    let copy = fs::canonicalize(k.instance())
+        .unwrap()
+        .join("accounts/work/projects")
+        .join(transcript.parent().unwrap().file_name().unwrap())
+        .join(transcript.file_name().unwrap());
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "{\"turn\":1}\n");
+    let row = k.call(&["status"])["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "eng")
+        .unwrap()
+        .clone();
+    assert_eq!(row["account"], "work");
+
+    // Without --account it moves back to the user's own login.
+    let second = agent(&after, "eng")["execution"].clone();
+    k.call(&["move", "eng"]);
+    let back =
+        k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != second);
+    assert!(launch_env(&back)["PROFILE_SENTINEL"].is_null());
+    assert!(agent(&back, "eng")["agent"].get("account").is_none());
+    // A move keeps the cook on the roster, so its history still holds only the hire.
+    let history = back["lifecycle"].as_array().unwrap();
+    assert_eq!(history.len(), 1, "{history:?}");
+    assert_eq!(history[0]["execution"], first);
+}
+
+#[test]
+fn a_cook_moved_mid_turn_carries_the_rest_of_that_turn_to_the_new_account() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env"]}}}).to_string(),
+    );
+    k.open();
+    k.call(&["hire", "eng"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true);
+    let first = agent(&ready, "eng")["execution"].clone();
+    let transcript = PathBuf::from(agent(&ready, "eng")["transcript"].as_str().unwrap());
+    fs::write(&transcript, "{\"turn\":1}\n").unwrap();
+    k.call(&["ticket", "eng", "sleep=3 a long turn"]);
+    k.wait(|s| agent(s, "eng")["busy"] == true);
+
+    k.call(&["move", "eng", "--account", "work"]);
+    // The cook is still in its turn, and Claude keeps writing that turn to the old transcript.
+    let mut old = fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript)
+        .unwrap();
+    std::io::Write::write_all(&mut old, b"{\"turn\":2}\n").unwrap();
+    drop(old);
+    k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != first);
+
+    let copy = fs::canonicalize(k.instance())
+        .unwrap()
+        .join("accounts/work/projects")
+        .join(transcript.parent().unwrap().file_name().unwrap())
+        .join(transcript.file_name().unwrap());
+    assert_eq!(
+        fs::read_to_string(&copy).unwrap(),
+        "{\"turn\":1}\n{\"turn\":2}\n"
+    );
+}
+
+#[test]
+fn a_busy_sous_cuts_over_with_its_conversation_and_queued_work() {
+    let k = Kitchen::new();
+    let account_config = k.home.path().join("work-account");
+    fs::create_dir(&account_config).unwrap();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {
+            "launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"],
+            "config_dir": account_config,
+        }}})
+        .to_string(),
+    );
+    k.open();
+    let instance = k.instance();
+    let lead_id = instance.file_name().unwrap().to_str().unwrap();
+    k.call(&["hire", "worker"]);
+    let ready = k.wait(|s| agent(s, "worker")["ready"] == true);
+    let worker = agent(&ready, "worker");
+    let old = agent(&ready, "sous");
+    let session = old["session"].as_str().unwrap();
+    let transcript = Path::new(old["transcript"].as_str().unwrap());
+    let transcript_text =
+        "{\"type\":\"user\",\"message\":{\"content\":\"Continue the saved work\"}}\n";
+    fs::write(transcript, transcript_text).unwrap();
+
+    let peer = k.home.path().join("peer");
+    fs::create_dir(&peer).unwrap();
+    let out = k
+        .command()
+        .current_dir(&peer)
+        .args(["open", "--detach"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let question = k.call(&["ticket", "sous", "Question for peer", "--kitchen", "peer"]);
+    let question_id = question["ticket"].as_str().unwrap();
+    let from_peer = |work, options: &[&str]| {
+        let out = k
+            .command()
+            .current_dir(&peer)
+            .args(["--kitchen-id", lead_id, "ticket", "sous", work])
+            .args(options)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+        response["ticket"].as_str().unwrap().to_owned()
+    };
+
+    // Hold the accepted turn until its process exits, independent of machine speed.
+    fs::write(k.home.path().join("hold-sous-turn"), "").unwrap();
+    let active = k.call(&["ticket", "sous", "HOLD_SOUS_TURN"])["ticket"].clone();
+    k.wait(|s| {
+        agent(s, "sous")["busy"] == true
+            && s["tickets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["full_id"] == active && t["status"] == "completed")
+    });
+    let reply = from_peer("QUEUED_PEER_ANSWER", &["--reply-to", question_id]);
+    let followup = from_peer("QUEUED_PEER_QUESTION", &[]);
+    let worker_ticket = k.call(&["ticket", "worker", "PRESERVE_UNREAD_REPORT"])["ticket"].clone();
+    let before = k.wait(|s| {
+        s["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["ticket"] == worker_ticket)
+    });
+    let report = before["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["ticket"] == worker_ticket)
+        .unwrap();
+    assert!(report["sent_to"].is_null());
+    assert_eq!(report["acknowledged"], false);
+
+    k.call(&["move", "--cutover", "--account", "work", "--", "sous"]);
+    let after = k.wait(|s| {
+        agent(s, "sous")["execution"] != old["execution"]
+            && s["tickets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["full_id"] == followup && t["status"] == "completed")
+            && s["reports"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["full_id"] == report["full_id"] && r["sent_to"] == session)
+    });
+    let sous = agent(&after, "sous");
+    assert_eq!(sous["session"], session);
+    assert_eq!(sous["account"], "work");
+    assert_eq!(agent(&after, "worker")["execution"], worker["execution"]);
+    assert_eq!(agent(&after, "worker")["handle"], worker["handle"]);
+    assert!(
+        after["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["full_id"] == report["full_id"] && r["acknowledged"] == false)
+    );
+
+    let dir = instance
+        .join("agents")
+        .join(sous["execution"].as_str().unwrap());
+    let args: Vec<String> =
+        serde_json::from_slice(&fs::read(dir.join("launch-args.json")).unwrap()).unwrap();
+    assert!(
+        args.windows(2)
+            .any(|pair| pair[0] == "--resume" && pair[1] == session)
+    );
+    let env: Value =
+        serde_json::from_slice(&fs::read(dir.join("launch-env.json")).unwrap()).unwrap();
+    assert_eq!(env["PROFILE_SENTINEL"], "work");
+    let launched_config = Path::new(env["CLAUDE_CONFIG_DIR"].as_str().unwrap());
+    assert_eq!(
+        fs::canonicalize(launched_config).unwrap(),
+        fs::canonicalize(account_config).unwrap()
+    );
+    let copied = launched_config
+        .join("projects")
+        .join(transcript.parent().unwrap().file_name().unwrap())
+        .join(transcript.file_name().unwrap());
+    assert_eq!(fs::read_to_string(copied).unwrap(), transcript_text);
+
+    let tickets = after["tickets"].as_array().unwrap();
+    let accepted = tickets.iter().find(|t| t["full_id"] == active).unwrap();
+    assert_eq!(accepted["status"], "completed");
+    let answered = tickets.iter().find(|t| t["full_id"] == reply).unwrap();
+    assert_eq!(answered["status"], "completed");
+    assert_eq!(answered["reply_to"], question_id);
+    let queried = tickets.iter().find(|t| t["full_id"] == followup).unwrap();
+    assert_eq!(queried["origin"], answered["origin"]);
+    let received = fs::read_to_string(dir.join("received.jsonl")).unwrap();
+    assert!(!received.contains("HOLD_SOUS_TURN"), "{received}");
+    assert!(
+        received.contains("Continue the interrupted work from this conversation."),
+        "{received}"
+    );
+    assert!(received.contains("PRESERVE_UNREAD_REPORT"), "{received}");
+    let answer = received.find("QUEUED_PEER_ANSWER").unwrap();
+    let question = received.find("QUEUED_PEER_QUESTION").unwrap();
+    assert!(answer < question, "{received}");
+    assert!(
+        received.contains(&format!("Answer to your ticket {question_id}")),
+        "{received}"
+    );
+    assert!(
+        received.contains(&format!("--reply-to {followup}")),
+        "{received}"
+    );
+}
+
+#[test]
+fn a_wrong_session_cutover_stops_the_replacement_and_can_recover_on_the_original_account() {
+    recover_from_wrong_session_cutover(&["move", "--cutover", "--", "sous"]);
+}
+
+#[test]
+fn open_resume_restores_the_original_account_after_a_wrong_session_cutover() {
+    recover_from_wrong_session_cutover(&["open", "--resume", "--detach"]);
+}
+
+fn recover_from_wrong_session_cutover(retry: &[&str]) {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {
+            "work": {"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=wrong-session"]}
+        }})
+        .to_string(),
+    );
+    k.open();
+    let before = k.call(&["status", "--full"]);
+    let lead = agent(&before, "sous");
+    let session = lead["session"].as_str().unwrap();
+    let original = "Saved conversation before the account change\n";
+    fs::write(lead["transcript"].as_str().unwrap(), original).unwrap();
+    fs::write(k.home.path().join("hold-sous-turn"), "").unwrap();
+    let active = k.call(&["ticket", "sous", "HOLD_SOUS_TURN"])["ticket"].clone();
+    k.wait(|s| {
+        agent(s, "sous")["busy"] == true
+            && s["tickets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["full_id"] == active && t["status"] == "completed")
+    });
+    let queued = k.call(&["ticket", "sous", "WORK_AFTER_RECOVERY"])["ticket"].clone();
+
+    k.call(&["move", "--cutover", "--account", "work", "--", "sous"]);
+    let failed = k.wait(|s| agent(s, "sous")["cutover"]["phase"] == "failed");
+    let replacement = agent(&failed, "sous");
+    assert_eq!(replacement["session"], session);
+    assert!(replacement["account"].is_null());
+    assert_ne!(replacement["execution"], lead["execution"]);
+    assert_eq!(
+        fs::read_to_string(replacement["transcript"].as_str().unwrap()).unwrap(),
+        original
+    );
+    assert!(
+        failed["tickets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| { t["full_id"] == queued && t["status"] == "queued" })
+    );
+    k.wait(|s| {
+        s["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["agent"]["name"] == "sous" && a["alive"] == false)
+    });
+
+    k.call(retry);
+    let resumed = k.wait(|s| {
+        agent(s, "sous")["ready"] == true
+            && s["tickets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["full_id"] == queued && t["status"] == "completed")
+    });
+    let recovered = agent(&resumed, "sous");
+    assert_eq!(recovered["session"], session);
+    assert!(recovered["account"].is_null());
+    assert!(recovered["cutover"].is_null());
+    assert_ne!(recovered["execution"], replacement["execution"]);
+}
+
+#[test]
+fn a_move_applied_by_another_restart_does_not_relaunch_the_cook_again() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"]}}})
+            .to_string(),
+    );
+    k.open();
+    k.call(&["hire", "eng"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true);
+    let first = agent(&ready, "eng")["execution"].clone();
+    k.call(&["ticket", "eng", "sleep=3 a long turn"]);
+    k.wait(|s| agent(s, "eng")["busy"] == true);
+    k.call(&["move", "eng", "--account", "work"]);
+
+    // The kitchen stops before the turn ends; reopening it resumes the cook on the new account.
+    k.call(&["suspend"]);
+    k.call(&["open", "--resume", "--detach"]);
+    let resumed =
+        k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != first);
+    let execution = agent(&resumed, "eng")["execution"].clone();
+    let env = k.instance().join(format!(
+        "agents/{}/launch-env.json",
+        execution.as_str().unwrap()
+    ));
+    let env: Value = serde_json::from_slice(&fs::read(env).unwrap()).unwrap();
+    assert_eq!(env["PROFILE_SENTINEL"], "work");
+    // The move is done: the relaunch loop leaves the resumed session alone.
+    for _ in 0..30 {
+        let s = k.call(&["status", "--full"]);
+        assert_eq!(agent(&s, "eng")["execution"], execution);
+        assert!(agent(&s, "eng").get("moving").is_none());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_moved_cook_whose_transcript_is_gone_resumes_with_a_fresh_conversation() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env"]}}}).to_string(),
+    );
+    k.open();
+    k.call(&["hire", "eng"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true);
+    let first = agent(&ready, "eng")["execution"].clone();
+    let transcript = PathBuf::from(agent(&ready, "eng")["transcript"].as_str().unwrap());
+    k.call(&["ticket", "eng", "sleep=3 a long turn"]);
+    k.wait(|s| agent(s, "eng")["busy"] == true);
+    k.call(&["move", "eng", "--account", "work"]);
+    k.call(&["suspend"]);
+    // Claude Code clears old transcripts away while the kitchen is stopped.
+    fs::remove_file(&transcript).unwrap();
+    let opened = k.call(&["open", "--resume", "--detach"]);
+    assert_eq!(opened["warnings"], json!([]), "{opened}");
+    let resumed =
+        k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != first);
+    assert!(agent(&resumed, "eng").get("carry").is_none());
+}
+
+#[test]
+fn a_move_to_an_unknown_or_the_same_account_is_refused() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env"]}}}).to_string(),
+    );
+    k.open();
+    k.call(&["hire", "eng", "--account", "work"]);
+    k.wait(|s| agent(s, "eng")["ready"] == true);
+    let refused = |args: &[&str]| {
+        let out = k.command().args(args).output().unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let error = refused(&["move", "eng", "--account", "home"]);
+    assert!(error.contains("no account home in kitchen.json"), "{error}");
+    let error = refused(&["move", "eng", "--account", "work"]);
+    assert!(
+        error.contains("eng already runs on that account"),
+        "{error}"
+    );
+    let error = refused(&["move", "nobody", "--account", "work"]);
+    assert!(error.contains("nobody"), "{error}");
+}
+
+#[test]
+fn a_hire_under_an_unknown_account_or_an_unsupported_backend_is_refused() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env"]}}}).to_string(),
+    );
+    k.open();
+    let refused = |args: &[&str]| {
+        let out = k.command().args(args).output().unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let error = refused(&["hire", "eng", "--account", "home"]);
+    assert!(
+        error.contains("no account home in kitchen.json; accounts there: work"),
+        "{error}"
+    );
+    let error = refused(&["hire", "eng", "--backend", "agy", "--account", "work"]);
+    assert!(
+        error.contains("--account is for Claude or Codex cooks"),
+        "{error}"
+    );
+    // A launcher runs a command, so a kitchen folder's file may not name one.
+    fs::write(
+        k.cwd.join(".kitchen.json"),
+        json!({"accounts": {"work": {"launcher": ["/bin/sh", "-c", "exit 1"]}}}).to_string(),
+    )
+    .unwrap();
+    let error = refused(&["hire", "eng", "--account", "work"]);
+    assert!(
+        error.contains("name accounts in the global kitchen.json"),
+        "{error}"
+    );
+    let status = k.call(&["status"]);
+    assert!(
+        status["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["name"] != "eng")
+    );
+}
+
+#[test]
 fn kitchen_json_layers_each_role_its_own_claude_overlay() {
     let k = Kitchen::new();
     let root = fs::canonicalize(k.home.path()).unwrap();
@@ -1213,7 +1820,7 @@ fn control_request_can_arrive_after_accept() {
     assert!(response.ends_with('\n'), "{response}");
     assert_eq!(
         serde_json::from_str::<Value>(&response).unwrap(),
-        json!({"ok":true,"backends":["claude","codex","agy","hermes"],"version":7})
+        json!({"ok":true,"backends":["claude","codex","agy","hermes"],"version":8})
     );
 }
 
@@ -1222,10 +1829,10 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     use std::{io::Read, os::unix::net::UnixStream};
     let k = Kitchen::new();
     k.open();
-    assert_eq!(k.call(&["status"])["version"], 7);
+    assert_eq!(k.call(&["status"])["version"], 8);
     let state_path = k.instance().join("state.json");
     let state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(state["version"], 8);
+    assert_eq!(state["version"], 12);
     let send = |line: &str| {
         let mut stream =
             UnixStream::connect(runtime::socket_path(&k.instance(), "control.sock").unwrap())
@@ -1244,7 +1851,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
         r#"UNSUPPORTED: this kitchen doesn't know the request op "frobnicate"."#
     );
     let before = k.call(&["status", "--full"]);
-    let refused = send(r#"{"op":"wake","version":8}"#)["error"]
+    let refused = send(r#"{"op":"wake","version":9}"#)["error"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1253,7 +1860,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     assert_eq!(
         refused,
         format!(
-            "UNSUPPORTED: this kitchen's supervisor (pid {pid}) runs an older build and reads up to format version 7, but the request uses version 8. Restart it with kill {pid}, then kitchen --kitchen-id {id} open --resume."
+            "UNSUPPORTED: this kitchen's supervisor (pid {pid}) runs an older build and reads up to format version 8, but the request uses version 9. Restart it with kill {pid}, then kitchen --kitchen-id {id} open --resume."
         )
     );
     // Run the two commands the refusal prints, from a folder that belongs to no kitchen.
@@ -1307,13 +1914,13 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     let saved = fs::read(&state_path).unwrap();
     close_keeping_record(&k);
     let mut state: Value = serde_json::from_slice(&saved).unwrap();
-    state["version"] = json!(9);
+    state["version"] = json!(13);
     fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
     let out = k.command().args(["open", "--detach"]).output().unwrap();
     assert!(!out.status.success());
     let log = fs::read_to_string(k.instance().join("supervisor.log")).unwrap();
     assert!(
-        log.contains("UNSUPPORTED: state file") && log.contains("uses kitchen format version 9"),
+        log.contains("UNSUPPORTED: state file") && log.contains("uses kitchen format version 13"),
         "{log}"
     );
 }
@@ -2481,6 +3088,8 @@ fn a_hermes_cook_takes_tickets_reports_and_ends_its_process_on_clock_out() {
     open.env("KITCHEN_TEST_HERMES", &fake)
         .env("FAKE_ACP_PROVIDER", "1")
         .env("FAKE_ACP_LOG", &log)
+        // The sous's own session, which Hermes is no part of.
+        .env("CLAUDE_CODE_SESSION_ACCESS_TOKEN", "secret")
         .args(["open", "--detach"]);
     assert!(open.output().unwrap().status.success());
     k.wait(|s| agent(s, "sous")["ready"] == true);
@@ -2519,6 +3128,16 @@ fn a_hermes_cook_takes_tickets_reports_and_ends_its_process_on_clock_out() {
         sent.contains(&format!("Kitchen ticket {}", id.as_str().unwrap())),
         "{sent}"
     );
+
+    let id = k.call(&["ticket", "worker", "env"])["ticket"].clone();
+    let s = k.wait(|s| {
+        let mut reports = s["reports"].as_array().unwrap().iter();
+        reports.any(|r| r["ticket"] == id)
+    });
+    let mut reports = s["reports"].as_array().unwrap().iter();
+    let seen = reports.find(|r| r["ticket"] == id).unwrap()["text"].to_string();
+    assert!(seen.contains("KITCHEN_"), "{seen}");
+    assert!(!seen.contains("CLAUDE_CODE_SESSION"), "{seen}");
 
     k.call(&["ticket", "worker", "slow"]);
     k.wait(|s| agent(s, "worker")["ticket_prompt"].is_string());
@@ -5987,6 +6606,65 @@ fn update_finds_a_supervisor_started_under_another_spelling_of_its_home() {
 }
 
 #[test]
+fn state_from_version_10_resumes_its_claude_accounts_and_codex_cooks() {
+    older_state_resumes_its_claude_accounts_and_codex_cooks(10);
+}
+
+#[test]
+fn state_from_version_11_resumes_its_claude_accounts_and_codex_cooks() {
+    older_state_resumes_its_claude_accounts_and_codex_cooks(11);
+}
+
+/// Neither version kept roster history, so resuming its cooks must not invent any.
+fn older_state_resumes_its_claude_accounts_and_codex_cooks(version: u64) {
+    let k = Kitchen::new_in(Path::new("/tmp"));
+    let _codex = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"]}}})
+            .to_string(),
+    );
+    k.open();
+    k.call(&["hire", "worker", "--account", "work"]);
+    k.call(&["hire", "coder", "--backend", "codex"]);
+    let before = k.wait(|s| {
+        ["worker", "coder"]
+            .iter()
+            .all(|n| agent(s, n)["ready"] == true)
+    });
+    fs::write(
+        agent(&before, "worker")["transcript"].as_str().unwrap(),
+        "{}\n",
+    )
+    .unwrap();
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    let path = k.instance().join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["version"] = json!(version);
+    state.as_object_mut().unwrap().remove("lifecycle").unwrap();
+    fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    k.call(&["open", "--resume", "--detach"]);
+    let resumed = k.wait(|s| {
+        ["worker", "coder"].iter().all(|n| {
+            agent(s, n)["ready"] == true
+                && agent(s, n)["execution"] != agent(&before, n)["execution"]
+        })
+    });
+    for name in ["worker", "coder"] {
+        assert_eq!(
+            agent(&resumed, name)["session"],
+            agent(&before, name)["session"]
+        );
+    }
+    assert_eq!(agent(&resumed, "worker")["account"], "work");
+    assert!(agent(&resumed, "coder")["account"].is_null());
+    assert_eq!(resumed["lifecycle"], json!([]));
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["version"], 12);
+}
+
+#[test]
 fn release_state_from_version_1_resumes_its_agents_as_auto() {
     let k = Kitchen::new();
     k.open();
@@ -6036,7 +6714,7 @@ fn release_state_from_version_1_resumes_its_agents_as_auto() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 8);
+    assert_eq!(saved["version"], 12);
 }
 
 fn wait_for_exit(pid: i64) {
@@ -6191,7 +6869,7 @@ fn release_state_from_version_2_resumes_its_agents() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 8);
+    assert_eq!(saved["version"], 12);
 }
 
 #[test]
@@ -7056,4 +7734,476 @@ fn schedule_commands_add_list_and_remove_through_the_cli() {
     );
     k.call(&["schedule", "rm", "standup"]);
     assert_eq!(k.call(&["schedule", "ls"]).as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn codex_accounts_keep_daemons_events_and_ui_logins_separate() {
+    let k = Kitchen::new_in(Path::new("/tmp"));
+    let default = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let work = k.home.path().join("work");
+    let control = work.join("app-server-control");
+    fs::create_dir_all(&control).unwrap();
+    let work_server = codex_mock::Server::start(&control.join("app-server-control.sock"));
+    let alias = k.home.path().join("work-alias");
+    std::os::unix::fs::symlink(&work, &alias).unwrap();
+    write_global(
+        &k,
+        json!({"accounts": {
+            "work": {"codex_home": work},
+            "same-work": {"codex_home": alias}
+        }})
+        .to_string(),
+    );
+    let open = k
+        .command()
+        .env("OPENAI_API_KEY", "openai-sentinel")
+        .env("CODEX_API_KEY", "codex-sentinel")
+        .args(["open", "--detach"])
+        .output()
+        .unwrap();
+    assert!(open.status.success());
+    k.wait(|s| agent(s, "sous")["ready"] == true);
+    k.call(&["hire", "personal", "--backend", "codex"]);
+    k.call(&["hire", "work", "--backend", "codex", "--account", "work"]);
+    let ready = k.wait(|s| {
+        ["personal", "work"].iter().all(|name| {
+            let a = agent(s, name);
+            a["ready"] == true
+                && a["execution"].as_str().is_some_and(|e| {
+                    k.instance()
+                        .join("agents")
+                        .join(e)
+                        .join("launch-env.json")
+                        .exists()
+                })
+        })
+    });
+    // Independent daemons may use the same thread IDs: the connection identifies the account.
+    assert_eq!(
+        agent(&ready, "personal")["session"],
+        agent(&ready, "work")["session"]
+    );
+    for name in ["personal", "work"] {
+        let a = agent(&ready, name);
+        let env: Value = serde_json::from_slice(
+            &fs::read(
+                k.instance()
+                    .join("agents")
+                    .join(a["execution"].as_str().unwrap())
+                    .join("launch-env.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        if name == "work" {
+            assert_eq!(env["CODEX_HOME"], json!(fs::canonicalize(&work).unwrap()));
+            assert!(env["OPENAI_API_KEY"].is_null() && env["CODEX_API_KEY"].is_null());
+            assert_eq!(
+                env["KITCHEN_DEFAULT_CODEX_HOME"],
+                json!(k.home.path().join(".codex"))
+            );
+        } else {
+            assert_eq!(env["CODEX_HOME"], json!(k.home.path().join(".codex")));
+            assert_eq!(env["OPENAI_API_KEY"], "openai-sentinel");
+            assert_eq!(env["CODEX_API_KEY"], "codex-sentinel");
+        }
+    }
+    let excluded = |server: &codex_mock::Server| {
+        let requests = server.requests();
+        let start = requests.iter().find(|r| r["method"] == "thread/start");
+        start.unwrap()["params"]["config"]["shell_environment_policy.exclude"].clone()
+    };
+    for name in ["OPENAI_*", "CODEX_*"] {
+        assert!(
+            excluded(&work_server)
+                .as_array()
+                .unwrap()
+                .contains(&json!(name))
+        );
+        assert!(
+            !excluded(&default)
+                .as_array()
+                .unwrap()
+                .contains(&json!(name))
+        );
+    }
+    let personal = k.call(&["ticket", "personal", "PERSONAL_ONLY"])["ticket"].clone();
+    let business = k.call(&["ticket", "work", "WORK_ONLY sleep=0.6"])["ticket"].clone();
+    let done = k.wait(|s| s["reports"].as_array().unwrap().len() == 2);
+    for (id, name, text) in [
+        (personal, "personal", "PERSONAL_ONLY"),
+        (business, "work", "WORK_ONLY"),
+    ] {
+        let row = done["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["ticket"] == id)
+            .unwrap();
+        assert_eq!(row["cook"], name);
+        assert!(row["text"].as_str().unwrap().contains(text));
+    }
+    k.call(&[
+        "hire",
+        "colleague",
+        "--backend",
+        "codex",
+        "--account",
+        "same-work",
+    ]);
+    k.wait(|s| agent(s, "colleague")["ready"] == true);
+    assert_eq!(
+        default
+            .requests()
+            .iter()
+            .filter(|r| r["method"] == "thread/start")
+            .count(),
+        1
+    );
+    assert_eq!(
+        work_server
+            .requests()
+            .iter()
+            .filter(|r| r["method"] == "thread/start")
+            .count(),
+        2
+    );
+    assert_eq!(
+        work_server
+            .requests()
+            .iter()
+            .filter(|r| r["method"] == "initialize")
+            .count(),
+        1
+    );
+    k.call(&["suspend"]);
+    k.call(&["open", "--resume", "--detach"]);
+    let resumed = k.wait(|s| {
+        agent(s, "personal")["ready"] == true
+            && agent(s, "work")["ready"] == true
+            && agent(s, "colleague")["ready"] == true
+    });
+    assert_eq!(agent(&resumed, "work")["account"], "work");
+    assert_eq!(agent(&resumed, "colleague")["account"], "same-work");
+    assert!(
+        work_server
+            .requests()
+            .iter()
+            .any(|r| r["method"] == "thread/resume")
+    );
+    drop(work_server);
+    let ticket = k.call(&["ticket", "personal", "STILL_PERSONAL"])["ticket"].clone();
+    let healthy = k.wait(|s| {
+        s["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["ticket"] == ticket)
+    });
+    assert_eq!(agent(&healthy, "personal")["ready"], true);
+    assert!(
+        healthy["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["ticket"] == ticket
+                && r["cook"] == "personal"
+                && r["text"].as_str().unwrap().contains("STILL_PERSONAL"))
+    );
+}
+
+#[test]
+fn a_kitchen_opened_by_a_named_codex_cook_keeps_the_default_login() {
+    let k = Kitchen::new_in(Path::new("/tmp"));
+    let _default = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let work = k.home.path().join("work");
+    let default_home = k.home.path().join(".codex");
+    fs::create_dir_all(&work).unwrap();
+    // As a named account's cook runs it.
+    let out = k
+        .command()
+        .env("CODEX_HOME", &work)
+        .env("KITCHEN_DEFAULT_CODEX_HOME", &default_home)
+        .args(["open", "--detach"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    k.wait(|s| agent(s, "sous")["ready"] == true);
+    k.call(&["hire", "coder", "--backend", "codex"]);
+    let env = |s: &Value| -> Option<Value> {
+        let execution = agent(s, "coder")["execution"].as_str()?;
+        let path = k
+            .instance()
+            .join(format!("agents/{execution}/launch-env.json"));
+        serde_json::from_slice(&fs::read(path).ok()?).ok()
+    };
+    let ready = k.wait(|s| agent(s, "coder")["ready"] == true && env(s).is_some());
+    let env = env(&ready).unwrap();
+    assert_eq!(env["CODEX_HOME"], json!(default_home));
+    assert!(env["KITCHEN_DEFAULT_CODEX_HOME"].is_null());
+}
+
+#[test]
+fn a_codex_cook_waits_out_its_missing_account_folder() {
+    use std::os::unix::fs::MetadataExt;
+    let k = Kitchen::new_in(Path::new("/tmp"));
+    let work = k.home.path().join("work");
+    let alias = k.home.path().join("work-alias");
+    let control = work.join("app-server-control");
+    fs::create_dir_all(&control).unwrap();
+    let server = codex_mock::Server::start(&control.join("app-server-control.sock"));
+    // The default login's socket, so the login check passes without a codex program.
+    let _default = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    std::os::unix::fs::symlink(&work, &alias).unwrap();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"codex_home": work}, "alias": {"codex_home": alias}}})
+            .to_string(),
+    );
+    k.open();
+    k.call(&["hire", "peer", "--backend", "codex", "--account", "work"]);
+    k.call(&["hire", "coder", "--backend", "codex", "--account", "alias"]);
+    k.wait(|s| agent(s, "peer")["ready"] == true && agent(s, "coder")["ready"] == true);
+    // The supervisor restarts under a running cook while the folder is away.
+    let stop = || {
+        let pid = k.call(&["status", "--full"])["supervisor_pid"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
+        wait_for_exit(pid);
+    };
+    stop();
+    fs::remove_file(&alias).unwrap();
+    k.call(&["open", "--resume", "--detach"]);
+    let unavailable = |s: &Value| {
+        let reports = s["reports"].as_array().unwrap().iter();
+        let texts = reports.map(|r| r["text"].as_str().unwrap());
+        texts
+            .filter(|t| t.contains("Codex account unavailable"))
+            .count()
+    };
+    k.wait(|s| {
+        unavailable(s) == 1
+            && agent(s, "coder")["ready"] == false
+            && agent(s, "peer")["ready"] == true
+    });
+    // Every save replaces the file, so an unchanged inode means nothing was saved.
+    let path = k.instance().join("state.json");
+    let start = Instant::now();
+    loop {
+        let before = fs::metadata(&path).unwrap().ino();
+        thread::sleep(Duration::from_millis(1500));
+        if fs::metadata(&path).unwrap().ino() == before {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(12),
+            "state.json is still being rewritten"
+        );
+    }
+    let connects = || {
+        let requests = server.requests().into_iter();
+        requests.filter(|r| r["method"] == "initialize").count()
+    };
+    let before = connects();
+    let ticket = k.call(&["ticket", "coder", "AFTER_RETURN"])["ticket"].clone();
+    // The other cook on this login already holds the connection when the folder returns.
+    std::os::unix::fs::symlink(&work, &alias).unwrap();
+    let back = k.wait(|s| {
+        let mut reports = s["reports"].as_array().unwrap().iter();
+        reports.any(|r| r["ticket"] == ticket && r["outcome"] == "completed")
+    });
+    assert_eq!(unavailable(&back), 1);
+    assert_eq!(connects(), before);
+    assert!(agent(&back, "coder")["paused"].is_null());
+
+    // A second outage is told too, though the first report is still there.
+    stop();
+    fs::remove_file(&alias).unwrap();
+    k.call(&["open", "--resume", "--detach"]);
+    k.wait(|s| unavailable(s) == 2);
+
+    // With its window closed too, it comes back on the next resume with its conversation.
+    let session = agent(&back, "coder")["session"].clone();
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    k.command()
+        .args(["open", "--resume", "--detach"])
+        .output()
+        .unwrap();
+    k.wait(|s| agent(s, "peer")["ready"] == true && agent(s, "coder")["ready"] == false);
+    std::os::unix::fs::symlink(&work, &alias).unwrap();
+    k.call(&["open", "--resume", "--detach"]);
+    let reopened = k.wait(|s| agent(s, "coder")["ready"] == true);
+    assert_eq!(agent(&reopened, "coder")["session"], session);
+    let ticket = k.call(&["ticket", "coder", "REOPENED"])["ticket"].clone();
+    k.wait(|s| {
+        let mut reports = s["reports"].as_array().unwrap().iter();
+        reports.any(|r| r["ticket"] == ticket && r["outcome"] == "completed")
+    });
+}
+
+#[test]
+fn a_codex_account_checks_login_and_starts_its_daemon_with_its_own_home() {
+    use std::os::unix::fs::PermissionsExt;
+    let k = Kitchen::new_in(Path::new("/tmp"));
+    let work = k.home.path().join("work");
+    fs::create_dir_all(work.join("app-server-control")).unwrap();
+    let cli = k.home.path().join("codex-fake.py");
+    fs::write(&cli,r#"#!/usr/bin/env python3
+import json,os,sys,time
+from pathlib import Path
+home=Path(os.environ['CODEX_HOME'])
+with (home/'commands.jsonl').open('a') as f:
+    f.write(json.dumps({'home':str(home),'args':sys.argv[1:],'has_openai_key':'OPENAI_API_KEY' in os.environ,'has_codex_key':'CODEX_API_KEY' in os.environ})+'\n')
+if sys.argv[1:]==['login','status']:
+    sys.exit(0)
+assert sys.argv[1:]==['app-server','daemon','start']
+(home/'start-request').touch()
+deadline=time.monotonic()+8
+while not (home/'started').exists():
+    assert time.monotonic()<deadline
+    time.sleep(.01)
+"#).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+    write_global(
+        &k,
+        json!({"accounts":{"work":{"codex_home":work}}}).to_string(),
+    );
+    let out = k
+        .command()
+        .env("KITCHEN_TEST_CODEX_BIN", &cli)
+        .env("OPENAI_API_KEY", "default-key-sentinel")
+        .env("CODEX_API_KEY", "default-code-key-sentinel")
+        .args(["open", "--detach"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    k.wait(|s| agent(s, "sous")["ready"] == true);
+    let directory = work.clone();
+    let starter = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !directory.join("start-request").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "fake Codex was never asked to start"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let server = codex_mock::Server::start(
+            &directory.join("app-server-control/app-server-control.sock"),
+        );
+        fs::write(directory.join("started"), "").unwrap();
+        server
+    });
+    k.call(&["hire", "worker", "--backend", "codex", "--account", "work"]);
+    let _server = starter.join().unwrap();
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+    let commands: Vec<Value> = fs::read_to_string(work.join("commands.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0]["args"], json!(["login", "status"]));
+    assert_eq!(
+        commands[1]["args"],
+        json!(["app-server", "daemon", "start"])
+    );
+    for command in commands {
+        assert_eq!(command["home"], json!(fs::canonicalize(&work).unwrap()));
+        assert_eq!(command["has_openai_key"], false);
+        assert_eq!(command["has_codex_key"], false);
+    }
+    k.call(&["close"]);
+}
+
+#[test]
+fn a_codex_account_reads_its_own_config_and_refuses_missing_profiles() {
+    let k = Kitchen::new_in(Path::new("/tmp"));
+    let _default = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let work = k.home.path().join("work");
+    fs::create_dir_all(work.join("app-server-control")).unwrap();
+    let _work_server =
+        codex_mock::Server::start(&work.join("app-server-control/app-server-control.sock"));
+    fs::write(
+        work.join("config.toml"),
+        "[mcp_servers.private]\ncommand = 'true'\n",
+    )
+    .unwrap();
+    let default_home = k.home.path().join(".codex");
+    fs::create_dir_all(&default_home).unwrap();
+    let not_directory = k.home.path().join("not-directory");
+    fs::write(&not_directory, "not a profile").unwrap();
+    write_global(
+        &k,
+        json!({"accounts":{
+        "work":{"codex_home":"work"},
+        "default-alias":{"codex_home":default_home},
+        "missing":{"codex_home":"missing"},
+        "file":{"codex_home":not_directory},
+        "tilde":{"codex_home":"~/work"},
+        "claude-only":{"launcher":["env"]}
+    },"cooks":{"codex":{"mcpServers":{"private":{"command":"true"}}}}})
+        .to_string(),
+    );
+    k.open();
+    for (account, expected) in [
+        ("work", "is also a server in your Codex config"),
+        ("claude-only", "has no codex_home"),
+        ("absent", "no account absent"),
+        ("default-alias", "uses the default CODEX_HOME"),
+        ("missing", "must be an existing folder"),
+        ("file", "must be an existing folder"),
+        ("tilde", "must be an existing folder"),
+    ] {
+        let out = k
+            .command()
+            .args(["hire", "worker", "--backend", "codex", "--account", account])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(expected),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let out = k
+        .command()
+        .args(["hire", "worker", "--account", "work"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("has no launcher command"));
+    assert_eq!(k.call(&["status"])["agents"].as_array().unwrap().len(), 1);
+}
+/// The whole command, from a hired cook's saved file to its turns; `src/transcript.rs` tests what
+/// counts as one.
+#[test]
+fn transcript_prints_what_was_said_since_its_cursor() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker", "--role", "eng"]);
+    let ready = k.wait(|s| agent(s, "worker")["ready"] == true);
+    let saved = PathBuf::from(agent(&ready, "worker")["transcript"].as_str().unwrap());
+    let first = k.call(&["transcript", "worker"]);
+    assert_eq!(first["turns"], json!([]), "{first}");
+    let said = json!({"type":"assistant","timestamp":"2026-01-02T03:04:05Z","message":{"content":[{"type":"text","text":"Done."}]}});
+    fs::write(&saved, format!("{said}\n")).unwrap();
+    let cursor = first["cursor"].as_str().unwrap();
+    let next = k.call(&["transcript", "worker", "--since", cursor]);
+    assert_eq!(
+        next["turns"],
+        json!([{"role":"assistant","text":"Done.","time":"2026-01-02T03:04:05Z"}])
+    );
+    assert_ne!(next["cursor"], first["cursor"]);
 }

@@ -24,6 +24,8 @@ execution = os.environ['KITCHEN_EXECUTION']
 session = sys.argv[sys.argv.index("--resume") + 1] if "--resume" in sys.argv else execution
 if "--resume" in sys.argv and (home / "exit-resume").exists():
     sys.exit(1)
+if "--resume" in sys.argv and os.environ.get("PROFILE_SENTINEL") == "wrong-session":
+    session = "wrong-session"
 if session == "missing-session":
     sys.exit(1)
 name = os.environ['KITCHEN_AGENT']
@@ -32,12 +34,13 @@ if sys.argv[1:2] == ['resume']:
     # A real Codex UI takes a moment to start before it opens its thread.
     time.sleep(0.3)
 (root / 'launch-args.json').write_text(json.dumps(sys.argv[1:]))
-launch_env = {k:os.environ.get(k) for k in ['CLAUDE_CODE_CHILD_SESSION','CLAUDE_CODE_PARENT_SESSION_ID','CLAUDE_CODE_MAX_OUTPUT_TOKENS','PROFILE_SENTINEL']}
+launch_env = {k:os.environ.get(k) for k in ['CLAUDE_CODE_CHILD_SESSION','CLAUDE_CODE_PARENT_SESSION_ID','CLAUDE_CODE_MAX_OUTPUT_TOKENS','PROFILE_SENTINEL','CLAUDE_CODE_OAUTH_TOKEN','CLAUDE_CODE_OAUTH_REFRESH_TOKEN','CLAUDE_CODE_USE_BEDROCK','CLAUDE_CONFIG_DIR','ANTHROPIC_API_KEY','ANTHROPIC_BASE_URL','AWS_ACCESS_KEY_ID','CODEX_HOME','OPENAI_API_KEY','CODEX_API_KEY','KITCHEN_DEFAULT_CODEX_HOME']}
 launch_env['rex'] = sorted(k for k in os.environ if k.startswith(('REX_', 'OSC7577_', 'TERM_PROGRAM')))
 (root / 'launch-env.json').write_text(json.dumps(launch_env))
 if sys.argv[1:2] == ['resume']:
     # Opening the thread is what makes the mock app server report the UI's check-in.
-    (fixture / f'codex-ui-{sys.argv[2]}').touch()
+    control = Path(os.environ.get('CODEX_HOME', '')) / 'app-server-control'
+    (control if control.is_dir() else fixture).joinpath(f'codex-ui-{sys.argv[2]}').touch()
     while True:
         time.sleep(1)
 
@@ -102,6 +105,9 @@ for key, delivery in deliveries():
         (mailbox / (key + '.refused')).write_text('a prompt hook dropped it: vetoed')
         continue
     (mailbox / (key + '.accepted')).touch()
+    if name == 'sous' and text.endswith('\nHOLD_SOUS_TURN'):
+        while (fixture / 'hold-sous-turn').exists():
+            time.sleep(0.05)
     if 'CHECK_PERMISSION' in text:
         for _ in range(2):
             hook('PermissionRequest', prompt_id=prompt)
