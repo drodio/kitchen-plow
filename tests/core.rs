@@ -3157,6 +3157,51 @@ fn a_hermes_cook_takes_tickets_reports_and_ends_its_process_on_clock_out() {
 }
 
 #[test]
+fn a_hermes_cook_works_through_its_queue_once_hermes_is_back_and_each_outage_is_reported() {
+    let k = Kitchen::new();
+    let down = k.home.path().join("hermes-down");
+    let fake = k.home.path().join("hermes_fake.py");
+    let agent_py = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/acp_agent.py");
+    // The fake agent, which won't start while `down` exists.
+    let script = format!(
+        "import os, sys\nif os.path.exists({down:?}): sys.exit(1)\n{}",
+        fs::read_to_string(agent_py).unwrap()
+    );
+    fs::write(&fake, script).unwrap();
+    let mut open = k.command();
+    open.env("KITCHEN_TEST_HERMES", &fake)
+        .env("FAKE_ACP_PROVIDER", "1")
+        .args(["open", "--detach"]);
+    assert!(open.output().unwrap().status.success());
+    k.wait(|s| agent(s, "sous")["ready"] == true);
+    k.call(&["hire", "worker", "--backend", "hermes"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+
+    let outages = |s: &Value| {
+        let reports = s["reports"].as_array().unwrap().iter();
+        reports
+            .filter(|r| r["text"].as_str().unwrap().contains("can't be reached"))
+            .map(|r| r["outcome"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    for (told, text) in [(1, "first"), (2, "second")] {
+        fs::write(&down, "").unwrap();
+        k.call(&["ticket", "worker", "exit"]);
+        k.wait(|s| outages(s).len() == told);
+        let id = k.call(&["ticket", "worker", text])["ticket"].clone();
+        fs::remove_file(&down).unwrap();
+        let s = k.wait(|s| {
+            let mut reports = s["reports"].as_array().unwrap().iter();
+            reports.any(|r| r["ticket"] == id)
+        });
+        let mut reports = s["reports"].as_array().unwrap().iter();
+        let report = reports.find(|r| r["ticket"] == id).unwrap();
+        assert_eq!(report["text"], format!("echo: {text}"));
+        assert_eq!(outages(&s), vec!["warning"; told]);
+    }
+}
+
+#[test]
 fn codex_rehire_refuses_a_live_turn_after_ui_exit() {
     let k = Kitchen::new();
     let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
