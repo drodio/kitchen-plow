@@ -751,17 +751,12 @@ mod tests {
     fn reads_a_live_process_arguments() {
         let ours: Vec<_> = std::env::args_os().collect();
         assert_eq!(process_args(std::process::id()), Some(ours));
-        let mut sleeper = Command::new("sleep")
-            .args(["30", "two words"])
-            .spawn()
-            .unwrap();
+        // Both are valid lengths: Linux's sleep exits at once on anything else.
+        let mut sleeper = Command::new("sleep").args(["30", " 0"]).spawn().unwrap();
         let args = process_args(sleeper.id());
         sleeper.kill().unwrap();
         sleeper.wait().unwrap();
-        assert_eq!(
-            args,
-            Some(vec!["sleep".into(), "30".into(), "two words".into()])
-        );
+        assert_eq!(args, Some(vec!["sleep".into(), "30".into(), " 0".into()]));
     }
     #[test]
     fn pids_that_name_a_group_or_every_process_are_never_signalled() {
