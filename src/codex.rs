@@ -716,9 +716,18 @@ impl Adapter for Runtime {
         {
             let known = self.unavailable.contains(&a.execution);
             match self.for_agent(home, a) {
-                // Reconnecting is what makes the cook ready again.
                 Ok(runtime) if known => {
-                    (runtime.client, runtime.last_connect) = (None, None);
+                    // Connecting makes every cook of the account ready. When another cook already
+                    // holds the connection, only this one is checked against it.
+                    let only = State {
+                        agents: BTreeMap::from([(a.name.clone(), a.clone())]),
+                        ..Default::default()
+                    };
+                    if runtime.client.is_some()
+                        && let Err(error) = runtime.reconcile(home, &only)
+                    {
+                        eprintln!("Codex reconcile {}: {error:#}", a.name);
+                    }
                     self.unavailable.remove(&a.execution);
                 }
                 Ok(_) => {}
@@ -730,9 +739,10 @@ impl Adapter for Runtime {
                     events.push((
                         a.name.clone(),
                         Lifecycle::Notice {
-                            key: format!("{}:account", a.execution),
+                            // A later outage is reported again.
+                            key: format!("{}:account:{}", a.execution, crate::pause::now()),
                             text: format!(
-                                "Codex account unavailable: {error:#}. {}'s tickets wait until it can be used again.",
+                                "Codex account unavailable: {error:#}. {}'s tickets wait until it can be used again. If its window has closed by then, run kitchen open --resume.",
                                 a.name
                             ),
                             outcome: "warning",

@@ -7852,7 +7852,7 @@ fn a_codex_cook_waits_out_its_missing_account_folder() {
     let alias = k.home.path().join("work-alias");
     let control = work.join("app-server-control");
     fs::create_dir_all(&control).unwrap();
-    let _server = codex_mock::Server::start(&control.join("app-server-control.sock"));
+    let server = codex_mock::Server::start(&control.join("app-server-control.sock"));
     // The default login's socket, so the login check passes without a codex program.
     let _default = codex_mock::Server::start(&k.home.path().join("codex.sock"));
     std::os::unix::fs::symlink(&work, &alias).unwrap();
@@ -7866,11 +7866,14 @@ fn a_codex_cook_waits_out_its_missing_account_folder() {
     k.call(&["hire", "coder", "--backend", "codex", "--account", "alias"]);
     k.wait(|s| agent(s, "peer")["ready"] == true && agent(s, "coder")["ready"] == true);
     // The supervisor restarts under a running cook while the folder is away.
-    let pid = k.call(&["status", "--full"])["supervisor_pid"]
-        .as_i64()
-        .unwrap();
-    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
-    wait_for_exit(pid);
+    let stop = || {
+        let pid = k.call(&["status", "--full"])["supervisor_pid"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
+        wait_for_exit(pid);
+    };
+    stop();
     fs::remove_file(&alias).unwrap();
     k.call(&["open", "--resume", "--detach"]);
     let unavailable = |s: &Value| {
@@ -7899,6 +7902,11 @@ fn a_codex_cook_waits_out_its_missing_account_folder() {
             "state.json is still being rewritten"
         );
     }
+    let connects = || {
+        let requests = server.requests().into_iter();
+        requests.filter(|r| r["method"] == "initialize").count()
+    };
+    let before = connects();
     let ticket = k.call(&["ticket", "coder", "AFTER_RETURN"])["ticket"].clone();
     // The other cook on this login already holds the connection when the folder returns.
     std::os::unix::fs::symlink(&work, &alias).unwrap();
@@ -7907,7 +7915,14 @@ fn a_codex_cook_waits_out_its_missing_account_folder() {
         reports.any(|r| r["ticket"] == ticket && r["outcome"] == "completed")
     });
     assert_eq!(unavailable(&back), 1);
+    assert_eq!(connects(), before);
     assert!(agent(&back, "coder")["paused"].is_null());
+
+    // A second outage is told too, though the first report is still there.
+    stop();
+    fs::remove_file(&alias).unwrap();
+    k.call(&["open", "--resume", "--detach"]);
+    k.wait(|s| unavailable(s) == 2);
 }
 
 #[test]
