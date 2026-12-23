@@ -91,6 +91,20 @@ fn rejected_bootstrap_does_not_create_a_source_hire() {
 }
 
 #[test]
+fn a_supervisor_stopped_during_a_bootstrap_leaves_the_cook_with_its_hire() {
+    let (home, mut s, mock) = fixture();
+    s.command(&hire(&home, "flash")).unwrap();
+    let hired = s.state.lifecycle.clone();
+    assert_eq!(hired.len(), 1);
+    let interrupted = mock.saved_at_turn_start().unwrap();
+    drop(s);
+    fs::write(home.path().join("state.json"), interrupted).unwrap();
+    let saved = load(home.path()).unwrap();
+    assert!(saved.agents.contains_key("flash"));
+    assert_eq!(saved.lifecycle, hired);
+}
+
+#[test]
 fn resume_recovery_is_not_an_explicit_new_hire() {
     let (home, mut s, _mock) = fixture();
     s.command(&hire(&home, "flash")).unwrap();

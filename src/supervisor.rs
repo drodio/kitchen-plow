@@ -715,12 +715,20 @@ impl Supervisor {
             // supervisor stops first.
             if !replaced {
                 self.state.agents.insert(name.into(), agent.clone());
+                if record_lifecycle {
+                    self.state
+                        .record_lifecycle(&agent, LifecycleKind::Hired, "hired");
+                }
                 self.save()?;
             }
             let turn = adapter(&mut self.claude, &mut self.codex, &mut self.agy, backend)
                 .bootstrap(&self.home, &agent);
             if turn.is_err() && !replaced {
                 self.state.agents.remove(name);
+                // No status read runs during a hire, so no client has seen this record.
+                self.state
+                    .lifecycle
+                    .retain(|event| event.execution != execution);
                 self.save()?;
             }
             let turn = turn?;
@@ -733,9 +741,11 @@ impl Supervisor {
         if replaced {
             self.interrupt(name, "agent replaced before completing its tickets");
         }
+        // A new cook saved before its first turn has its hire on record already.
+        let recorded = hired.is_none() && !replaced;
         let foreground = terminal.and(hired);
         let view = agent.handle.view(&*self.host);
-        if record_lifecycle {
+        if record_lifecycle && !recorded {
             if let Some(old) = &replaced_agent {
                 self.state
                     .record_lifecycle(old, LifecycleKind::ClockedOut, "replaced");
