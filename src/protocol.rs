@@ -74,6 +74,10 @@ pub enum Request {
     ClockOut {
         name: String,
     },
+    /// A separate op so an older supervisor refuses it instead of ignoring the idle condition.
+    ClockOutIdle {
+        name: String,
+    },
     /// Relaunch a Claude cook under another kitchen.json account (none: the user's own login),
     /// resuming its conversation once its current turn has ended.
     Move {
@@ -344,6 +348,13 @@ mod tests {
             stamp(&Request::ClockOut { name: "eng".into() }).unwrap(),
             json!({"version":VERSION,"op":"clock-out","name":"eng"})
         );
+        let idle = Request::ClockOutIdle { name: "eng".into() };
+        let encoded = stamp(&idle).unwrap();
+        assert_eq!(
+            encoded,
+            json!({"version":VERSION,"op":"clock-out-idle","name":"eng"})
+        );
+        assert_eq!(decode_request(&encoded.to_string(), KITCHEN).unwrap(), idle);
         // Fields an older client never sent fall back to their defaults.
         assert_eq!(
             decode_request(

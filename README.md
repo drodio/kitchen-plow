@@ -75,6 +75,7 @@ You rarely need these. Each prints indented JSON (`--pretty` is still accepted a
 | `kitchen transcript eng` | Prints a cursor; with `--since CURSOR`, what was said to and by a Claude or Codex cook since then, without tool calls or their output. |
 | `kitchen release eng` | Frees a cook that is paused, blocked or idle but still holding a ticket. |
 | `kitchen clock-out eng` | Stops a cook and marks its unfinished tickets interrupted. |
+| `kitchen clock-out --idle-only eng` | Stops a cook only when the supervisor finds it idle with no unfinished work. |
 | `kitchen ls` | Lists your kitchens. A kitchen's `attach_command` opens it from any folder; it is `null` while the kitchen is stopped, or before any of its agents runs in the background (a sous opened in your terminal, no cook hired yet). |
 
 `kitchen help COMMAND` shows every option.

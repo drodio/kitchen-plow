@@ -3085,6 +3085,35 @@ fn codex_recovery_cases() {
 }
 
 #[test]
+fn idle_only_clock_out_returns_a_refusal_from_the_cli() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+
+    let queued = k.call(&["ticket", "worker", "sleep=30 review"]);
+    let refusal = k
+        .command()
+        .args(["clock-out", "--idle-only", "--", "worker"])
+        .output()
+        .unwrap();
+    assert_eq!(refusal.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refusal.stderr).starts_with("ERR_KITCHEN not_idle: "));
+    let status = k.call(&["status", "--full"]);
+    assert_eq!(agent(&status, "worker")["name"], "worker");
+    let review = status["tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == queued["ticket"])
+        .unwrap();
+    assert!(matches!(
+        review["status"].as_str(),
+        Some("queued" | "delivering" | "delivered")
+    ));
+}
+
+#[test]
 fn a_hermes_cook_takes_tickets_reports_and_ends_its_process_on_clock_out() {
     let k = Kitchen::new();
     // A copy of the fake ACP agent under this kitchen, so its processes can be told apart.
