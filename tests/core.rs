@@ -7923,6 +7923,25 @@ fn a_codex_cook_waits_out_its_missing_account_folder() {
     fs::remove_file(&alias).unwrap();
     k.call(&["open", "--resume", "--detach"]);
     k.wait(|s| unavailable(s) == 2);
+
+    // With its window closed too, it comes back on the next resume with its conversation.
+    let session = agent(&back, "coder")["session"].clone();
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    k.command()
+        .args(["open", "--resume", "--detach"])
+        .output()
+        .unwrap();
+    k.wait(|s| agent(s, "peer")["ready"] == true && agent(s, "coder")["ready"] == false);
+    std::os::unix::fs::symlink(&work, &alias).unwrap();
+    k.call(&["open", "--resume", "--detach"]);
+    let reopened = k.wait(|s| agent(s, "coder")["ready"] == true);
+    assert_eq!(agent(&reopened, "coder")["session"], session);
+    let ticket = k.call(&["ticket", "coder", "REOPENED"])["ticket"].clone();
+    k.wait(|s| {
+        let mut reports = s["reports"].as_array().unwrap().iter();
+        reports.any(|r| r["ticket"] == ticket && r["outcome"] == "completed")
+    });
 }
 
 #[test]
