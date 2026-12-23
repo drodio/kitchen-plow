@@ -84,12 +84,20 @@ pub fn named_key(key: &str) -> Result<bool> {
     }
 }
 
+/// The handles of the agents a host found running.
+pub type Living = std::collections::HashSet<String>;
+
 pub trait Host {
     fn process(&self, _handle: &str) -> Option<crate::platform::Process> {
         None
     }
     fn start(&mut self, launch: &Launch) -> Result<String>;
     fn alive(&mut self, handle: &str) -> bool;
+    /// Every running agent, from one look at the host, or None if the host can't tell that way.
+    /// It ages at once: ask `alive` about an agent before typing into it or stopping it.
+    fn living(&mut self) -> Option<Living> {
+        None
+    }
     fn owns_hook(&self, _handle: &str, _parent: u32) -> bool {
         false
     }
@@ -143,6 +151,13 @@ impl Handle {
             Self::Starting => false,
             Self::Hosted(h) => host.alive(h),
             Self::Terminal(p) => p.alive(),
+        }
+    }
+    /// `alive`, answered from `living` where the host gave one.
+    pub fn alive_in(&self, living: Option<&Living>, host: &mut dyn Host) -> bool {
+        match (self, living) {
+            (Self::Hosted(h), Some(living)) => living.contains(h),
+            _ => self.alive(host),
         }
     }
     pub fn stop(&self, host: &mut dyn Host) -> Result<()> {

@@ -1,7 +1,7 @@
 //! The tmux backend owns all server, pane, and key details.
 use crate::{
     platform::quote,
-    session::{Host, Launch},
+    session::{Host, Launch, Living},
 };
 use anyhow::{Context, Result, bail};
 use std::{
@@ -33,14 +33,27 @@ const SETTINGS: &[&[&str]] = &[
     &["-g", "window-status-current-format", "#[bold,fg=cyan] #W "],
 ];
 
+/// What tells one running pane from another, even once tmux gives its id to a new one: a handle,
+/// then `:0` while its program runs.
+const PANE: &str = "#{pane_id}:#{pane_pid}:#{pane_dead}";
+
 pub struct Multiplexer {
+    /// `tmux`, or in tests a stand-in for it.
+    program: PathBuf,
     socket: PathBuf,
 }
 impl Multiplexer {
     pub fn new(home: &Path) -> Result<Self> {
         Ok(Self {
+            program: "tmux".into(),
             socket: crate::runtime::socket_path(home, "host.sock")?,
         })
+    }
+    #[cfg(test)]
+    pub fn with_program(home: &Path, program: PathBuf) -> Result<Self> {
+        let mut host = Self::new(home)?;
+        host.program = program;
+        Ok(host)
     }
     fn attach_args(&self, h: &str) -> Vec<String> {
         [
@@ -61,20 +74,13 @@ impl Multiplexer {
     }
     fn target(&self, handle: &str) -> Result<String> {
         let pane = handle.split(':').next().unwrap_or(handle);
-        if self.run(&[
-            "display-message",
-            "-p",
-            "-t",
-            pane,
-            "#{pane_id}:#{pane_pid}:#{pane_dead}",
-        ])? != format!("{handle}:0")
-        {
+        if self.run(&["display-message", "-p", "-t", pane, PANE])? != format!("{handle}:0") {
             bail!("stale session handle");
         }
         Ok(pane.to_owned())
     }
     fn run(&self, args: &[&str]) -> Result<String> {
-        let output = Command::new("tmux")
+        let output = Command::new(&self.program)
             .args(["-S"])
             .arg(&self.socket)
             .args(args)
@@ -186,6 +192,23 @@ impl Host for Multiplexer {
     fn alive(&mut self, h: &str) -> bool {
         self.target(h).is_ok()
     }
+    fn living(&mut self) -> Option<Living> {
+        match self.run(&["list-panes", "-a", "-F", PANE]) {
+            Ok(panes) => {
+                let running = panes.lines().filter_map(|p| p.strip_suffix(":0"));
+                Some(running.map(String::from).collect())
+            }
+            // tmux's words when its server isn't running, so no pane is. Any other failure says
+            // nothing about the panes.
+            Err(e) => {
+                let e = e.to_string();
+                let gone = e.contains("no server running on")
+                    || (e.contains("error connecting to")
+                        && e.ends_with("(No such file or directory)"));
+                gone.then(Living::new)
+            }
+        }
+    }
     fn owns_hook(&self, h: &str, parent: u32) -> bool {
         h.split_once(':')
             .and_then(|(_, pid)| pid.parse().ok())
@@ -251,7 +274,7 @@ impl Host for Multiplexer {
     fn type_text(&self, h: &str, text: &str) -> Result<()> {
         let target = self.target(h)?;
         // On stdin, so the text never shows in a process list.
-        let mut load = Command::new("tmux")
+        let mut load = Command::new(&self.program)
             .arg("-S")
             .arg(&self.socket)
             .args(["load-buffer", "-b", "kitchen-type", "-"])
@@ -351,6 +374,8 @@ mod tests {
             .unwrap();
         let second = host.start(&launch).unwrap();
         assert_ne!(first, second);
+        let both = Living::from([first.clone(), second]);
+        assert_eq!(host.living(), Some(both));
         // A tmux.conf that hides the status line and styles it.
         host.run(&["set-option", "-g", "status", "off"]).unwrap();
         host.run(&["set-option", "-g", "window-status-format", " #W "])
@@ -380,9 +405,11 @@ mod tests {
         host.close().unwrap();
         assert!(!host.socket.exists());
         assert!(host.attach_kitchen().is_err());
+        assert_eq!(host.living(), Some(Living::new()), "no server");
         std::thread::sleep(std::time::Duration::from_millis(100));
         let next = host.start(&launch).unwrap();
         let old_alive = host.alive(&first);
+        assert_eq!(host.living(), Some(Living::from([next.clone()])));
         host.stop(&next).unwrap();
         host.close().unwrap();
         assert!(full_screen.contains("line-0\n"));
