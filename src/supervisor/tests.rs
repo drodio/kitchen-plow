@@ -2545,7 +2545,12 @@ fn reports_saying(s: &Supervisor, words: &str) -> usize {
 #[test]
 fn a_restart_that_fails_is_reported_and_shown_whatever_already_blocks_the_cook() {
     for before in ["dialog", "stopped", "startup"] {
-        for failure in ["logged out", "transcript is missing", "did not exit"] {
+        for failure in [
+            "logged out",
+            "transcript is missing",
+            "no longer exists",
+            "did not exit",
+        ] {
             let case = format!("{failure} behind {before}");
             let (_home, mut s, pid) = slow_relaunch(if failure == "logged out" {
                 || Err(anyhow::anyhow!("logged out"))
@@ -2568,6 +2573,11 @@ fn a_restart_that_fails_is_reported_and_shown_whatever_already_blocks_the_cook()
             (a.account, a.moving) = (None, true);
             if failure == "transcript is missing" {
                 a.transcript = None;
+            }
+            if failure == "no longer exists" {
+                fs::remove_dir(&a.cwd).unwrap();
+                // Looked for again on every tick, but told once.
+                relaunch(&mut s);
             }
             relaunch(&mut s);
             if failure == "did not exit" {

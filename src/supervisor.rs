@@ -590,11 +590,12 @@ impl Supervisor {
                     self.save()?;
                     continue;
                 }
-                if a.blocked.is_none() {
-                    let why = format!(
-                        "{name}'s Claude started before kitchen's delivery mod, and kitchen left it running because its folder {} no longer exists. Recreate the folder and kitchen restarts it on the mod with its conversation, or run kitchen clock-out {name}.",
-                        a.cwd.display()
-                    );
+                let why = format!(
+                    "{name}'s Claude started before kitchen's delivery mod, and kitchen left it running because its folder {} no longer exists. Recreate the folder and kitchen restarts it on the mod with its conversation, or run kitchen clock-out {name}.",
+                    a.cwd.display()
+                );
+                // Looked at again on every tick, so it is told unless it already shows.
+                if a.blocked.as_ref().is_none_or(|b| b.reason != why) {
                     return Ok(Some((name, why)));
                 }
                 continue;
