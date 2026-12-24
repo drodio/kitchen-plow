@@ -2057,8 +2057,10 @@ fn a_stall_report_carries_the_mods_last_check_record() {
     s.command(&request(json!({"op":"release","name":"eng"})))
         .unwrap();
     s.tick().unwrap();
-    fs::write(mailbox.join("tick"), "no check in progress").unwrap();
-    backdate(&mailbox.join("tick"), 200);
+    // The file is new; the record in it was taken 200 seconds ago.
+    let taken = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() - 200_000;
+    let record = format!("{taken} no check is held up");
+    fs::write(mailbox.join("tick"), record).unwrap();
     backdate(&mailbox.join("t1.json"), 300);
     s.tick().unwrap();
     let report = &s.state.reports[1].text;
@@ -2071,7 +2073,7 @@ fn a_stall_report_carries_the_mods_last_check_record() {
         "{report}"
     );
     assert!(
-        doing.starts_with("no check in progress. The ticket still waits"),
+        doing.starts_with("no check is held up. The ticket still waits"),
         "{report}"
     );
 }

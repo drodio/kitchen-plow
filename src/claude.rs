@@ -733,9 +733,11 @@ pub fn mod_ready(home: &Path, agent: &Agent) -> bool {
 /// What the delivery mod last recorded about its once-a-second check, and how long ago; None for a
 /// mod too old to record it, or one that hasn't yet.
 pub fn last_check(home: &Path, agent: &Agent) -> Option<String> {
-    let file = mailbox(home, agent).join("tick");
-    let doing = fs::read_to_string(&file).ok().filter(|t| !t.is_empty())?;
-    Some(format!("{} s ago: {doing}", age(&file)?.as_secs()))
+    let record = fs::read_to_string(mailbox(home, agent).join("tick")).ok()?;
+    let (taken, doing) = record.split_once(' ')?;
+    let taken = std::time::Duration::from_millis(taken.parse().ok()?);
+    let ago = std::time::UNIX_EPOCH.elapsed().ok()?.saturating_sub(taken);
+    Some(format!("{} s ago: {doing}", ago.as_secs()))
 }
 
 /// Withdraws a delivery the mod has not claimed yet; true if it was withdrawn before a claim.
