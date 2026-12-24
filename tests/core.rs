@@ -3770,7 +3770,7 @@ fn silent_reports_do_not_count_as_unread() {
 }
 
 #[test]
-fn a_permission_prompt_is_reported_once_and_clears_when_the_turn_ends() {
+fn each_permission_prompt_is_reported_once_and_clears_when_the_turn_ends() {
     let k = Kitchen::new();
     k.open();
     k.call(&["hire", "worker"]);
@@ -3793,7 +3793,7 @@ fn a_permission_prompt_is_reported_once_and_clears_when_the_turn_ends() {
         .iter()
         .filter(|r| r["outcome"] == "blocked")
         .collect();
-    assert_eq!(blocked.len(), 1, "{after}");
+    assert_eq!(blocked.len(), 2, "{after}");
     assert!(
         blocked[0]["text"]
             .as_str()
