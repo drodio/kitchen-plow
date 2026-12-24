@@ -466,9 +466,8 @@ impl Supervisor {
                 }
                 Ok(())
             });
-            let mailbox = claude::mailbox(&self.home, &self.state.agents[&r.name]);
-            let has_mod = mailbox.exists();
-            let mailbox = fs::create_dir_all(mailbox);
+            let mailbox =
+                fs::create_dir_all(claude::mailbox(&self.home, &self.state.agents[&r.name]));
             let ready = if cutover {
                 ready
                     .and(mailbox.map_err(Into::into))
@@ -485,6 +484,8 @@ impl Supervisor {
                     let a = self.state.agents.get_mut(&r.name).unwrap();
                     (a.handle, a.startup_deadline) =
                         (Handle::Terminal(r.process.clone().unwrap()), None);
+                    // What an earlier try left on show no longer holds.
+                    a.blocked.take_if(|b| a.moving && b.id == "startup");
                     r.since = std::time::Instant::now();
                     self.relaunch = Some(r);
                     return self.save();
@@ -503,7 +504,7 @@ impl Supervisor {
                     if cutover {
                         cant_restart(&r.name, &e)
                     } else {
-                        self.left_running(&r.name, has_mod, &e)
+                        self.left_running(&r.name, &e)
                     }
                 }
             }
@@ -616,8 +617,9 @@ impl Supervisor {
                 if a.moving {
                     let e =
                         anyhow::anyhow!("its project folder {} no longer exists", a.cwd.display());
-                    let has_mod = claude::mailbox(&self.home, a).exists();
-                    let why = self.left_running(&name, has_mod, &e);
+                    // Like any failed move it is over, so it isn't looked at again next tick.
+                    fs::create_dir_all(claude::mailbox(&self.home, a))?;
+                    let why = self.left_running(&name, &e);
                     return Ok(Some((name, why)));
                 }
                 let why = format!(
@@ -636,11 +638,9 @@ impl Supervisor {
                     self.save()?;
                     continue;
                 }
-                let mailbox = claude::mailbox(&self.home, a);
-                let has_mod = mailbox.exists();
-                fs::create_dir_all(mailbox)?;
+                fs::create_dir_all(claude::mailbox(&self.home, a))?;
                 let e = anyhow::anyhow!("its saved transcript is missing");
-                let why = self.left_running(&name, has_mod, &e);
+                let why = self.left_running(&name, &e);
                 return Ok(Some((name, why)));
             }
             // What a relaunch needs is checked while the original still runs.
@@ -669,29 +669,32 @@ impl Supervisor {
     }
     /// Why a relaunch that failed before it stopped the old session left the cook as it was. A
     /// move ends there: the cook is named on the account it still runs on, with nothing to copy.
-    fn left_running(&mut self, name: &str, has_mod: bool, e: &anyhow::Error) -> String {
+    fn left_running(&mut self, name: &str, e: &anyhow::Error) -> String {
         let a = self.state.agents.get_mut(name).unwrap();
         if !std::mem::take(&mut a.moving) {
             return cant_restart(name, e);
         }
-        let mut why = format!(
-            "{name} could not be moved to {}: {e:#}.",
-            login_name(&a.account)
-        );
+        let to = login_name(&a.account).to_owned();
+        let mut why = format!("{name} could not be moved to {to}: {e:#}. It still runs on ");
         if let Some(from) = a.moving_from.take() {
             (a.account, a.carry) = (from.account, false);
-            why.push_str(&format!(
-                " It still runs on {}. Once that is fixed, run kitchen move again, or run kitchen release {name} to let it work on where it is.",
-                login_name(&a.account)
-            ));
+            why.push_str(login_name(&a.account));
         } else {
             why.push_str(&format!(
-                " It still runs on the account it had before, though status names the new one. Run kitchen release {name} to let it work on there."
+                "the account it had before, though status names {to}"
             ));
         }
-        if !has_mod {
+        why.push_str(". Once that is fixed, run kitchen move again");
+        // A release would also end a limit pause, and send its next ticket to that same account.
+        if a.paused.is_none() {
             why.push_str(&format!(
-                " Its Claude also started before kitchen's delivery mod. {LOAD_MOD}"
+                ", or run kitchen release {name} to let it work on where it is"
+            ));
+        }
+        why.push('.');
+        if !claude::mod_ready(&self.home, a) {
+            why.push_str(&format!(
+                " Its Claude also hasn't loaded kitchen's delivery mod. {LOAD_MOD}"
             ));
         }
         why
@@ -885,7 +888,10 @@ impl Supervisor {
         if a.cutover.is_some() {
             bail!("the sous already has an account cutover");
         }
-        if a.account == account {
+        // A move that failed in an older build left the new account named and its copy still owed,
+        // with the session on an account that build didn't record.
+        let unknown = a.carry && !a.moving;
+        if a.account == account && !unknown {
             bail!("{name} already runs on that account");
         }
         if let Some(account) = &account {
@@ -900,15 +906,19 @@ impl Supervisor {
         let a = self.state.agents.get_mut(name).unwrap();
         a.account = account.clone();
         // A move changed before it started still leaves the session on the account it began with.
-        if !a.moving {
+        if !a.moving && !unknown {
             a.moving_from = Some(RunsOn {
                 account: from.clone(),
             });
         }
         (a.moving, a.carry) = (true, true);
+        let leaves = if unknown {
+            String::new()
+        } else {
+            format!("from {} ", login_name(&from))
+        };
         let text = format!(
-            "{name} moves from {} to {} when its current turn ends.",
-            login_name(&from),
+            "{name} moves {leaves}to {} when its current turn ends.",
             login_name(&account)
         );
         let key = format!("{}:move:{}", a.execution, uuid::Uuid::new_v4());

@@ -59,7 +59,7 @@ pub struct Agent {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub moving: bool,
     /// While `moving`, the account its session still runs on, which a move that fails goes back to.
-    /// Absent on a move saved before it was recorded.
+    /// Absent when a build that didn't record it began the move, or left an earlier one failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moving_from: Option<RunsOn>,
     /// `kitchen move` changed `account` and its transcript is not yet in that account's config
