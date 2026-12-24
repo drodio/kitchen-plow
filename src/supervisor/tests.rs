@@ -3041,6 +3041,7 @@ fn a_move_changed_before_it_started_falls_back_to_the_account_the_cook_runs_on()
         (None, "eng moves from old to your own login "),
     ] {
         let told = move_to(&mut s, to).unwrap();
+        assert_eq!(told["from"], "old");
         let told = told["message"].as_str().unwrap();
         assert_eq!(told, format!("{says}when its current turn ends."));
     }
@@ -3106,6 +3107,7 @@ fn a_failed_move_saved_by_an_older_build_does_not_claim_to_know_the_account() {
     for next in [None, Some(None), Some(Some("new"))] {
         if let Some(to) = next {
             let told = move_to(&mut s, to).unwrap();
+            assert!(told.get("from").is_none(), "{told}");
             let told = told["message"].as_str().unwrap();
             assert!(told.starts_with("eng moves to "), "{told}");
         }

@@ -932,17 +932,15 @@ impl Supervisor {
                 "{name} has no saved conversation to move; clock it out and hire it again with --account"
             );
         }
-        let from = a.account.clone();
         let a = self.state.agents.get_mut(name).unwrap();
-        a.account = account.clone();
+        let from = std::mem::replace(&mut a.account, account.clone());
         // A move changed before it started still leaves the session on the account it began with.
         if !a.moving && !unknown {
-            a.moving_from = Some(RunsOn {
-                account: from.clone(),
-            });
+            a.moving_from = Some(RunsOn { account: from });
         }
         (a.moving, a.carry) = (true, true);
-        let leaves = match &a.moving_from {
+        let runs_on = a.moving_from.clone();
+        let leaves = match &runs_on {
             Some(from) if from.account != account => {
                 format!("from {} ", login_name(&from.account))
             }
@@ -966,7 +964,12 @@ impl Supervisor {
         let key = format!("{}:move:{}", a.execution, uuid::Uuid::new_v4());
         self.state.untracked(name, key, text.clone(), "moved");
         self.save()?;
-        Ok(json!({"agent": name, "from": from, "to": account, "message": text}))
+        let mut told = json!({"agent": name, "to": account, "message": text});
+        // Null is your own login, so an account that isn't known is left out.
+        if let Some(from) = runs_on {
+            told["from"] = json!(from.account);
+        }
+        Ok(told)
     }
 
     fn cutover_lead(&mut self, name: &str, account: Option<String>) -> Result<Value> {
