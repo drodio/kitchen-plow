@@ -81,8 +81,6 @@ struct Relaunch {
     /// When the old session was stopped; it is resumed once its process has exited, which is
     /// forced after 10 seconds.
     since: std::time::Instant,
-    /// A `kitchen move`: the new account's session doesn't inherit the old one's limit pause.
-    moved: bool,
 }
 /// What `status --since` counts as changed: each ticket and report as the last status read saw it,
 /// with the read that first saw it that way. Tickets and reports are appended, and a prune takes
@@ -546,12 +544,6 @@ impl Supervisor {
                 resumed
             };
             match resumed {
-                Ok(()) if r.moved => {
-                    if let Some(a) = self.state.agents.get_mut(&r.name) {
-                        a.paused = None;
-                    }
-                    return self.save();
-                }
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     // Nothing new started, so nothing is due to check in.
@@ -615,7 +607,6 @@ impl Supervisor {
                     process: a.handle.process(&*self.host),
                     login: None,
                     since: std::time::Instant::now(),
-                    moved: a.moving,
                     name,
                 });
                 return Ok(None);
@@ -635,7 +626,6 @@ impl Supervisor {
                     process,
                     login: None,
                     since: std::time::Instant::now(),
-                    moved: false,
                 });
                 return Ok(None);
             }
@@ -689,14 +679,13 @@ impl Supervisor {
             } else {
                 self.login
             };
-            let (execution, moved) = (a.execution.clone(), a.moving);
+            let execution = a.execution.clone();
             self.relaunch = Some(Relaunch {
                 name,
                 execution,
                 process,
                 login: Some(std::thread::spawn(login)),
                 since: std::time::Instant::now(),
-                moved,
             });
             return Ok(None);
         }
@@ -930,8 +919,9 @@ impl Supervisor {
         // A move that failed in an older build left the new account named and its copy still owed,
         // with the session on an account that build didn't record.
         let unknown = a.carry && !a.moving && matches!(a.handle, Handle::Hosted(_));
+        let running = matches!(a.handle, Handle::Hosted(_)) && a.handle.alive(&mut *self.host);
         // Once that session has exited there is nothing left to move.
-        if a.account == account && !(unknown && a.handle.alive(&mut *self.host)) {
+        if a.account == account && !(unknown && running) {
             bail!("{name} already runs on that account");
         }
         if let Some(account) = &account {
@@ -957,10 +947,16 @@ impl Supervisor {
         } else {
             format!("from {} ", login_name(&from))
         };
-        let text = format!(
-            "{name} moves {leaves}to {} when its current turn ends.",
-            login_name(&account)
-        );
+        let to = login_name(&account);
+        let text = if a.restarting {
+            format!("{name} moves {leaves}to {to} as kitchen restarts it.")
+        } else if running {
+            format!("{name} moves {leaves}to {to} when its current turn ends.")
+        } else {
+            format!(
+                "{name} has no running Claude to move. kitchen open --resume starts it on {to} with its conversation."
+            )
+        };
         let key = format!("{}:move:{}", a.execution, uuid::Uuid::new_v4());
         self.state.untracked(name, key, text.clone(), "moved");
         self.save()?;
@@ -1176,7 +1172,11 @@ impl Supervisor {
         a.execution = uuid::Uuid::new_v4().to_string();
         a.ready = false;
         a.blocked = None;
-        // Whichever restart this is, it launches on the account a move chose.
+        // Whichever restart this is, it launches on the account a move chose, where the limit that
+        // paused the cook doesn't apply.
+        if a.moving || a.carry {
+            a.paused = None;
+        }
         (a.moving, a.moving_from, a.carry, a.restarting) = (false, None, false, false);
         a.startup_deadline = Some(crate::pause::now() + 30);
         if let Some(plan) = &mut a.cutover {
@@ -2768,13 +2768,15 @@ impl Supervisor {
                 });
                 // A ticket held behind a dialog or a Stop was never posted, so an exit Claude announced
                 // is looked for here too, if the cook had checked in, until it is told and the mailbox
-                // goes. One kitchen is restarting exits by design.
+                // goes.
                 let held = a.backend == Backend::Claude
                     && name != "sous"
-                    && self.relaunch.as_ref().is_none_or(|r| r.name != *name)
                     && claude::mod_ready(&self.home, a)
                     && (self.state.tickets.iter()).any(|t| t.cook == *name && t.status == "queued");
-                if matches!(a.handle, Handle::Starting) || a.restarting {
+                // One kitchen is restarting exits by design, or is started again if it exits first.
+                let restarting =
+                    a.restarting || self.relaunch.as_ref().is_some_and(|r| r.name == *name);
+                if matches!(a.handle, Handle::Starting) || restarting {
                     continue;
                 }
                 let starting = a.startup_deadline.is_some();
@@ -2845,6 +2847,8 @@ impl Supervisor {
                 || a.paused.is_some()
                 || a.blocked.is_some()
                 || a.cutover.is_some()
+                // Its tickets go to the Claude that replaces this one.
+                || self.awaits_relaunch(&a)
             {
                 continue;
             }

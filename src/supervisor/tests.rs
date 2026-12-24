@@ -1565,8 +1565,8 @@ impl Host for SlowExit {
     fn start(&mut self, _: &crate::session::Launch) -> Result<String> {
         Ok("new".into())
     }
-    fn alive(&mut self, _: &str) -> bool {
-        !self.1
+    fn alive(&mut self, pane: &str) -> bool {
+        pane == "new" || !self.1
     }
     fn stop(&mut self, _: &str) -> Result<()> {
         self.1 = true;
@@ -3170,6 +3170,137 @@ fn a_move_tried_again_posts_no_waiting_ticket_to_the_claude_it_stops() {
     assert!(s.relaunch.is_some(), "waits for its old Claude");
     assert_eq!(s.state.tickets[0].status, "queued");
     assert!(!s.home.join("agents/main-session/mailbox/t1.json").exists());
+    platform::kill(pid);
+}
+/// Each turn's end posted the next ticket before the move could stop the cook, so a move off an
+/// account near its limit waited for the whole queue.
+#[test]
+fn a_move_goes_before_the_tickets_waiting_behind_the_cooks_turn() {
+    let (_home, mut s, pid) = movable(Some("old"), || {
+        std::thread::sleep(Duration::from_millis(300));
+        Ok(())
+    });
+    let a = s.state.agents.get_mut("eng").unwrap();
+    (a.ready, a.busy, a.prompt) = (true, true, Some("p9".into()));
+    s.state.tickets[0].status = "queued".into();
+    move_to(&mut s, None).unwrap();
+    s.tick().unwrap();
+    assert!(s.relaunch.is_none(), "it waits for the turn");
+    let a = s.state.agents.get_mut("eng").unwrap();
+    (a.busy, a.prompt) = (false, None);
+    let started = std::time::Instant::now();
+    while s.host.alive("pane") && started.elapsed() < Duration::from_secs(5) {
+        s.tick().unwrap();
+        assert_eq!(s.state.tickets[0].status, "queued");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!s.host.alive("pane"), "stopped, to start again");
+    // Its old Claude takes seconds to exit, and would claim a ticket posted meanwhile.
+    s.tick().unwrap();
+    assert!(s.relaunch.is_some(), "waits for its old Claude");
+    assert_eq!(s.state.tickets[0].status, "queued");
+    assert!(!s.home.join("agents/main-session/mailbox/t1.json").exists());
+    platform::kill(pid);
+}
+/// Kitchen may never see a released turn end, and only the next prompt shows that it did: holding
+/// that ticket would leave the move and the queue waiting for each other.
+#[test]
+fn a_move_that_waits_for_a_released_turn_holds_no_ticket() {
+    let (_home, mut s, pid) = movable(Some("old"), || Ok(()));
+    let a = s.state.agents.get_mut("eng").unwrap();
+    (a.ready, a.released) = (true, Some("p9".into()));
+    s.state.tickets[0].status = "queued".into();
+    move_to(&mut s, None).unwrap();
+    s.tick().unwrap();
+    assert_eq!(s.state.tickets[0].status, "delivering");
+    assert!(s.state.agents["eng"].moving);
+    platform::kill(pid);
+}
+/// The move starts it again, so an exit while its login is checked is no news either.
+#[test]
+fn a_cook_that_exits_as_its_move_begins_is_moved_and_not_reported() {
+    let (_home, mut s, pid) = movable(Some("old"), || {
+        std::thread::sleep(Duration::from_millis(300));
+        Ok(())
+    });
+    claude::install(&s.home, &std::env::current_exe().unwrap()).unwrap();
+    s.state.agents.get_mut("eng").unwrap().ready = true;
+    s.state.tickets[0].status = "queued".into();
+    move_to(&mut s, None).unwrap();
+    s.tick().unwrap();
+    assert!(s.relaunch.as_ref().is_some_and(|r| r.login.is_some()));
+    platform::kill(pid);
+    s.host.stop("pane").unwrap();
+    let started = std::time::Instant::now();
+    while s.state.agents["eng"].moving && started.elapsed() < Duration::from_secs(20) {
+        s.last_liveness = None;
+        s.tick().unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let a = &s.state.agents["eng"];
+    assert_ne!(a.execution, "main-session", "{:?}", a.blocked);
+    assert!(a.blocked.is_none() && a.account.is_none());
+    assert_eq!(reports_saying(&s, "Claude exited"), 0);
+    assert_eq!(s.state.tickets[0].status, "queued");
+}
+/// The pause belongs to the account it leaves. It stayed when the move came while kitchen was
+/// already restarting the cook, and when a failed move was finished by hand.
+#[test]
+fn a_move_clears_the_pause_however_the_cook_is_started_again() {
+    for by_hand in [false, true] {
+        let (_home, mut s, pid) = movable(Some("old"), || Ok(()));
+        claude::install(&s.home, &std::env::current_exe().unwrap()).unwrap();
+        s.state.tickets.clear();
+        s.state.agents.get_mut("eng").unwrap().paused = Some("the old account's limit".into());
+        if !by_hand {
+            // From before the delivery mod, so kitchen restarts it on the mod.
+            fs::remove_dir_all(s.home.join("agents/main-session/mailbox")).unwrap();
+            relaunch(&mut s);
+            assert!(s.state.agents["eng"].restarting);
+        }
+        let told = move_to(&mut s, None).unwrap();
+        let told = told["message"].as_str().unwrap();
+        if by_hand {
+            relaunch(&mut s);
+            s.relaunch.as_mut().unwrap().since -= Duration::from_secs(13);
+            relaunch(&mut s);
+            assert_eq!(blocked_id(&s), Some("startup"));
+        } else {
+            assert_eq!(
+                told,
+                "eng moves from old to your own login as kitchen restarts it."
+            );
+        }
+        platform::kill(pid);
+        let started = std::time::Instant::now();
+        if by_hand {
+            s.resume_agent("eng", None).unwrap();
+        }
+        while s.state.agents["eng"].restarting && started.elapsed() < Duration::from_secs(20) {
+            s.tick().unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let a = &s.state.agents["eng"];
+        assert_ne!(a.execution, "main-session", "{:?}", a.blocked);
+        assert_eq!(a.account, None);
+        assert_eq!(a.paused, None, "by hand: {by_hand}");
+    }
+}
+/// It promised to move when the turn ended, with no turn and no session to end.
+#[test]
+fn a_move_of_a_cook_with_no_running_claude_says_what_starts_it() {
+    let (_home, mut s, pid) = movable(None, || Ok(()));
+    move_to(&mut s, Some("new")).unwrap();
+    relaunch(&mut s);
+    s.relaunch.as_mut().unwrap().since -= Duration::from_secs(13);
+    relaunch(&mut s);
+    assert_eq!(blocked_id(&s), Some("startup"), "its stop failed");
+    let told = move_to(&mut s, Some("old")).unwrap();
+    // It never ran on new.
+    assert_eq!(
+        told["message"],
+        "eng has no running Claude to move. kitchen open --resume starts it on old with its conversation."
+    );
     platform::kill(pid);
 }
 /// Once the old Claude is stopped the cook starts next on the account the move chose, so it stays
