@@ -669,6 +669,15 @@ pub fn stop_key(mark: &str) -> String {
 }
 /// The block id of a cook held by one of Claude's dialogs; its delivery mod marks it in the mailbox.
 pub const DIALOG: &str = "dialog";
+/// The key of the one report a dialog gets, from its mark.
+pub fn dialog_key(mark: &str) -> String {
+    format!("{DIALOG}:{mark}")
+}
+/// Which hold a report's key is for, if it is a Stop's or a dialog's.
+pub fn hold_of(key: &str) -> Option<&'static str> {
+    let (hold, _) = key.split_once(':')?;
+    [STOPPED, DIALOG].into_iter().find(|id| *id == hold)
+}
 
 /// What the delivery mod did with a posted delivery.
 #[derive(Debug, PartialEq)]
@@ -712,7 +721,7 @@ fn posted_at(home: &Path, agent: &Agent, key: &str) -> u64 {
 }
 /// Counts the wait of a post or its claim from now. A claim is the renamed post, so until the mod
 /// touches it, it carries the time of a post that may already have waited longer than
-/// `UNCONFIRMED`; time spent behind a dialog is no sign of trouble either.
+/// `UNCONFIRMED`; time spent behind a Stop or a dialog is no sign of trouble either.
 pub fn restart_wait(home: &Path, agent: &Agent, key: &str) {
     for end in ["json", "claimed"] {
         if let Ok(file) = fs::File::open(mailbox(home, agent).join(format!("{key}.{end}"))) {

@@ -2178,6 +2178,10 @@ fn an_approval_or_a_stop_during_a_stall_takes_over_until_it_is_settled() {
     fs::remove_file(mailbox.join("stopped")).unwrap();
     s.tick().unwrap();
     s.tick().unwrap();
+    // The mod gets two minutes from the Stop's end to take it.
+    assert_eq!(blocked_kind(&mut s), Value::Null);
+    backdate(&mailbox.join("t1.json"), 121);
+    s.tick().unwrap();
     assert_eq!(blocked_kind(&mut s), "unclaimed");
 }
 
@@ -2384,6 +2388,53 @@ fn a_cook_held_by_a_claude_dialog_shows_blocked_and_its_queue_waits_until_it_clo
     s.tick().unwrap();
     assert_eq!(s.state.reports.len(), 2);
 }
+/// The report is what stops a second one for the same marker, so it outlives its retention while
+/// the marker may still be there.
+#[test]
+fn a_stop_or_dialog_open_past_its_reports_retention_is_not_reported_again() {
+    for hold in ["stopped", "dialog"] {
+        let (_home, mut s) = active();
+        let mailbox = idle_with_queued_ticket(&mut s);
+        let now = crate::pause::now();
+        let read_long_ago = |s: &mut Supervisor| {
+            for r in &mut s.state.reports {
+                r.acknowledged = true;
+                r.received_at = Some(now - crate::state::RETENTION_SECS - 1);
+            }
+        };
+        // An earlier hold, over by now, and then the one that stays open.
+        for mark in ["1000", "2000"] {
+            fs::write(mailbox.join(hold), mark).unwrap();
+            s.tick().unwrap();
+            fs::remove_file(mailbox.join(hold)).unwrap();
+            s.tick().unwrap();
+        }
+        fs::write(mailbox.join(hold), "2000").unwrap();
+        s.state.block(
+            "eng",
+            BlockKind::Startup,
+            "start".into(),
+            "did not start".into(),
+        );
+        assert_eq!(s.state.reports.len(), 3, "{hold}");
+        read_long_ago(&mut s);
+        s.prune_state(now).unwrap();
+        s.tick().unwrap();
+        // Then with the other block gone, when the hold shows again.
+        s.state.agents.get_mut("eng").unwrap().blocked = None;
+        s.tick().unwrap();
+        let blocked = s.state.agents["eng"].blocked.as_ref();
+        assert_eq!(blocked.map(|b| b.id.as_str()), Some(hold));
+        let kept: Vec<_> = (s.state.reports.iter())
+            .map(|r| (r.prompt.clone().unwrap(), r.acknowledged))
+            .collect();
+        assert_eq!(kept, [(format!("{hold}:2000"), true)]);
+        // A cook that is gone has no marker left to report.
+        s.state.agents.remove("eng");
+        s.prune_state(now).unwrap();
+        assert!(s.state.reports.is_empty(), "{hold}");
+    }
+}
 /// A ticket held behind a dialog is older than the two minutes that make a stall, so the poll
 /// between the dialog closing and the mod's next step reported a stall that wasn't one.
 #[test]
@@ -2409,6 +2460,44 @@ fn time_behind_a_dialog_does_not_count_as_a_stall_or_a_lost_claim() {
         backdate(&mailbox.join(held), 121);
         s.tick().unwrap();
         assert_ne!(blocked_kind(&mut s), Value::Null, "{held}");
+    }
+}
+/// The Stop's marker follows the Stop by up to a second, and a ticket posted in between waits it out
+/// in the mailbox. The poll between the Stop's end and the mod's next step told of a stall.
+#[test]
+fn time_behind_a_stop_does_not_count_as_a_stall_or_a_lost_claim() {
+    // Claude's prompt hook lifts the block too, and a marker can go before a poll puts it back.
+    for (held, prompted) in [
+        ("t1.json", false),
+        ("t1.claimed", false),
+        ("t1.json", true),
+        ("t1.claimed", true),
+    ] {
+        let (_home, mut s) = active();
+        let mailbox = idle_with_queued_ticket(&mut s);
+        s.tick().unwrap();
+        assert!(mailbox.join("t1.json").exists());
+        fs::write(mailbox.join("stopped"), "1000").unwrap();
+        s.tick().unwrap();
+        backdate(&mailbox.join("t1.json"), 300);
+        s.tick().unwrap();
+        assert_eq!(blocked_kind(&mut s), "stopped");
+        if prompted {
+            typed(&mut s, "UserPromptSubmit");
+        }
+        // The mod may claim it before the poll that sees the marker gone.
+        fs::remove_file(mailbox.join("stopped")).unwrap();
+        if held == "t1.claimed" {
+            fs::rename(mailbox.join("t1.json"), mailbox.join(held)).unwrap();
+        }
+        s.tick().unwrap();
+        s.tick().unwrap();
+        let case = format!("{held}, prompted: {prompted}");
+        assert_eq!(blocked_kind(&mut s), Value::Null, "{case}");
+        assert_eq!(s.state.reports.len(), 1, "{case}");
+        backdate(&mailbox.join(held), 121);
+        s.tick().unwrap();
+        assert_ne!(blocked_kind(&mut s), Value::Null, "{case}");
     }
 }
 /// A permission prompt in eng's running turn, as Claude's hook reports it.
@@ -3074,6 +3163,9 @@ fn a_stall_or_a_lost_outcome_behind_a_stop_or_a_permission_prompt_is_reported_af
             assert_eq!(s.state.reports.len(), 1, "{case}");
             if before == "stopped" {
                 fs::remove_file(mailbox.join("stopped")).unwrap();
+                s.tick().unwrap();
+                // The wait starts again when a Stop ends.
+                backdate(&mailbox.join(held), 121);
             } else {
                 typed(&mut s, "Stop");
             }

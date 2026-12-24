@@ -2120,6 +2120,12 @@ impl Supervisor {
                 }
             }
             Lifecycle::Prompt { prompt, tickets } => {
+                // It ends a Stop, whose marker may be gone before a poll could say so.
+                if let Some(ticket) = &a.active
+                    && a.blocked.as_ref().is_some_and(|b| b.id == claude::STOPPED)
+                {
+                    claude::restart_wait(&self.home, a, ticket);
+                }
                 a.blocked = None;
                 a.busy = true;
                 a.paused = None;
@@ -2279,13 +2285,18 @@ impl Supervisor {
                 self.state
                     .untracked(name, claude::stop_key(&mark), text, "blocked");
             }
-            Lifecycle::Stopped(None) => a.blocked = None,
+            Lifecycle::Stopped(None) => {
+                a.blocked = None;
+                if let Some(ticket) = &a.active {
+                    claude::restart_wait(&self.home, a, ticket);
+                }
+            }
             Lifecycle::Dialog(Some(mark)) => {
                 let text = format!(
                     "Cook {name} is held by a Claude dialog (an account choice after a login change, or the usage-limit menu, for example), so its queue waits until the dialog closes. Read it with kitchen peek {name} before pressing any key, since Enter takes the highlighted choice, then answer it with kitchen press {name} KEY --expect TEXT."
                 );
                 let reason = "held by a Claude dialog; tickets wait until it closes";
-                let (id, key) = (claude::DIALOG.into(), format!("dialog:{mark}"));
+                let (id, key) = (claude::DIALOG.into(), claude::dialog_key(&mark));
                 let kind = BlockKind::Approval;
                 self.state
                     .block_with(name, kind, id, reason.into(), text, key);
