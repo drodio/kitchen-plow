@@ -484,8 +484,6 @@ impl Supervisor {
                     let a = self.state.agents.get_mut(&r.name).unwrap();
                     (a.handle, a.startup_deadline) =
                         (Handle::Terminal(r.process.clone().unwrap()), None);
-                    // What an earlier try left on show no longer holds.
-                    a.blocked.take_if(|b| a.moving && b.id == "startup");
                     r.since = std::time::Instant::now();
                     self.relaunch = Some(r);
                     return self.save();
@@ -890,7 +888,7 @@ impl Supervisor {
         }
         // A move that failed in an older build left the new account named and its copy still owed,
         // with the session on an account that build didn't record.
-        let unknown = a.carry && !a.moving;
+        let unknown = a.carry && !a.moving && matches!(a.handle, Handle::Hosted(_));
         if a.account == account && !unknown {
             bail!("{name} already runs on that account");
         }

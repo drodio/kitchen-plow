@@ -2859,7 +2859,6 @@ fn a_move_that_fails_before_the_stop_leaves_the_cook_on_its_account_and_can_be_t
         move_to(&mut s, to).unwrap();
         relaunch(&mut s);
         assert!(!s.host.alive("pane"), "{case}: stopped, to start again");
-        assert_eq!(blocked_id(&s), None, "{case}: the first failure is over");
         assert_eq!(s.state.agents["eng"].account.as_deref(), to, "{case}");
         assert_eq!(reports_saying(&s, "eng moves from"), 2, "{case}");
         platform::kill(pid);
@@ -2948,6 +2947,27 @@ fn a_failed_move_saved_by_an_older_build_does_not_claim_to_know_the_account() {
     }
     platform::kill(pid);
 }
+/// The old Claude takes seconds to exit, and would claim a ticket posted to it meanwhile.
+#[test]
+fn a_move_tried_again_posts_no_waiting_ticket_to_the_claude_it_stops() {
+    let (_home, mut s, pid) = movable(Some("old"), || Err(anyhow::anyhow!("logged out")));
+    s.state.agents.get_mut("eng").unwrap().ready = true;
+    s.state.tickets[0].status = "queued".into();
+    move_to(&mut s, None).unwrap();
+    relaunch(&mut s);
+    assert_eq!(blocked_id(&s), Some("startup"));
+    s.login = || Ok(());
+    move_to(&mut s, None).unwrap();
+    while s.host.alive("pane") {
+        s.tick().unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    s.tick().unwrap();
+    assert!(s.relaunch.is_some(), "waits for its old Claude");
+    assert_eq!(s.state.tickets[0].status, "queued");
+    assert!(!s.home.join("agents/main-session/mailbox/t1.json").exists());
+    platform::kill(pid);
+}
 /// Once the old Claude is stopped the cook starts next on the account the move chose, so it stays
 /// named and the conversation still has to be copied there.
 #[test]
@@ -2967,6 +2987,9 @@ fn a_move_that_fails_after_the_stop_keeps_the_new_account_and_still_owes_the_cop
     assert!(reason.contains("move to new failed"), "{reason}");
     assert!(reason.contains("kitchen open --resume"), "{reason}");
     assert!(!reason.contains("delivery mod"), "{reason}");
+    // With no session left to move, the same move again would only wait for good.
+    let again = move_to(&mut s, Some("new")).unwrap_err().to_string();
+    assert!(again.contains("already"), "{again}");
     platform::kill(pid);
 }
 #[test]
