@@ -965,25 +965,6 @@ pub fn can_resume(agent: &crate::state::Agent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn built_in_cook_prompts_require_targeted_reads_of_control_state() {
-        let home = tempfile::tempdir().unwrap();
-        fs::create_dir_all(home.path().join("plugin/roles")).unwrap();
-        for role in built_in_roles().unwrap() {
-            write_role(home.path(), &role.name).unwrap();
-            let prompt =
-                fs::read_to_string(crate::session::role_prompt_path(home.path(), &role.name))
-                    .unwrap();
-            assert!(
-                prompt.contains("Never print Yoke's `control.json`")
-                    && prompt.contains("`jq` to read only the specific non-secret field"),
-                "{}",
-                role.name
-            );
-        }
-    }
-
     #[test]
     fn the_global_review_setting_chooses_the_sous_review_guidance() {
         let root = tempfile::tempdir().unwrap();

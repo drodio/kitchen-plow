@@ -1617,6 +1617,8 @@ fn role_catalog_is_installed_and_listed_for_the_sous() {
         assert!(sous.contains(&format!("- `{name}`: {description}")));
     }
     let core = fs::read_to_string(plugin.join("roles/cook.md")).unwrap();
+    assert!(core.contains("Never print Yoke's `control.json`"));
+    assert!(core.contains("`jq` to read only the specific non-secret field"));
     let advice = "Investigate before fixing";
     assert!(!core.contains(advice));
     for name in ["eng", "reviewer", "qa", "_default"] {
