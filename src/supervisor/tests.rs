@@ -3035,8 +3035,15 @@ fn a_move_that_fails_before_the_stop_leaves_the_cook_on_its_account_and_can_be_t
 #[test]
 fn a_move_changed_before_it_started_falls_back_to_the_account_the_cook_runs_on() {
     let (_home, mut s, pid) = movable(Some("old"), || Err(anyhow::anyhow!("logged out")));
-    move_to(&mut s, Some("new")).unwrap();
-    move_to(&mut s, None).unwrap();
+    for (to, says) in [
+        (Some("new"), "eng moves from old to new "),
+        (Some("old"), "eng moves to old "),
+        (None, "eng moves from old to your own login "),
+    ] {
+        let told = move_to(&mut s, to).unwrap();
+        let told = told["message"].as_str().unwrap();
+        assert_eq!(told, format!("{says}when its current turn ends."));
+    }
     relaunch(&mut s);
     let a = &s.state.agents["eng"];
     assert!(a.blocked.is_some());

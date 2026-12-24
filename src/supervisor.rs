@@ -942,10 +942,11 @@ impl Supervisor {
             });
         }
         (a.moving, a.carry) = (true, true);
-        let leaves = if unknown {
-            String::new()
-        } else {
-            format!("from {} ", login_name(&from))
+        let leaves = match &a.moving_from {
+            Some(from) if from.account != account => {
+                format!("from {} ", login_name(&from.account))
+            }
+            _ => String::new(),
         };
         let to = login_name(&account);
         let text = if a.restarting {
