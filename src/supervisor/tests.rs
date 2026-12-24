@@ -2494,7 +2494,31 @@ fn a_released_turns_permission_prompt_is_reported_and_blocks_until_that_turn_end
             s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":end,"prompt_id":"p1","last_assistant_message":"finished"}}), "end");
             s.tick().unwrap();
             assert_eq!(blocked_id(&s), None, "{case}");
+            // One it left behind asks once more: no end is coming to lift a block.
+            ask_permission(&mut s);
+            assert_eq!(reports_saying(&s, "needs approval"), 2, "{case}");
+            assert_eq!(blocked_id(&s), None, "{case}");
         }
+    }
+}
+/// The released turn's end lifts its own prompt only: not a newer turn's, as a Codex cook can have,
+/// nor a block of another kind.
+#[test]
+fn a_released_turns_end_leaves_other_blocks() {
+    for newer in [Some("p2"), None] {
+        let (_home, mut s) = active();
+        s.command(&request(json!({"op":"release","name":"eng"})))
+            .unwrap();
+        s.state.agents.get_mut("eng").unwrap().prompt = newer.map(String::from);
+        let kind = if newer.is_some() {
+            BlockKind::Approval
+        } else {
+            BlockKind::Startup
+        };
+        s.state.block("eng", kind, "other".into(), "waits".into());
+        s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"Stop","prompt_id":"p1","last_assistant_message":"finished"}}), "end");
+        assert_eq!(reports_saying(&s, "finished"), 1);
+        assert_eq!(blocked_id(&s), Some("other"), "newer: {newer:?}");
     }
 }
 /// Work a turn left in the background can ask after the turn ended. A block would have no turn whose

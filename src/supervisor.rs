@@ -2129,9 +2129,7 @@ impl Supervisor {
                 let tracked = a.ticket_prompt.is_some()
                     && a.ticket_prompt.as_deref() == prompt.or(a.prompt.as_deref());
                 if prompt.is_some() && !tracked && prompt != a.prompt.as_deref() {
-                    if prompt == a.released.as_deref() {
-                        a.end_released_prompt();
-                    }
+                    a.end_released(prompt);
                     return;
                 }
                 a.paused = Some(text.clone());
