@@ -477,7 +477,18 @@ impl Supervisor {
                 ready
             };
             let a = &self.state.agents[&r.name];
-            match ready.and_then(|()| a.handle.stop(&mut *self.host)) {
+            let (running, deadline) = (a.handle.clone(), a.startup_deadline);
+            // Saved before the stop, so no supervisor finds the cook stopped without knowing why.
+            let stopped = ready.and_then(|()| {
+                if !cutover {
+                    let a = self.state.agents.get_mut(&r.name).unwrap();
+                    a.handle = Handle::Terminal(r.process.clone().unwrap());
+                    (a.restarting, a.startup_deadline) = (true, None);
+                    self.save()?;
+                }
+                running.stop(&mut *self.host)
+            });
+            match stopped {
                 Ok(()) => {
                     // Until its old Claude exits, the agent is that process to status, open and
                     // close, as a saved handle survives a restart.
@@ -489,6 +500,10 @@ impl Supervisor {
                     return self.save();
                 }
                 Err(e) => {
+                    if !cutover {
+                        let a = self.state.agents.get_mut(&r.name).unwrap();
+                        (a.handle, a.startup_deadline) = (running, deadline);
+                    }
                     if cutover
                         && self.state.agents[&r.name]
                             .cutover
@@ -538,10 +553,16 @@ impl Supervisor {
                     return self.save();
                 }
                 Ok(()) => return Ok(()),
-                Err(e) => match self.state.agents.get(&r.name) {
-                    Some(a) if a.moving => move_failed(a, &e),
-                    _ => restart_failed(&r.name, &e),
-                },
+                Err(e) => {
+                    // Nothing new started, so nothing is due to check in.
+                    if let Some(a) = self.state.agents.get_mut(&r.name) {
+                        a.startup_deadline = None;
+                    }
+                    match self.state.agents.get(&r.name) {
+                        Some(a) if a.moving => move_failed(a, &e),
+                        _ => restart_failed(&r.name, &e),
+                    }
+                }
             }
         };
         if cutover {
@@ -550,13 +571,14 @@ impl Supervisor {
         }
         // One attempt per move: a relaunch that fails blocks the cook instead of retrying.
         if let Some(a) = self.state.agents.get_mut(&r.name) {
-            (a.moving, a.moving_from) = (false, None);
+            (a.moving, a.moving_from, a.restarting) = (false, None, false);
         }
         self.state
             .block(&r.name, BlockKind::Startup, "startup".into(), why);
         self.save()
     }
-    /// Whether the agent is an idle session from before the delivery mod, waiting to be relaunched.
+    /// Whether the agent is an idle session from before the delivery mod, waiting to be relaunched,
+    /// or one whose relaunch an earlier supervisor left unfinished.
     fn awaits_relaunch(&self, a: &Agent) -> bool {
         if let Some(cutover) = &a.cutover {
             return matches!(
@@ -564,11 +586,12 @@ impl Supervisor {
                 CutoverPhase::Requested | CutoverPhase::Stopping
             );
         }
-        a.backend == Backend::Claude
-            && !a.busy
-            && a.released.is_none()
-            && matches!(a.handle, Handle::Hosted(_))
-            && (a.moving || !claude::mailbox(&self.home, a).exists())
+        a.restarting
+            || a.backend == Backend::Claude
+                && !a.busy
+                && a.released.is_none()
+                && matches!(a.handle, Handle::Hosted(_))
+                && (a.moving || !claude::mailbox(&self.home, a).exists())
     }
     /// Starts relaunching the next idle session that predates the delivery mod, or returns the
     /// block for one that can't be.
@@ -579,10 +602,24 @@ impl Supervisor {
             .values()
             .filter(|a| self.awaits_relaunch(a));
         let mut names: Vec<_> = names.map(|a| a.name.clone()).collect();
-        names.sort_by_key(|name| self.state.agents[name].cutover.is_none());
+        names.sort_by_key(|name| {
+            let a = &self.state.agents[name];
+            a.cutover.is_none() && !a.restarting
+        });
         for name in names {
             // A session that exited has its mailbox retired; it is not this one.
             let a = &self.state.agents[&name];
+            if a.restarting {
+                self.relaunch = Some(Relaunch {
+                    execution: a.execution.clone(),
+                    process: a.handle.process(&*self.host),
+                    login: None,
+                    since: std::time::Instant::now(),
+                    moved: a.moving,
+                    name,
+                });
+                return Ok(None);
+            }
             let alive = a.handle.alive(&mut *self.host);
             let cutover = a.cutover.as_ref();
             if let Some(plan) = cutover
@@ -784,6 +821,7 @@ impl Supervisor {
             reported_turns: None,
             moving: false,
             moving_from: None,
+            restarting: false,
             carry: false,
             cutover: None,
             overlay,
@@ -1135,7 +1173,7 @@ impl Supervisor {
         a.ready = false;
         a.blocked = None;
         // Whichever restart this is, it launches on the account a move chose.
-        (a.moving, a.moving_from, a.carry) = (false, None, false);
+        (a.moving, a.moving_from, a.carry, a.restarting) = (false, None, false, false);
         a.startup_deadline = Some(crate::pause::now() + 30);
         if let Some(plan) = &mut a.cutover {
             a.account = plan.account.clone();
@@ -1923,6 +1961,7 @@ impl Supervisor {
                         a.ready = false;
                         a.startup_deadline = None;
                         a.blocked = None;
+                        a.restarting = false;
                     }
                     self.save()?;
                     for name in &stopped {
@@ -2093,8 +2132,13 @@ impl Supervisor {
                     a.ticket_prompt = a.prompt.clone();
                 }
             }
-            Lifecycle::Blocked { prompt, text } => {
-                if Some(prompt) == a.prompt.as_deref() {
+            Lifecycle::Blocked {
+                again,
+                prompt,
+                text,
+            } => {
+                let told = again && a.permission_prompt().is_some();
+                if Some(prompt) == a.prompt.as_deref() && !told {
                     self.state
                         .block(name, BlockKind::Approval, prompt.into(), text);
                 }
@@ -2105,7 +2149,19 @@ impl Supervisor {
                 }
             }
             Lifecycle::Approval { id, text } => {
-                self.state.block(name, BlockKind::Approval, id, text)
+                // One sent again, as after a reconnect, is no news. A restarted daemon numbers its
+                // requests from the start, but not within a turn.
+                let turn = a.prompt.as_deref().unwrap_or_default();
+                let key = format!("approval:{}:{turn}:{id}", a.execution);
+                let mut reports = self.state.reports.iter();
+                if a.permission_prompt().is_some()
+                    && reports.any(|r| r.cook == name && r.prompt.as_ref() == Some(&key))
+                {
+                    return;
+                }
+                let report = format!("{text}\nLook at its screen with kitchen peek {name}.");
+                let kind = BlockKind::Approval;
+                self.state.block_with(name, kind, id, text, report, key);
             }
             Lifecycle::Finished {
                 prompt,
@@ -2710,9 +2766,10 @@ impl Supervisor {
                     && self.relaunch.as_ref().is_none_or(|r| r.name != *name)
                     && claude::mod_ready(&self.home, a)
                     && (self.state.tickets.iter()).any(|t| t.cook == *name && t.status == "queued");
-                if matches!(a.handle, Handle::Starting) {
+                if matches!(a.handle, Handle::Starting) || a.restarting {
                     continue;
                 }
+                let starting = a.startup_deadline.is_some();
                 if (a.ready || outstanding || held || a.startup_deadline.is_some())
                     && !a.handle.alive_in(living.as_ref(), &mut *self.host)
                 {
@@ -2747,10 +2804,20 @@ impl Supervisor {
                     a.startup_deadline = None;
                     a.busy = false;
                     a.prompt = None;
-                    if a.backend == Backend::Claude && queued > 0 && name != "sous" {
+                    if a.backend == Backend::Claude && (queued > 0 || starting) && name != "sous" {
                         let key = format!("{}:stalled", a.execution);
+                        let when = if starting {
+                            " before it could take tickets"
+                        } else {
+                            ""
+                        };
+                        let waits = if queued > 0 {
+                            format!("{queued} queued ticket(s) wait, undelivered,")
+                        } else {
+                            "It takes no tickets".into()
+                        };
                         let text = format!(
-                            "Cook {name}'s Claude exited. {queued} queued ticket(s) wait, undelivered, until kitchen open --resume restarts it."
+                            "Cook {name}'s Claude exited{when}. {waits} until kitchen open --resume restarts it."
                         );
                         self.state.untracked(name, key, text, "interrupted");
                     }

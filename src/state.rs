@@ -62,6 +62,10 @@ pub struct Agent {
     /// Absent when a build that didn't record it began the move, or left an earlier one failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moving_from: Option<RunsOn>,
+    /// Kitchen stopped its Claude to restart it and has not started the new one, so a supervisor
+    /// that starts meanwhile finishes the restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restarting: bool,
     /// `kitchen move` changed `account` and its transcript is not yet in that account's config
     /// folder; the next resume copies it there, whether or not the queued relaunch succeeded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -110,6 +114,14 @@ impl Agent {
     /// takes over, since that is what someone must act on.
     pub fn is_stalled(&self) -> bool {
         self.blocked.as_ref().and_then(|b| b.kind) == Some(BlockKind::Unclaimed)
+    }
+    /// The permission prompt that blocks it, whether it shows or one of Claude's dialogs does.
+    pub fn permission_prompt(&self) -> Option<&Blocked> {
+        let shown = self.blocked.as_ref()?;
+        if shown.id == crate::claude::DIALOG {
+            return shown.behind.as_deref();
+        }
+        (shown.kind == Some(BlockKind::Approval)).then_some(shown)
     }
     /// The lifecycle label shown by `status` and `peek`; `alive` is the host's
     /// view of whether the session process is still running.
@@ -311,16 +323,12 @@ impl State {
                 }
                 a.blocked = Some(block);
             }
-            // Then a permission prompt: one a turn, kept behind an open dialog.
+            // Then a permission prompt, kept behind an open dialog. A new one takes the place of the
+            // last, which was answered unless the agent asks for several things at once.
             (Some(shown), BlockKind::Approval) if shown_dialog => {
-                if shown.behind.is_some() {
-                    return;
-                }
                 shown.behind = Some(Box::new(block));
             }
-            (Some(shown), BlockKind::Approval) if shown.kind != Some(BlockKind::Approval) => {
-                a.blocked = Some(block);
-            }
+            (Some(_), BlockKind::Approval) => a.blocked = Some(block),
             // A stall gives way to all but another. What is turned away here is told again by the
             // next poll after the block in place ends.
             (Some(_), _) if stalled && kind != BlockKind::Unclaimed => a.blocked = Some(block),

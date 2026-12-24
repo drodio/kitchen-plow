@@ -65,6 +65,7 @@ pub fn decode<'a>(event: &'a Value, key: &'a str) -> Option<Event<'a>> {
                 || p["notification_type"] == "permission_prompt" =>
         {
             Lifecycle::Blocked {
+                again: p["hook_event_name"] == "Notification",
                 prompt: prompt?,
                 text: format!(
                     "Claude blocked, needs approval: {}",

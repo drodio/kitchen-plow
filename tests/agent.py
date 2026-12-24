@@ -111,6 +111,7 @@ for key, delivery in deliveries():
     if 'CHECK_PERMISSION' in text:
         for _ in range(2):
             hook('PermissionRequest', prompt_id=prompt)
+            hook('Notification', prompt_id=prompt, notification_type='permission_prompt')
     if 'CHECK_ROUTING' in text:
         for cwd in [Path.cwd(), Path.cwd() / 'nested']:
             cwd.mkdir(exist_ok=True)
