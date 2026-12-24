@@ -1846,28 +1846,18 @@ fn status_latest_lists_held_tickets_and_each_current_agents_latest_report() {
     let (_home, mut s) = active();
     let mut done = s.state.tickets[0].clone();
     done.id = "t0".into();
-    done.status = "completed".into();
     s.state.tickets.insert(0, done);
     s.state.report("t0", "older".into(), "completed");
-    let mut report = s.state.reports[0].clone();
-    for (cook, ticket, text) in [("eng", None, "newest"), ("gone", None, "retired cook")] {
-        report.id = format!("{cook}-{text}");
-        report.cook = cook.into();
-        report.ticket = ticket;
-        report.text = text.into();
-        s.state.reports.push(report.clone());
+    for (cook, text) in [("eng", "newest"), ("gone", "retired cook")] {
+        s.state
+            .untracked(cook, "manual".into(), text.into(), "completed");
     }
     let v = s.command(&request(json!({"op":"status-latest"}))).unwrap();
     // Only the ticket eng holds, not its finished one.
     assert_eq!(ids(&v, "tickets"), ["t1"]);
     // eng's latest report, even with no ticket; none from an agent no longer in the kitchen.
-    let texts: Vec<_> = v["reports"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["text"].clone())
-        .collect();
-    assert_eq!(texts, [json!("newest")]);
+    assert_eq!(v["reports"].as_array().unwrap().len(), 1);
+    assert_eq!(v["reports"][0]["text"], "newest");
     assert!(v.get("cursor").is_none(), "{v}");
 }
 #[test]

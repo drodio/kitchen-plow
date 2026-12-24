@@ -192,12 +192,12 @@ fn older_supervisor_refusals() {
         (
             &["status", "--full", "--since", "e.1"][..],
             "status-changes",
-            "ERR_KITCHEN This kitchen's supervisor does not support status filters. Run `kitchen status --full` without filters.",
+            "ERR_KITCHEN This kitchen's supervisor does not support this status filter. Run `kitchen status --full` without filters.",
         ),
         (
             &["status", "--full", "--latest"][..],
             "status-latest",
-            "ERR_KITCHEN This kitchen's supervisor does not support status filters. Run `kitchen status --full` without filters.",
+            "ERR_KITCHEN This kitchen's supervisor does not support this status filter. Run `kitchen status --full` without filters.",
         ),
     ] {
         let k = Kitchen::new();
