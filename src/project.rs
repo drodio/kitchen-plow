@@ -751,6 +751,26 @@ pub fn homes(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(homes)
 }
 
+/// Kitchen `home`'s saved state and the format it is stamped with, each None when it can't be read.
+/// A kitchen with nothing saved has an empty state and no format.
+fn saved(home: &Path) -> (Option<crate::state::State>, Option<u64>) {
+    let bytes = match fs::read(home.join("state.json")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (Some(Default::default()), None);
+        }
+        Err(_) => return (None, None),
+        Ok(bytes) => bytes,
+    };
+    let Ok(value) = serde_json::from_slice(&bytes) else {
+        return (None, None);
+    };
+    let format = crate::protocol::version_of(&value, "state file").ok();
+    let state = crate::protocol::read_state(value, "state file").ok();
+    (state, format)
+}
+
+/// What is saved about each kitchen. It asks no supervisor and writes nothing, so it also answers
+/// for a kitchen whose supervisor died or whose state is from a newer build.
 pub fn list(root: &Path) -> Result<serde_json::Value> {
     let mut kitchens = Vec::new();
     for home in homes(root)? {
@@ -758,15 +778,42 @@ pub fn list(root: &Path) -> Result<serde_json::Value> {
         // A supervisor holds its lock for as long as it runs, even while too busy to answer.
         let running = crate::platform::supervisor_running(&home);
         let id = home.file_name().map(|id| id.to_string_lossy().into_owned());
+        let (state, format) = saved(&home);
+        let state = state.as_ref();
         // Only where the host has a session to show, as status says: a sous opened in the
         // foreground with no cook hired has none.
         let attachable = running
-            && crate::supervisor::host(&home).is_ok_and(|host| host.attach_kitchen().is_ok());
+            && state.is_some_and(|state| {
+                crate::supervisor::host_for(&home, state)
+                    .is_ok_and(|host| host.attach_kitchen().is_ok())
+            });
         let attach = id
             .as_ref()
             .filter(|_| attachable)
             .map(|id| format!("kitchen attach --kitchen-id={}", crate::platform::quote(id)));
-        kitchens.push(serde_json::json!({"id":id,"name":project.name,"cwd":project.cwd,"running":running,"attach_command":attach}));
+        let lifecycle = match state.and_then(|s| s.run_state) {
+            Some(run_state) => serde_json::to_value(run_state)?,
+            None => "unknown".into(),
+        };
+        let supervisor = match state.and_then(|s| s.supervisor.as_ref()) {
+            Some(identity) => {
+                let mut shown = serde_json::to_value(identity)?;
+                shown["alive"] = identity.alive().into();
+                shown
+            }
+            None => serde_json::Value::Null,
+        };
+        kitchens.push(serde_json::json!({
+            "id": id,
+            "name": project.name,
+            "cwd": project.cwd,
+            "running": running,
+            "attach_command": attach,
+            "lifecycle": lifecycle,
+            "resumable": state.map(|s| s.resumable()),
+            "state_format": format,
+            "supervisor": supervisor,
+        }));
     }
     Ok(serde_json::json!({"kitchens":kitchens}))
 }

@@ -553,6 +553,33 @@ impl Process {
         }
     }
 }
+/// The id the system gave this boot. Unlike the boot time, it stays the same when the clock is set.
+#[cfg(target_os = "macos")]
+pub fn boot_id() -> Option<String> {
+    let mut id = [0u8; 64];
+    let mut size = id.len();
+    // SAFETY: the name is NUL-terminated, `id` provides `size` writable bytes, and nothing is set.
+    let read = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            id.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if read != 0 {
+        return None;
+    }
+    let id = std::ffi::CStr::from_bytes_until_nul(&id).ok()?;
+    Some(id.to_str().ok()?.to_owned())
+}
+/// The id the system gave this boot.
+#[cfg(target_os = "linux")]
+pub fn boot_id() -> Option<String> {
+    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(id.trim().to_owned())
+}
 #[cfg(target_os = "macos")]
 fn process_info(pid: u32) -> Option<libc::proc_bsdinfo> {
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
