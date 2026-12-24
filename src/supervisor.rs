@@ -1857,7 +1857,10 @@ impl Supervisor {
                     .values()
                     .filter_map(|a| a.handle.process(&*self.host).map(|p| (a.name.clone(), p)))
                     .collect();
-                for a in self.state.agents.values() {
+                for a in self.state.agents.values_mut() {
+                    // Kept past a close that can't confirm the stop, this would start the cook at
+                    // the next open.
+                    a.restarting = false;
                     if let Err(error) = a.handle.stop(&mut *self.host) {
                         unconfirmed.insert(a.name.clone());
                         stop_failures.push(format!("could not stop agent {}: {error}", a.name));
@@ -1886,7 +1889,6 @@ impl Supervisor {
                         a.ready = false;
                         a.startup_deadline = None;
                         a.blocked = None;
-                        a.restarting = false;
                     }
                     self.save()?;
                     for name in &stopped {
@@ -2062,10 +2064,19 @@ impl Supervisor {
                 prompt,
                 text,
             } => {
-                let told = again && a.permission_prompt().is_some();
-                if Some(prompt) == a.prompt.as_deref() && !told {
+                let running = [&a.prompt, &a.released]
+                    .iter()
+                    .any(|turn| turn.as_deref() == Some(prompt));
+                let told = again && (!running || a.permission_prompt().is_some());
+                if running && !told {
                     self.state
                         .block(name, BlockKind::Approval, prompt.into(), text);
+                } else if !told && name != "sous" {
+                    // Work an ended turn left in the background asks. Only a turn's end lifts a
+                    // block, so one here would hold the queue for good.
+                    let key = format!("attention:{}", uuid::Uuid::new_v4());
+                    let text = format!("{text}\nLook at its screen with kitchen peek {name}.");
+                    self.state.untracked(name, key, text, "blocked");
                 }
             }
             Lifecycle::UiRead => {
@@ -2118,6 +2129,9 @@ impl Supervisor {
                 let tracked = a.ticket_prompt.is_some()
                     && a.ticket_prompt.as_deref() == prompt.or(a.prompt.as_deref());
                 if prompt.is_some() && !tracked && prompt != a.prompt.as_deref() {
+                    if prompt == a.released.as_deref() {
+                        a.end_released_prompt();
+                    }
                     return;
                 }
                 a.paused = Some(text.clone());
