@@ -315,7 +315,7 @@ name accounts. This build writes state format 12 so an older build cannot resume
 daemon. Keep a full state backup before upgrading; reverting only the binary is insufficient.
 
 `kitchen move eng --account work` moves a running Claude cook to another account, for example when its account reaches
-a plan limit. Once its current turn ends, kitchen stops the cook, copies its conversation into the new account's
+a plan limit. Once its current turn ends, before any waiting ticket starts, kitchen stops the cook, copies its conversation into the new account's
 configuration folder and relaunches it there with `--resume`; a cook paused on a limit moves at once and its pause is cleared.
 Without `--account` the cook moves back to your own login. If the move fails before kitchen stops the cook, the cook
 stays on the account it runs on, `kitchen status` says why, and you can run the same move again. If an account
