@@ -346,23 +346,41 @@ test('kitchen never finds a dialog marker empty, even when its write fails halfw
   expect(box.get('dialog')).toBeTruthy()
 })
 
-test('kitchen never finds a Stop marker half written', async ($, on) => {
-  mock.clock(on)
-  const seen: (string | undefined)[] = []
-  // A write empties the file before it fills it, and kitchen may look in between.
+test('kitchen never finds a Stop marker half written, even when its write fails', async ($, on) => {
+  const clock = mock.clock(on)
+  let writes = 0
   const box = mailbox(on, {}, undefined, undefined, undefined, undefined, (name, box) => {
-    if (!name.startsWith('stopped')) return
+    if (!name.startsWith('stopped') || ++writes > 1) return
     box.set(name, '')
-    seen.push(box.get('stopped'))
+    throw new Error('ENOSPC')
   })
+  on('ui.toast', () => ({ value: undefined }))
   on('session.stop', (_, e) => ({ isTurnRunning: e.isTurnRunning }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.session.stop({ isTurnRunning: true })
-  expect(seen).toEqual([undefined])
+  await clock.advance(1000)
+  expect(writes).toBe(1)
+  expect(box.has('stopped')).toBe(false)
+  await clock.advance(1000)
   expect(box.get('stopped')).toBeTruthy()
 })
 
-test('a Stop marker put in place after a person typed does not stay', async ($, on) => {
+test('a second Stop keeps the first marker, so one hold is reported once', async ($, on) => {
+  const clock = mock.clock(on)
+  const box = mailbox(on, {})
+  on('session.stop', (_, e) => ({ isTurnRunning: e.isTurnRunning }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.stop({ isTurnRunning: true })
+  await clock.advance(1000)
+  const marked = box.get('stopped')
+  expect(marked).toBeTruthy()
+  await clock.advance(5000)
+  await $.session.stop({ isTurnRunning: false })
+  await clock.advance(1000)
+  expect(box.get('stopped')).toBe(marked)
+})
+
+test('a Stop marker that takes long to place holds up nothing, and goes once a person has typed', async ($, on) => {
   const clock = mock.clock(on)
   let place = () => {}
   const box = mailbox(on, { 't1.json': delivery('queued') }, undefined, undefined, argv =>
@@ -370,14 +388,37 @@ test('a Stop marker put in place after a person typed does not stay', async ($, 
   on('prompt.submit', (_, e) => ({ text: e.text }))
   on('session.stop', (_, e) => ({ isTurnRunning: e.isTurnRunning }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  const stop = $.session.stop({ isTurnRunning: true })
+  await $.session.stop({ isTurnRunning: true })
   await clock.advance(1000)
   await $.prompt.submit({ text: 'ok', origin: { kind: 'composer' }, wait: true })
   place()
-  await stop
-  expect(box.has('stopped')).toBe(false)
   await clock.advance(1000)
   expect(box.has('t1.accepted')).toBe(true)
+  await clock.advance(1000)
+  expect(box.has('stopped')).toBe(false)
+})
+
+test('a session.start just after a Stop or a prompt goes by what happened, not by the marker', async ($, on) => {
+  const clock = mock.clock(on)
+  const box = mailbox(on, { stopped: '1000', 't1.json': delivery('queued') })
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('session.stop', (_, e) => ({ isTurnRunning: e.isTurnRunning }))
+  const start = () => $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  // A Stop from an earlier load still holds.
+  await start()
+  await clock.advance(1000)
+  expect(box.has('t1.json')).toBe(true)
+  await $.prompt.submit({ text: 'ok', origin: { kind: 'composer' }, wait: true })
+  expect(box.has('stopped')).toBe(true)
+  await start()
+  await clock.advance(1000)
+  expect(box.has('t1.accepted')).toBe(true)
+  expect(box.has('stopped')).toBe(false)
+  box.set('t2.json', delivery('later'))
+  await $.session.stop({ isTurnRunning: false })
+  await start()
+  await clock.advance(1000)
+  expect(box.has('t2.json') && box.has('stopped')).toBe(true)
 })
 
 test('a clock that never answers does not stop the dialog marker for good', async ($, on) => {

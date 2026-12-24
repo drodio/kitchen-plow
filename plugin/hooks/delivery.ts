@@ -8,10 +8,10 @@ import type { Register } from 'claude-code'
 // The mailbox waits SUBMIT_TIMEOUT_MS for a submit, then moves on while that submit goes on and
 // records its own outcome when it settles.
 // After a Stop (Esc, Ctrl+C) Claude drops every plugin prompt until a person sends input, so
-// the mod claims nothing while <box>/stopped exists; a person's prompt removes it.
-// While one of Claude's dialogs holds the session (an account choice, the usage-limit menu), the
-// mod claims nothing, and <box>/dialog holds when it opened. Once a second the file is made to
-// match what Claude last said, so a call that failed, hung or landed late is put right.
+// the mod claims nothing, and <box>/stopped holds when that was. It also claims nothing while one of
+// Claude's dialogs holds the session (an account choice, the usage-limit menu), and <box>/dialog
+// holds when it opened. Once a second each file is made to match what Claude last said, so a call
+// that failed, hung or landed late is put right.
 // Every RECORD_EVERY seconds <box>/tick says what the claiming timer is doing, for kitchen's report
 // of a ticket nobody took: an old record means the timer (or its writes) stopped, a fresh one names
 // the step a check is held at. It opens with the time it was taken, since a write given up on can
@@ -36,24 +36,14 @@ export const register: Register = on => {
     dialog = e.status === 'waiting' && e.waitingFor === 'dialog open'
     return next(e)
   })
-  on('session.stop', async ($, e, next) => {
-    if (box) {
-      stopped = true
-      const file = `${box}/stopped`
-      // Written aside, then moved into place: a write isn't atomic, and kitchen polls the file.
-      await $.fs.write(`${file}.new`, String(await $.clock.now()))
-      const placed = await $.process.run(['/bin/mv', `${file}.new`, file])
-      if (placed.exitCode !== 0) throw new Error(`kitchen delivery: placing a Stop marker failed: ${placed.stderr}`)
-      // A person's prompt while it was being placed found no marker to remove.
-      if (!stopped) await $.fs.remove(file)
-    }
+  on('session.stop', (_, e, next) => {
+    if (box) stopped = true
     return next(e)
   })
   on('prompt.submit', async ($, e, next) => {
     const result = await next(e)
     if (stopped && !('drop' in result) && ['composer', 'bridge'].includes(e.origin.kind)) {
       stopped = false
-      await $.fs.remove(`${box}/stopped`)
     }
     return result
   })
@@ -63,7 +53,8 @@ export const register: Register = on => {
     const execution = await $.env.get('KITCHEN_EXECUTION')
     if (!home || !execution) return result
     box = `${home}/agents/${execution}/mailbox`
-    stopped = await $.fs.exists(`${box}/stopped`)
+    // Read once a load: after that the file trails `stopped` by up to a second.
+    if (!polling && (await $.fs.exists(`${box}/stopped`))) stopped = true
     const { version } = await $.session.version()
     await $.fs.write(`${box}/ready`, version)
     const deliver = async (key: string, at: (step: string) => void) => {
@@ -100,38 +91,42 @@ export const register: Register = on => {
     // One set of timers a load, however often this event comes: two would share the marker's files.
     if (polling) return result
     polling = true
-    // Its own timer: a claim's submit can hold the other one for a minute, and may be what opened
-    // the dialog.
-    let marking = false
-    let opened = ''
-    let unmarked = ''
-    $.clock.every(1000, async () => {
-      if (marking) return
-      marking = true
-      try {
-        const file = `${box}/dialog`
-        // Kept while the dialog is open: a marker put back is the same one, reported once.
-        if (!dialog) opened = ''
-        else if (!opened) opened = String(await within('reading the clock', Promise.resolve($.clock.now())))
-        const marked = await within('looking for a dialog marker', $.fs.exists(file))
-        if (dialog && opened && !marked) {
-          // Written aside, then moved into place: a write isn't atomic, and kitchen polls the file.
-          await within('marking a dialog', $.fs.write(`${file}.new`, opened))
-          const placed = await within('placing a dialog marker', $.process.run(['/bin/mv', `${file}.new`, file]))
-          if (placed.exitCode !== 0) throw new Error(`kitchen delivery: placing a dialog marker failed: ${placed.stderr}`)
-        } else if (!dialog && marked) await within('clearing a dialog marker', $.fs.remove(file))
-        unmarked = ''
-      } catch (error) {
-        if (String(error) !== unmarked) {
-          unmarked = String(error)
-          void Promise.resolve()
-            .then(() => $.ui.toast(unmarked))
-            .catch(() => {})
+    // Keeps a hold's marker file matching whether it is open. Each has its own timer: a claim's submit
+    // can hold the claiming one for a minute, and may be what opened the dialog.
+    const mark = (name: string, hold: string, open: () => boolean) => {
+      const file = `${box}/${name}`
+      let marking = false
+      let opened = ''
+      let unmarked = ''
+      $.clock.every(1000, async () => {
+        if (marking) return
+        marking = true
+        try {
+          // Kept while the hold is open: a marker put back is the same one, reported once.
+          if (!open()) opened = ''
+          else if (!opened) opened = String(await within('reading the clock', Promise.resolve($.clock.now())))
+          const marked = await within(`looking for a ${hold} marker`, $.fs.exists(file))
+          if (open() && opened && !marked) {
+            // Written aside, then moved into place: a write isn't atomic, and kitchen polls the file.
+            await within(`marking a ${hold}`, $.fs.write(`${file}.new`, opened))
+            const placed = await within(`placing a ${hold} marker`, $.process.run(['/bin/mv', `${file}.new`, file]))
+            if (placed.exitCode !== 0) throw new Error(`kitchen delivery: placing a ${hold} marker failed: ${placed.stderr}`)
+          } else if (!open() && marked) await within(`clearing a ${hold} marker`, $.fs.remove(file))
+          unmarked = ''
+        } catch (error) {
+          if (String(error) !== unmarked) {
+            unmarked = String(error)
+            void Promise.resolve()
+              .then(() => $.ui.toast(unmarked))
+              .catch(() => {})
+          }
+        } finally {
+          marking = false
         }
-      } finally {
-        marking = false
-      }
-    })
+      })
+    }
+    mark('dialog', 'dialog', () => dialog)
+    mark('stopped', 'Stop', () => stopped)
     let running = false
     let shown = ''
     let step = ''
