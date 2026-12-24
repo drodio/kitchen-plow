@@ -153,12 +153,14 @@ export const register: Register = on => {
             async (error: unknown) => {
               // A claim that failed outright didn't land, so the next tick tries it again.
               if (error instanceof NoAnswer) {
+                step = `recording the refusal of ${key}`
                 await within('recording a refusal', $.fs.write(`${box}/${key}.refused`, `${error.message}; it was not submitted`)).catch(() => {})
               }
               throw error
             },
           )
           if (claim.exitCode !== 0) continue
+          step = `marking the claim of ${key}`
           await within('marking a claim', $.process.run(['/usr/bin/touch', `${box}/${key}.claimed`])).catch(() => {})
           step = `submitting ${key}`
           await Promise.race([deliver(key), $.clock.sleep(SUBMIT_TIMEOUT_MS)])

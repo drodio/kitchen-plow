@@ -433,3 +433,34 @@ test('the last check record says when a dialog holds the tickets', async ($, on)
   await clock.advance(10_000)
   expect(box.get('tick')).toBe('holding tickets for a Stop or a dialog')
 })
+
+test('the last check record tells a held touch and a held refusal from the claim itself', async ($, on) => {
+  const clock = mock.clock(on)
+  let held = '/usr/bin/touch'
+  const box = mailbox(
+    on,
+    { 't1.json': delivery('one') },
+    undefined,
+    undefined,
+    argv => {
+      if (argv[0] === held) return new Promise<void>(() => {})
+    },
+    undefined,
+    name => {
+      if (name === 't2.refused') return new Promise<void>(() => {})
+    },
+  )
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('ui.toast', () => ({ value: undefined }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(10_000)
+  expect(box.get('tick')).toContain('at: marking the claim of t1')
+  // The touch is given up on at second 21; from the next check the claim of t2 hangs, then its refusal.
+  held = '/bin/mv'
+  await clock.advance(11_000)
+  box.set('t2.json', delivery('two'))
+  await clock.advance(19_000)
+  expect(box.get('tick')).toContain('at: claiming t2')
+  await clock.advance(10_000)
+  expect(box.get('tick')).toContain('at: recording the refusal of t2')
+})
