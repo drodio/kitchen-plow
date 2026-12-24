@@ -715,13 +715,16 @@ impl Supervisor {
             (a.account, a.carry) = (from.account, false);
             why.push_str(login_name(&a.account));
         } else {
-            why.push_str(&format!(
-                "the account it had before, though status names {to}"
-            ));
+            why.push_str("the account it had before, though status ");
+            why.push_str(&match &a.account {
+                Some(to) => format!("names {to}"),
+                None => "shows no account".into(),
+            });
         }
         why.push_str(". Once that is fixed, run kitchen move again");
-        // A release would also end a limit pause, and send its next ticket to that same account.
-        if a.paused.is_none() {
+        // A release would also end a limit pause, and send its next ticket to that same account. It
+        // would interrupt a ticket the cook started while the move was being checked.
+        if a.paused.is_none() && a.active.is_none() {
             why.push_str(&format!(
                 ", or run kitchen release {name} to let it work on where it is"
             ));
@@ -927,7 +930,8 @@ impl Supervisor {
         // A move that failed in an older build left the new account named and its copy still owed,
         // with the session on an account that build didn't record.
         let unknown = a.carry && !a.moving && matches!(a.handle, Handle::Hosted(_));
-        if a.account == account && !unknown {
+        // Once that session has exited there is nothing left to move.
+        if a.account == account && !(unknown && a.handle.alive(&mut *self.host)) {
             bail!("{name} already runs on that account");
         }
         if let Some(account) = &account {
