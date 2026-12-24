@@ -380,3 +380,56 @@ test('a second session.start in one load looks for the dialog marker once a seco
   await clock.advance(1000)
   expect(looks).toBe(1)
 })
+
+test('the last check record says whether a check is held, and where', async ($, on) => {
+  const clock = mock.clock(on)
+  let hang = false
+  const box = mailbox(on, {}, undefined, () => {
+    if (hang) return new Promise<void>(() => {})
+  })
+  on('ui.toast', () => ({ value: undefined }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(10_000)
+  expect(box.get('tick')).toBe('no check in progress')
+  hang = true
+  // The check of second 11 hangs, so by second 20 it has been held for 9.
+  await clock.advance(10_000)
+  expect(box.get('tick')).toBe('a check has run for about 9 s, at: listing the mailbox')
+})
+
+test('the last check record names the ticket a submit is held on', async ($, on) => {
+  const clock = mock.clock(on)
+  const box = mailbox(on, { 't1.json': delivery('slow') })
+  on('prompt.submit', () => new Promise(() => {}))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(10_000)
+  expect(box.get('tick')).toBe('a check has run for about 9 s, at: submitting t1')
+})
+
+test('a last check record that never lands holds up no ticket, and is tried again', async ($, on) => {
+  const clock = mock.clock(on)
+  let writes = 0
+  const box = mailbox(on, {}, undefined, undefined, undefined, undefined, name => {
+    if (name === 'tick' && ++writes === 1) return new Promise<void>(() => {})
+  })
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => (submitted.push(e.text), { text: e.text }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(10_000)
+  expect(writes).toBe(1)
+  box.set('t1.json', delivery('meanwhile'))
+  await clock.advance(1000)
+  expect(submitted).toEqual(['meanwhile'])
+  await clock.advance(29_000)
+  expect(box.get('tick')).toBe('no check in progress')
+})
+
+test('the last check record says when a dialog holds the tickets', async ($, on) => {
+  const clock = mock.clock(on)
+  const box = mailbox(on, {})
+  on('session.state', (_, e) => ({ status: e.status }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await clock.advance(10_000)
+  expect(box.get('tick')).toBe('holding tickets for a Stop or a dialog')
+})

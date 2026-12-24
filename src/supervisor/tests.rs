@@ -2048,6 +2048,34 @@ fn a_ticket_the_mod_never_takes_blocks_the_cook_and_goes_out_once_released() {
     assert_eq!(s.state.reports.len(), 2);
 }
 
+/// A restart removes the mailbox, so the report itself says what the mod was last doing.
+#[test]
+fn a_stall_report_carries_the_mods_last_check_record() {
+    let (_home, mut s, mailbox) = stalled();
+    let report = &s.state.reports[0].text;
+    assert!(!report.contains("last record"), "{report}");
+    s.command(&request(json!({"op":"release","name":"eng"})))
+        .unwrap();
+    s.tick().unwrap();
+    fs::write(mailbox.join("tick"), "no check in progress").unwrap();
+    backdate(&mailbox.join("tick"), 200);
+    backdate(&mailbox.join("t1.json"), 300);
+    s.tick().unwrap();
+    let report = &s.state.reports[1].text;
+    let (_, record) = report
+        .split_once("Its delivery mod's last record, ")
+        .expect(report);
+    let (seconds, doing) = record.split_once(" s ago: ").expect(report);
+    assert!(
+        (200..210).contains(&seconds.parse::<u64>().unwrap()),
+        "{report}"
+    );
+    assert!(
+        doing.starts_with("no check in progress. The ticket still waits"),
+        "{report}"
+    );
+}
+
 #[test]
 fn a_stalled_cook_frees_itself_once_its_mod_takes_the_ticket() {
     let (_home, mut s, mailbox) = stalled();

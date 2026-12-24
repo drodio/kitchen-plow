@@ -2264,8 +2264,12 @@ impl Supervisor {
                 }
                 let short = crate::state::short(&ticket);
                 let stalled = "Claude stopped picking up tickets";
+                // Read now: a restart removes the mailbox.
+                let check = claude::last_check(&self.home, a)
+                    .map(|check| format!(" Its delivery mod's last record, {check}."))
+                    .unwrap_or_default();
                 let text = format!(
-                    "Cook {name} did not take ticket {short} within two minutes. {stalled}. The ticket still waits, and goes out on its own if {name} starts taking tickets again. If it doesn't, restart only this cook, keeping its conversation and queue: quit its Claude with /exit in its window (`kitchen attach {name}`; close any open dialog first), then run `kitchen open --resume`."
+                    "Cook {name} did not take ticket {short} within two minutes. {stalled}.{check} The ticket still waits, and goes out on its own if {name} starts taking tickets again. If it doesn't, restart only this cook, keeping its conversation and queue: quit its Claude with /exit in its window (`kitchen attach {name}`; close any open dialog first), then run `kitchen open --resume`."
                 );
                 let reason = format!(
                     "{stalled}; its ticket waits and goes out if it starts again. If it doesn't, restart the cook."
