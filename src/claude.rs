@@ -721,7 +721,7 @@ fn posted_at(home: &Path, agent: &Agent, key: &str) -> u64 {
 }
 /// Counts the wait of a post or its claim from now. A claim is the renamed post, so until the mod
 /// touches it, it carries the time of a post that may already have waited longer than
-/// `UNCONFIRMED`; time spent behind a dialog is no sign of trouble either.
+/// `UNCONFIRMED`; time spent behind a Stop or a dialog is no sign of trouble either.
 pub fn restart_wait(home: &Path, agent: &Agent, key: &str) {
     for end in ["json", "claimed"] {
         if let Ok(file) = fs::File::open(mailbox(home, agent).join(format!("{key}.{end}"))) {

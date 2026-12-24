@@ -380,25 +380,6 @@ test('a second Stop keeps the first marker, so one hold is reported once', async
   expect(box.get('stopped')).toBe(marked)
 })
 
-test('a Stop right after a person typed is a new one, with its own marker', async ($, on) => {
-  const clock = mock.clock(on)
-  const box = mailbox(on, {})
-  on('prompt.submit', (_, e) => ({ text: e.text }))
-  on('session.stop', (_, e) => ({ isTurnRunning: e.isTurnRunning }))
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  await $.session.stop({ isTurnRunning: true })
-  await clock.advance(1000)
-  const first = box.get('stopped')
-  await $.prompt.submit({ text: 'ok', origin: { kind: 'composer' }, wait: true })
-  await $.session.stop({ isTurnRunning: true })
-  await clock.advance(1000)
-  const second = box.get('stopped')
-  expect(first && second).toBeTruthy()
-  expect(second === first).toBe(false)
-  await clock.advance(3000)
-  expect(box.get('stopped')).toBe(second)
-})
-
 test('a Stop marker that takes long to place holds up nothing, and goes once a person has typed', async ($, on) => {
   const clock = mock.clock(on)
   let place = () => {}

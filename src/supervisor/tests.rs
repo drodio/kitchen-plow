@@ -2178,6 +2178,10 @@ fn an_approval_or_a_stop_during_a_stall_takes_over_until_it_is_settled() {
     fs::remove_file(mailbox.join("stopped")).unwrap();
     s.tick().unwrap();
     s.tick().unwrap();
+    // The mod gets two minutes from the Stop's end to take it.
+    assert_eq!(blocked_kind(&mut s), Value::Null);
+    backdate(&mailbox.join("t1.json"), 121);
+    s.tick().unwrap();
     assert_eq!(blocked_kind(&mut s), "unclaimed");
 }
 
@@ -2456,6 +2460,44 @@ fn time_behind_a_dialog_does_not_count_as_a_stall_or_a_lost_claim() {
         backdate(&mailbox.join(held), 121);
         s.tick().unwrap();
         assert_ne!(blocked_kind(&mut s), Value::Null, "{held}");
+    }
+}
+/// The Stop's marker follows the Stop by up to a second, and a ticket posted in between waits it out
+/// in the mailbox. The poll between the Stop's end and the mod's next step told of a stall.
+#[test]
+fn time_behind_a_stop_does_not_count_as_a_stall_or_a_lost_claim() {
+    // Claude's prompt hook lifts the block too, and a marker can go before a poll puts it back.
+    for (held, prompted) in [
+        ("t1.json", false),
+        ("t1.claimed", false),
+        ("t1.json", true),
+        ("t1.claimed", true),
+    ] {
+        let (_home, mut s) = active();
+        let mailbox = idle_with_queued_ticket(&mut s);
+        s.tick().unwrap();
+        assert!(mailbox.join("t1.json").exists());
+        fs::write(mailbox.join("stopped"), "1000").unwrap();
+        s.tick().unwrap();
+        backdate(&mailbox.join("t1.json"), 300);
+        s.tick().unwrap();
+        assert_eq!(blocked_kind(&mut s), "stopped");
+        if prompted {
+            typed(&mut s, "UserPromptSubmit");
+        }
+        // The mod may claim it before the poll that sees the marker gone.
+        fs::remove_file(mailbox.join("stopped")).unwrap();
+        if held == "t1.claimed" {
+            fs::rename(mailbox.join("t1.json"), mailbox.join(held)).unwrap();
+        }
+        s.tick().unwrap();
+        s.tick().unwrap();
+        let case = format!("{held}, prompted: {prompted}");
+        assert_eq!(blocked_kind(&mut s), Value::Null, "{case}");
+        assert_eq!(s.state.reports.len(), 1, "{case}");
+        backdate(&mailbox.join(held), 121);
+        s.tick().unwrap();
+        assert_ne!(blocked_kind(&mut s), Value::Null, "{case}");
     }
 }
 /// A permission prompt in eng's running turn, as Claude's hook reports it.
@@ -3121,6 +3163,9 @@ fn a_stall_or_a_lost_outcome_behind_a_stop_or_a_permission_prompt_is_reported_af
             assert_eq!(s.state.reports.len(), 1, "{case}");
             if before == "stopped" {
                 fs::remove_file(mailbox.join("stopped")).unwrap();
+                s.tick().unwrap();
+                // The wait starts again when a Stop ends.
+                backdate(&mailbox.join(held), 121);
             } else {
                 typed(&mut s, "Stop");
             }

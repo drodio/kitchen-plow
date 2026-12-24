@@ -30,8 +30,6 @@ class NoAnswer extends Error {}
 export const register: Register = on => {
   let box = ''
   let stopped = false
-  /** How many Stops a person's prompt has ended. */
-  let resumed = 0
   let dialog = false
   let polling = false
   on('session.state', (_, e, next) => {
@@ -46,7 +44,6 @@ export const register: Register = on => {
     const result = await next(e)
     if (stopped && !('drop' in result) && ['composer', 'bridge'].includes(e.origin.kind)) {
       stopped = false
-      resumed++
     }
     return result
   })
@@ -96,11 +93,10 @@ export const register: Register = on => {
     polling = true
     // Keeps a hold's marker file matching whether it is open. Each has its own timer: a claim's submit
     // can hold the claiming one for a minute, and may be what opened the dialog.
-    const mark = (name: string, hold: string, open: () => boolean, ended = () => 0) => {
+    const mark = (name: string, hold: string, open: () => boolean) => {
       const file = `${box}/${name}`
       let marking = false
       let opened = ''
-      let cleared = 0
       let unmarked = ''
       $.clock.every(1000, async () => {
         if (marking) return
@@ -109,15 +105,7 @@ export const register: Register = on => {
           // Kept while the hold is open: a marker put back is the same one, reported once.
           if (!open()) opened = ''
           else if (!opened) opened = String(await within('reading the clock', Promise.resolve($.clock.now())))
-          let marked = await within(`looking for a ${hold} marker`, $.fs.exists(file))
-          // A hold that ended and came back between two ticks is a new one, with its own marker.
-          const now = ended()
-          if (now !== cleared) {
-            if (marked) await within(`clearing a ${hold} marker`, $.fs.remove(file))
-            marked = false
-            opened = open() ? String(await within('reading the clock', Promise.resolve($.clock.now()))) : ''
-            cleared = now
-          }
+          const marked = await within(`looking for a ${hold} marker`, $.fs.exists(file))
           if (open() && opened && !marked) {
             // Written aside, then moved into place: a write isn't atomic, and kitchen polls the file.
             await within(`marking a ${hold}`, $.fs.write(`${file}.new`, opened))
@@ -138,7 +126,7 @@ export const register: Register = on => {
       })
     }
     mark('dialog', 'dialog', () => dialog)
-    mark('stopped', 'Stop', () => stopped, () => resumed)
+    mark('stopped', 'Stop', () => stopped)
     let running = false
     let shown = ''
     let step = ''
