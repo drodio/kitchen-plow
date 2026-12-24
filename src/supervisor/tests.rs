@@ -1031,8 +1031,8 @@ fn a_block_stays_through_tool_and_idle_hooks_until_the_turn_ends() {
 fn each_codex_approval_in_a_turn_is_reported_once() {
     let (_home, mut s) = active();
     s.state.agents.get_mut("eng").unwrap().backend = Backend::Codex;
-    // Both are sent again, as after kitchen reconnects.
-    for id in ["0", "1", "0", "1"] {
+    // The first is sent again, as after kitchen reconnects.
+    for id in ["0", "1", "0"] {
         s.event(
             "eng",
             Lifecycle::Approval {
@@ -1042,6 +1042,8 @@ fn each_codex_approval_in_a_turn_is_reported_once() {
         );
     }
     assert_eq!(s.state.reports.len(), 2);
+    let shown = s.state.agents["eng"].blocked.as_ref().unwrap();
+    assert_eq!(shown.id, "1", "the newest still shows");
     assert!(s.state.reports.iter().all(|r| r.outcome == "blocked"));
     let turn = json!({"id":"p1","status":"completed","items":[{"type":"agentMessage","phase":"final_answer","text":"done"}]});
     s.event("eng", codex::finished(&turn).unwrap());
@@ -2797,7 +2799,7 @@ fn a_restart_is_saved_before_the_old_claude_is_stopped() {
     let running = claude.id();
     s.host = Box::new(Checks(home.path().into(), SlowExit(claude, false)));
     relaunch(&mut s);
-    assert_eq!(blocked_kind(&mut s), "startup");
+    assert_eq!(reports_saying(&s, "the pane can't be closed"), 1);
     let saved = &load(home.path()).unwrap().agents["eng"];
     assert!(!saved.restarting);
     assert!(

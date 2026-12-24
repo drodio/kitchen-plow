@@ -2078,6 +2078,12 @@ impl Supervisor {
                 // requests from the start, but not within a turn.
                 let turn = a.prompt.as_deref().unwrap_or_default();
                 let key = format!("approval:{}:{turn}:{id}", a.execution);
+                let mut reports = self.state.reports.iter();
+                if a.permission_prompt().is_some()
+                    && reports.any(|r| r.cook == name && r.prompt.as_ref() == Some(&key))
+                {
+                    return;
+                }
                 let report = format!("{text}\nLook at its screen with kitchen peek {name}.");
                 let kind = BlockKind::Approval;
                 self.state.block_with(name, kind, id, text, report, key);
