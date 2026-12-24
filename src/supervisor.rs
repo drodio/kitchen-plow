@@ -462,19 +462,33 @@ impl Supervisor {
                 ready
             };
             let a = &self.state.agents[&r.name];
-            match ready.and_then(|()| a.handle.stop(&mut *self.host)) {
+            let (running, deadline) = (a.handle.clone(), a.startup_deadline);
+            // Saved before the stop, so no supervisor finds the cook stopped without knowing why.
+            let stopped = ready.and_then(|()| {
+                if !cutover {
+                    let a = self.state.agents.get_mut(&r.name).unwrap();
+                    a.handle = Handle::Terminal(r.process.clone().unwrap());
+                    (a.restarting, a.startup_deadline) = (true, None);
+                    self.save()?;
+                }
+                running.stop(&mut *self.host)
+            });
+            match stopped {
                 Ok(()) => {
                     // Until its old Claude exits, the agent is that process to status, open and
                     // close, as a saved handle survives a restart.
                     let a = self.state.agents.get_mut(&r.name).unwrap();
                     (a.handle, a.startup_deadline) =
                         (Handle::Terminal(r.process.clone().unwrap()), None);
-                    a.restarting = !cutover;
                     r.since = std::time::Instant::now();
                     self.relaunch = Some(r);
                     return self.save();
                 }
                 Err(e) => {
+                    if !cutover {
+                        let a = self.state.agents.get_mut(&r.name).unwrap();
+                        (a.handle, a.startup_deadline) = (running, deadline);
+                    }
                     if cutover
                         && self.state.agents[&r.name]
                             .cutover
@@ -520,7 +534,13 @@ impl Supervisor {
                     return self.save();
                 }
                 Ok(()) => return Ok(()),
-                Err(e) => restart_failed(&r.name, &e),
+                Err(e) => {
+                    // Nothing new started, so nothing is due to check in.
+                    if let Some(a) = self.state.agents.get_mut(&r.name) {
+                        a.startup_deadline = None;
+                    }
+                    restart_failed(&r.name, &e)
+                }
             }
         };
         if cutover {
@@ -2054,9 +2074,13 @@ impl Supervisor {
                 }
             }
             Lifecycle::Approval { id, text } => {
-                if a.permission_prompt().is_none_or(|b| b.id != id) {
-                    self.state.block(name, BlockKind::Approval, id, text)
-                }
+                // One sent again, as after a reconnect, is no news. A restarted daemon numbers its
+                // requests from the start, but not within a turn.
+                let turn = a.prompt.as_deref().unwrap_or_default();
+                let key = format!("approval:{}:{turn}:{id}", a.execution);
+                let report = format!("{text}\nLook at its screen with kitchen peek {name}.");
+                let kind = BlockKind::Approval;
+                self.state.block_with(name, kind, id, text, report, key);
             }
             Lifecycle::Finished {
                 prompt,

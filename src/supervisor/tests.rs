@@ -1031,8 +1031,8 @@ fn a_block_stays_through_tool_and_idle_hooks_until_the_turn_ends() {
 fn each_codex_approval_in_a_turn_is_reported_once() {
     let (_home, mut s) = active();
     s.state.agents.get_mut("eng").unwrap().backend = Backend::Codex;
-    // The last is request 1 sent again, as after kitchen reconnects.
-    for id in ["0", "1", "1"] {
+    // Both are sent again, as after kitchen reconnects.
+    for id in ["0", "1", "0", "1"] {
         s.event(
             "eng",
             Lifecycle::Approval {
@@ -2732,9 +2732,6 @@ fn a_cook_that_exits_before_it_checks_in_is_reported_once() {
 fn a_restart_cut_short_by_a_new_supervisor_is_finished_or_reported() {
     for resumable in [true, false] {
         let (home, mut s, pid) = slow_relaunch(|| Ok(()));
-        let mailbox = s.home.join("agents/main-session/mailbox");
-        fs::create_dir_all(&mailbox).unwrap();
-        fs::write(mailbox.join("ready"), "").unwrap();
         s.state.tickets.clear();
         let a = s.state.agents.get_mut("eng").unwrap();
         (a.moving, a.ready) = (true, true);
@@ -2745,6 +2742,7 @@ fn a_restart_cut_short_by_a_new_supervisor_is_finished_or_reported() {
         drop(s);
         let none = std::process::Command::new("true").spawn().unwrap();
         let mut s = Supervisor::new(home.path().into(), Box::new(SlowExit(none, false))).unwrap();
+        s.open_mailboxes().unwrap();
         // Without kitchen's launch files the new Claude can't start.
         if resumable {
             claude::install(&s.home, &std::env::current_exe().unwrap()).unwrap();
@@ -2754,6 +2752,8 @@ fn a_restart_cut_short_by_a_new_supervisor_is_finished_or_reported() {
             s.last_liveness = None;
             s.tick().unwrap();
         }
+        s.last_liveness = None;
+        s.tick().unwrap();
         let a = &s.state.agents["eng"];
         assert_eq!(reports_saying(&s, "Claude exited"), 0);
         if resumable {
@@ -2765,6 +2765,47 @@ fn a_restart_cut_short_by_a_new_supervisor_is_finished_or_reported() {
             assert_eq!(s.state.reports.len(), 1);
         }
     }
+}
+/// A supervisor that dies as it stops the old Claude leaves it either running or marked as stopped.
+#[test]
+fn a_restart_is_saved_before_the_old_claude_is_stopped() {
+    struct Checks(PathBuf, SlowExit);
+    impl Host for Checks {
+        fn process(&self, h: &str) -> Option<platform::Process> {
+            self.1.process(h)
+        }
+        fn start(&mut self, launch: &crate::session::Launch) -> Result<String> {
+            self.1.start(launch)
+        }
+        fn alive(&mut self, h: &str) -> bool {
+            self.1.alive(h)
+        }
+        fn stop(&mut self, _: &str) -> Result<()> {
+            assert!(load(&self.0)?.agents["eng"].restarting);
+            bail!("the pane can't be closed")
+        }
+        fn view(&self, h: &str) -> String {
+            self.1.view(h)
+        }
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let (home, mut s, pid) = slow_relaunch(|| Ok(()));
+    let claude = std::process::Command::new("sleep").arg("30").spawn();
+    let claude = claude.unwrap();
+    let running = claude.id();
+    s.host = Box::new(Checks(home.path().into(), SlowExit(claude, false)));
+    relaunch(&mut s);
+    assert_eq!(blocked_kind(&mut s), "startup");
+    let saved = &load(home.path()).unwrap().agents["eng"];
+    assert!(!saved.restarting);
+    assert!(
+        matches!(saved.handle, Handle::Hosted(_)),
+        "it still runs where it was"
+    );
+    platform::kill(pid);
+    platform::kill(running);
 }
 /// Behind a failed restart a dialog waits its turn, since the failure is what someone must act on;
 /// it is reported once that is dealt with.
