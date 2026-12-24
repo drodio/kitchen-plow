@@ -346,6 +346,40 @@ test('kitchen never finds a dialog marker empty, even when its write fails halfw
   expect(box.get('dialog')).toBeTruthy()
 })
 
+test('kitchen never finds a Stop marker half written', async ($, on) => {
+  mock.clock(on)
+  const seen: (string | undefined)[] = []
+  // A write empties the file before it fills it, and kitchen may look in between.
+  const box = mailbox(on, {}, undefined, undefined, undefined, undefined, (name, box) => {
+    if (!name.startsWith('stopped')) return
+    box.set(name, '')
+    seen.push(box.get('stopped'))
+  })
+  on('session.stop', (_, e) => ({ isTurnRunning: e.isTurnRunning }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.stop({ isTurnRunning: true })
+  expect(seen).toEqual([undefined])
+  expect(box.get('stopped')).toBeTruthy()
+})
+
+test('a Stop marker put in place after a person typed does not stay', async ($, on) => {
+  const clock = mock.clock(on)
+  let place = () => {}
+  const box = mailbox(on, { 't1.json': delivery('queued') }, undefined, undefined, argv =>
+    argv[2]?.endsWith('/stopped') ? new Promise<void>(resolve => (place = resolve)) : undefined)
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('session.stop', (_, e) => ({ isTurnRunning: e.isTurnRunning }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const stop = $.session.stop({ isTurnRunning: true })
+  await clock.advance(1000)
+  await $.prompt.submit({ text: 'ok', origin: { kind: 'composer' }, wait: true })
+  place()
+  await stop
+  expect(box.has('stopped')).toBe(false)
+  await clock.advance(1000)
+  expect(box.has('t1.accepted')).toBe(true)
+})
+
 test('a clock that never answers does not stop the dialog marker for good', async ($, on) => {
   let hang = false
   let asked = 0

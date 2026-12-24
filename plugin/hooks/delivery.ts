@@ -39,7 +39,13 @@ export const register: Register = on => {
   on('session.stop', async ($, e, next) => {
     if (box) {
       stopped = true
-      await $.fs.write(`${box}/stopped`, String(await $.clock.now()))
+      const file = `${box}/stopped`
+      // Written aside, then moved into place: a write isn't atomic, and kitchen polls the file.
+      await $.fs.write(`${file}.new`, String(await $.clock.now()))
+      const placed = await $.process.run(['/bin/mv', `${file}.new`, file])
+      if (placed.exitCode !== 0) throw new Error(`kitchen delivery: placing a Stop marker failed: ${placed.stderr}`)
+      // A person's prompt while it was being placed found no marker to remove.
+      if (!stopped) await $.fs.remove(file)
     }
     return next(e)
   })

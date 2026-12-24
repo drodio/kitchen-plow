@@ -455,16 +455,28 @@ pub struct Pruned {
 impl State {
     /// Which tickets and reports outlive a prune as of `now`, with nothing taken out yet. Read
     /// reports and finished tickets older than `RETENTION_SECS` go. A ticket stays while it has an
-    /// unread or recent report, an agent holds it, or a schedule names it. A ticket is aged from
-    /// when it finished, or when it was queued if it finished before that was recorded; one saved
-    /// before either was recorded counts as old.
+    /// unread or recent report, an agent holds it, or a schedule names it. A cook's newest Stop
+    /// report and newest dialog report stay with it, since either hold may still be open, and its
+    /// report is what keeps it from being told again. A ticket is aged from when it finished, or
+    /// when it was queued if it finished before that was recorded; one saved before either was
+    /// recorded counts as old.
     pub fn prunable(&self, now: u64) -> Pruned {
         let old = |at: Option<u64>| at.is_none_or(|at| now.saturating_sub(at) > RETENTION_SECS);
-        let kept_reports: Vec<bool> = self
+        let mut kept_reports: Vec<bool> = self
             .reports
             .iter()
             .map(|r| !r.acknowledged || !old(r.received_at))
             .collect();
+        let mut newest = std::collections::HashSet::new();
+        for (r, kept) in self.reports.iter().zip(&mut kept_reports).rev() {
+            let hold = r.prompt.as_deref().and_then(crate::claude::hold_of);
+            if let Some(hold) = hold
+                && self.agents.contains_key(&r.cook)
+                && newest.insert((&r.cook, hold))
+            {
+                *kept = true;
+            }
+        }
         let reported: std::collections::HashSet<&String> = (self.reports.iter().zip(&kept_reports))
             .filter(|(_, kept)| **kept)
             .filter_map(|(r, _)| r.ticket.as_ref())

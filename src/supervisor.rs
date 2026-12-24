@@ -2285,7 +2285,7 @@ impl Supervisor {
                     "Cook {name} is held by a Claude dialog (an account choice after a login change, or the usage-limit menu, for example), so its queue waits until the dialog closes. Read it with kitchen peek {name} before pressing any key, since Enter takes the highlighted choice, then answer it with kitchen press {name} KEY --expect TEXT."
                 );
                 let reason = "held by a Claude dialog; tickets wait until it closes";
-                let (id, key) = (claude::DIALOG.into(), format!("dialog:{mark}"));
+                let (id, key) = (claude::DIALOG.into(), claude::dialog_key(&mark));
                 let kind = BlockKind::Approval;
                 self.state
                     .block_with(name, kind, id, reason.into(), text, key);

@@ -669,6 +669,15 @@ pub fn stop_key(mark: &str) -> String {
 }
 /// The block id of a cook held by one of Claude's dialogs; its delivery mod marks it in the mailbox.
 pub const DIALOG: &str = "dialog";
+/// The key of the one report a dialog gets, from its mark.
+pub fn dialog_key(mark: &str) -> String {
+    format!("{DIALOG}:{mark}")
+}
+/// Which hold a report's key is for, if it is a Stop's or a dialog's.
+pub fn hold_of(key: &str) -> Option<&'static str> {
+    let (hold, _) = key.split_once(':')?;
+    [STOPPED, DIALOG].into_iter().find(|id| *id == hold)
+}
 
 /// What the delivery mod did with a posted delivery.
 #[derive(Debug, PartialEq)]

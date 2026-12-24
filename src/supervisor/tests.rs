@@ -2384,6 +2384,53 @@ fn a_cook_held_by_a_claude_dialog_shows_blocked_and_its_queue_waits_until_it_clo
     s.tick().unwrap();
     assert_eq!(s.state.reports.len(), 2);
 }
+/// The report is what stops a second one for the same marker, so it outlives its retention while
+/// the marker may still be there.
+#[test]
+fn a_stop_or_dialog_open_past_its_reports_retention_is_not_reported_again() {
+    for hold in ["stopped", "dialog"] {
+        let (_home, mut s) = active();
+        let mailbox = idle_with_queued_ticket(&mut s);
+        let now = crate::pause::now();
+        let read_long_ago = |s: &mut Supervisor| {
+            for r in &mut s.state.reports {
+                r.acknowledged = true;
+                r.received_at = Some(now - crate::state::RETENTION_SECS - 1);
+            }
+        };
+        // An earlier hold, over by now, and then the one that stays open.
+        for mark in ["1000", "2000"] {
+            fs::write(mailbox.join(hold), mark).unwrap();
+            s.tick().unwrap();
+            fs::remove_file(mailbox.join(hold)).unwrap();
+            s.tick().unwrap();
+        }
+        fs::write(mailbox.join(hold), "2000").unwrap();
+        s.state.block(
+            "eng",
+            BlockKind::Startup,
+            "start".into(),
+            "did not start".into(),
+        );
+        assert_eq!(s.state.reports.len(), 3, "{hold}");
+        read_long_ago(&mut s);
+        s.prune_state(now).unwrap();
+        s.tick().unwrap();
+        // Then with the other block gone, when the hold shows again.
+        s.state.agents.get_mut("eng").unwrap().blocked = None;
+        s.tick().unwrap();
+        let blocked = s.state.agents["eng"].blocked.as_ref();
+        assert_eq!(blocked.map(|b| b.id.as_str()), Some(hold));
+        let kept: Vec<_> = (s.state.reports.iter())
+            .map(|r| (r.prompt.clone().unwrap(), r.acknowledged))
+            .collect();
+        assert_eq!(kept, [(format!("{hold}:2000"), true)]);
+        // A cook that is gone has no marker left to report.
+        s.state.agents.remove("eng");
+        s.prune_state(now).unwrap();
+        assert!(s.state.reports.is_empty(), "{hold}");
+    }
+}
 /// A ticket held behind a dialog is older than the two minutes that make a stall, so the poll
 /// between the dialog closing and the mod's next step reported a stall that wasn't one.
 #[test]
