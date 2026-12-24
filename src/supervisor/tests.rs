@@ -3110,9 +3110,45 @@ fn a_failed_move_saved_by_an_older_build_does_not_claim_to_know_the_account() {
         let a = &s.state.agents["eng"];
         let reason = &a.blocked.as_ref().unwrap().reason;
         assert!(reason.contains("the account it had before"), "{reason}");
+        let status = match a.account {
+            Some(_) => "though status names new.",
+            // Status has no account to show for a cook on your own login.
+            None => "though status shows no account.",
+        };
+        assert!(reason.contains(status), "{reason}");
         assert!(!a.moving && a.moving_from.is_none());
         assert!(a.carry, "the next resume must still copy the conversation");
     }
+    platform::kill(pid);
+}
+/// Its Claude has exited since, so there is no session to move and the move would only wait.
+#[test]
+fn a_failed_move_saved_by_an_older_build_is_not_tried_again_without_a_running_claude() {
+    let (_home, mut s, pid) = movable(None, || Ok(()));
+    s.state.agents.get_mut("eng").unwrap().carry = true;
+    s.host.stop("pane").unwrap();
+    let again = move_to(&mut s, None).unwrap_err().to_string();
+    assert!(again.contains("already"), "{again}");
+    assert!(!s.state.agents["eng"].moving);
+    platform::kill(pid);
+}
+/// Release would interrupt the ticket.
+#[test]
+fn a_failed_move_of_a_cook_that_started_a_ticket_meanwhile_does_not_advise_release() {
+    let (_home, mut s, pid) = movable(Some("old"), || Err(anyhow::anyhow!("logged out")));
+    move_to(&mut s, None).unwrap();
+    s.relaunch_without_mod().unwrap();
+    assert!(s.relaunch.is_some(), "its login is being checked");
+    let a = s.state.agents.get_mut("eng").unwrap();
+    (a.busy, a.active) = (true, Some("t1".into()));
+    relaunch(&mut s);
+    let a = &s.state.agents["eng"];
+    let reason = &a.blocked.as_ref().unwrap().reason;
+    assert!(
+        a.active.is_some() && !reason.contains("release"),
+        "{reason}"
+    );
+    assert!(reason.contains("run kitchen move again"), "{reason}");
     platform::kill(pid);
 }
 /// The old Claude takes seconds to exit, and would claim a ticket posted to it meanwhile.
