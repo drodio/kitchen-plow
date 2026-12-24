@@ -50,6 +50,8 @@ function mailbox(
   return box
 }
 const delivery = (text: string) => JSON.stringify({ execution: 'x', text })
+// The last check record without the time it opens with.
+const doing = (box: Map<string, string>) => (box.get('tick') ?? '').replace(/^\d+ /, '')
 
 test('a submit held past the timeout lets the mailbox go on and still records its outcome', async ($, on) => {
   const clock = mock.clock(on)
@@ -379,4 +381,135 @@ test('a second session.start in one load looks for the dialog marker once a seco
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await clock.advance(1000)
   expect(looks).toBe(1)
+})
+
+test('the last check record says whether a check is held, and where', async ($, on) => {
+  const clock = mock.clock(on)
+  let hang = false
+  const box = mailbox(on, {}, undefined, () => {
+    if (hang) return new Promise<void>(() => {})
+  })
+  on('ui.toast', () => ({ value: undefined }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(10_000)
+  expect(doing(box)).toBe('no check is held up')
+  hang = true
+  // The check of second 11 hangs, so by second 20 it has been held for 9.
+  await clock.advance(10_000)
+  expect(doing(box)).toBe('a check has run for about 9 s, at: listing the mailbox')
+})
+
+test('the last check record names the ticket a submit is held on', async ($, on) => {
+  const clock = mock.clock(on)
+  const box = mailbox(on, { 't1.json': delivery('slow') })
+  on('prompt.submit', () => new Promise(() => {}))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(10_000)
+  expect(doing(box)).toBe('a check has run for about 9 s, at: submitting t1')
+})
+
+test('a last check record that never lands holds up no ticket, and is tried again', async ($, on) => {
+  const clock = mock.clock(on)
+  let writes = 0
+  const box = mailbox(on, {}, undefined, undefined, undefined, undefined, name => {
+    if (name === 'tick' && ++writes === 1) return new Promise<void>(() => {})
+  })
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => (submitted.push(e.text), { text: e.text }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(10_000)
+  expect(writes).toBe(1)
+  box.set('t1.json', delivery('meanwhile'))
+  await clock.advance(1000)
+  expect(submitted).toEqual(['meanwhile'])
+  await clock.advance(29_000)
+  expect(doing(box)).toBe('no check is held up')
+})
+
+test('the last check record says when a dialog holds the tickets', async ($, on) => {
+  const clock = mock.clock(on)
+  const box = mailbox(on, {})
+  on('session.state', (_, e) => ({ status: e.status }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await clock.advance(10_000)
+  expect(doing(box)).toBe('holding tickets for a Stop or a dialog')
+})
+
+test('the last check record tells a held touch and a held refusal from the claim itself', async ($, on) => {
+  const clock = mock.clock(on)
+  let held = '/usr/bin/touch'
+  const box = mailbox(
+    on,
+    { 't1.json': delivery('one') },
+    undefined,
+    undefined,
+    argv => {
+      if (argv[0] === held) return new Promise<void>(() => {})
+    },
+    undefined,
+    name => {
+      if (name === 't2.refused') return new Promise<void>(() => {})
+    },
+  )
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('ui.toast', () => ({ value: undefined }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(10_000)
+  expect(doing(box)).toContain('at: marking the claim of t1')
+  // The touch is given up on at second 21; from the next check the claim of t2 hangs, then its refusal.
+  held = '/bin/mv'
+  await clock.advance(11_000)
+  box.set('t2.json', delivery('two'))
+  await clock.advance(19_000)
+  expect(doing(box)).toContain('at: claiming t2')
+  await clock.advance(10_000)
+  expect(doing(box)).toContain('at: recording the refusal of t2')
+})
+
+test('a last check record that lands late still carries the time it was taken', async ($, on) => {
+  const clock = mock.clock(on)
+  let land = () => {}
+  let writes = 0
+  const box = mailbox(on, {}, undefined, undefined, undefined, undefined, name => {
+    if (name === 'tick' && ++writes === 1) return new Promise<void>(resolve => (land = resolve))
+  })
+  on('prompt.submit', () => new Promise(() => {}))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(10_000)
+  box.set('t1.json', delivery('slow'))
+  await clock.advance(30_000)
+  const newer = box.get('tick') ?? ''
+  expect(newer).toContain('at: submitting t1')
+  land()
+  await clock.settle()
+  const late = box.get('tick') ?? ''
+  expect(late).toContain('no check is held up')
+  expect(parseInt(newer) - parseInt(late)).toBe(30_000)
+})
+
+test('the last check record names a held outcome write, not the submit before it', async ($, on) => {
+  const clock = mock.clock(on)
+  const box = mailbox(on, { 't1.json': delivery('one') }, undefined, undefined, undefined, undefined, name => {
+    if (name === 't1.accepted') return new Promise<void>(() => {})
+  })
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(10_000)
+  expect(doing(box)).toContain('at: recording the outcome of t1')
+})
+
+test('a submit that settles after its wait ended does not rename a later check', async ($, on) => {
+  const clock = mock.clock(on)
+  const box = mailbox(on, { 't1.json': delivery('first'), 't2.json': delivery('second') }, undefined, undefined, undefined, undefined, name => {
+    if (name === 't1.accepted') return new Promise<void>(() => {})
+  })
+  let settle = () => {}
+  on('prompt.submit', (_, e) => new Promise(resolve => e.text === 'first' && (settle = () => resolve({ text: e.text }))))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(70_000)
+  expect(doing(box)).toContain('at: submitting t2')
+  settle()
+  await clock.advance(10_000)
+  expect(doing(box)).toContain('at: submitting t2')
 })

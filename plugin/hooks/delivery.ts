@@ -12,6 +12,11 @@ import type { Register } from 'claude-code'
 // While one of Claude's dialogs holds the session (an account choice, the usage-limit menu), the
 // mod claims nothing, and <box>/dialog holds when it opened. Once a second the file is made to
 // match what Claude last said, so a call that failed, hung or landed late is put right.
+// Every RECORD_EVERY seconds <box>/tick says what the claiming timer is doing, for kitchen's report
+// of a ticket nobody took: an old record means the timer (or its writes) stopped, a fresh one names
+// the step a check is held at. It opens with the time it was taken, since a write given up on can
+// still land, over a newer record: the file's own time would then make it look fresh.
+const RECORD_EVERY = 10
 const SUBMIT_TIMEOUT_MS = 60_000
 // Each listing, claim, touch and marker call gets STEP_TIMEOUT_MS. A call that never answers (seen
 // on a Mac under very heavy load) would otherwise hold the tick, and with it every later claim, for good.
@@ -55,14 +60,16 @@ export const register: Register = on => {
     stopped = await $.fs.exists(`${box}/stopped`)
     const { version } = await $.session.version()
     await $.fs.write(`${box}/ready`, version)
-    const deliver = async (key: string) => {
+    const deliver = async (key: string, at: (step: string) => void) => {
       let outcome = 'accepted'
       let detail = ''
+      at(`reading ${key}`)
       try {
         const delivery = JSON.parse(await $.fs.read(`${box}/${key}.claimed`))
         if (delivery.execution !== execution) {
           ;[outcome, detail] = ['refused', 'the delivery names another session']
         } else {
+          at(`submitting ${key}`)
           const submitted = await $.prompt.submit({ text: delivery.text, asUser: true })
           if ('drop' in submitted) [outcome, detail] = ['refused', `a prompt hook dropped it: ${submitted.drop}`]
         }
@@ -70,6 +77,7 @@ export const register: Register = on => {
         ;[outcome, detail] = ['refused', String(error)]
       }
       // The supervisor settles a claim left without an outcome, so a failed write is shown here.
+      at(`recording the outcome of ${key}`)
       try {
         await $.fs.write(`${box}/${key}.${outcome}`, detail)
       } catch (error) {
@@ -120,27 +128,52 @@ export const register: Register = on => {
     })
     let running = false
     let shown = ''
+    let step = ''
+    let held = 0
+    let fired = 0
+    let recording = false
+    const record = async () => {
+      if (recording) return
+      recording = true
+      // Never awaited by the timer, and a failure is left to show as an old record.
+      try {
+        const taken = await within('reading the clock', Promise.resolve($.clock.now()))
+        // A check that began this second is an ordinary one, not held up.
+        const doing = running && held > 0 ? `a check has run for about ${held} s, at: ${step}` : stopped || dialog ? 'holding tickets for a Stop or a dialog' : 'no check is held up'
+        await within('recording the last check', $.fs.write(`${box}/tick`, `${taken} ${doing}`))
+      } catch {}
+      recording = false
+    }
     $.clock.every(1000, async () => {
+      held = running ? held + 1 : 0
+      if (++fired % RECORD_EVERY === 0) void record()
       if (running || stopped || dialog) return
       running = true
       try {
+        step = 'listing the mailbox'
         const names = new Set((await within('listing the mailbox', $.fs.list(box))).map(f => f.name))
         for (const name of [...names].sort()) {
           const key = name.slice(0, -'.json'.length)
           if (stopped || dialog) break
           if (!name.endsWith('.json') || names.has(`${key}.claimed`) || names.has(`${key}.refused`)) continue
+          step = `claiming ${key}`
           const claim = await within('claiming a delivery', $.process.run(['/bin/mv', `${box}/${name}`, `${box}/${key}.claimed`])).catch(
             async (error: unknown) => {
               // A claim that failed outright didn't land, so the next tick tries it again.
               if (error instanceof NoAnswer) {
+                step = `recording the refusal of ${key}`
                 await within('recording a refusal', $.fs.write(`${box}/${key}.refused`, `${error.message}; it was not submitted`)).catch(() => {})
               }
               throw error
             },
           )
           if (claim.exitCode !== 0) continue
+          step = `marking the claim of ${key}`
           await within('marking a claim', $.process.run(['/usr/bin/touch', `${box}/${key}.claimed`])).catch(() => {})
-          await Promise.race([deliver(key), $.clock.sleep(SUBMIT_TIMEOUT_MS)])
+          // A delivery no longer waited for must not rename a later check's step.
+          let waiting = true
+          await Promise.race([deliver(key, doing => waiting && (step = doing)), $.clock.sleep(SUBMIT_TIMEOUT_MS)])
+          waiting = false
         }
         shown = ''
       } catch (error) {
