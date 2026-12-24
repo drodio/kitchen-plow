@@ -995,7 +995,6 @@ fn permission_hooks_match_the_current_turn_and_idle_is_not_blocked() {
     let (_home, mut s) = active();
     for (event, prompt, kind) in [
         ("Notification", "p1", "idle_prompt"),
-        ("PermissionRequest", "old", ""),
         ("Notification", "old", "permission_prompt"),
     ] {
         s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":event,"prompt_id":prompt,"notification_type":kind}}), "test-event");
@@ -1585,11 +1584,15 @@ fn slow_relaunch(login: fn() -> Result<()>) -> (TestHome, Supervisor, u32) {
     let (home, mut s) = active();
     s.login = login;
     // A Claude that a stop's SIGTERM doesn't end.
-    let ignoring = r#"$SIG{TERM} = "IGNORE"; sleep 30"#;
-    let claude = std::process::Command::new("perl")
+    let ignoring = r#"$SIG{TERM} = "IGNORE"; $| = 1; print "ready\n"; sleep 30"#;
+    let mut claude = std::process::Command::new("perl")
         .args(["-e", ignoring])
+        .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    // Until it says so, a SIGTERM would still end it.
+    let mut ready = [0; 6];
+    std::io::Read::read_exact(claude.stdout.as_mut().unwrap(), &mut ready).unwrap();
     let pid = claude.id();
     s.host = Box::new(SlowExit(claude, false));
     fs::remove_dir_all(home.path().join("agents/main-session/mailbox")).unwrap();
@@ -2491,6 +2494,103 @@ fn each_permission_prompt_of_a_turn_is_reported_and_its_reminder_is_not() {
         assert_eq!(blocked_id(&s), Some(shown));
     }
 }
+/// Names the tool a prompt asks for: Claude's `PermissionRequest` carries no message, and a turn can
+/// raise several.
+#[test]
+fn a_permission_report_names_the_tool() {
+    let (_home, mut s) = active();
+    for tool in ["Bash", "WebFetch"] {
+        s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"PermissionRequest","prompt_id":"p1","tool_name":tool}}), tool);
+        assert_eq!(reports_saying(&s, &format!("needs approval: {tool}\n")), 1);
+    }
+}
+/// Release forgets the turn's prompt, so a permission prompt it raised afterwards was dropped: the
+/// cook waited for an answer with nobody told.
+#[test]
+fn a_released_turns_permission_prompt_is_reported_and_blocks_until_that_turn_ends() {
+    // A failure can come without its turn's id.
+    for (end, id) in [
+        ("Stop", Some("p1")),
+        ("StopFailure", Some("p1")),
+        ("StopFailure", None),
+        ("Interrupt", Some("p1")),
+    ] {
+        for dialog in [false, true] {
+            let case = format!("{end} {id:?}, behind a dialog: {dialog}");
+            let (_home, mut s) = active();
+            let mailbox = s.home.join("agents/main-session/mailbox");
+            s.command(&request(json!({"op":"release","name":"eng"})))
+                .unwrap();
+            ask_permission(&mut s);
+            remind_permission(&mut s);
+            assert_eq!(reports_saying(&s, "needs approval"), 1, "{case}");
+            assert_eq!(blocked_id(&s), Some("p1"), "{case}");
+            if dialog {
+                fs::write(mailbox.join("dialog"), "1000").unwrap();
+                s.tick().unwrap();
+                assert_eq!(blocked_id(&s), Some("dialog"), "{case}");
+                fs::remove_file(mailbox.join("dialog")).unwrap();
+            }
+            s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":end,"prompt_id":id,"last_assistant_message":"finished"}}), "end");
+            s.tick().unwrap();
+            assert_eq!(blocked_id(&s), None, "{case}");
+            // One it left behind asks once more: no end is coming to lift a block.
+            ask_permission(&mut s);
+            assert_eq!(reports_saying(&s, "needs approval"), 2, "{case}");
+            assert_eq!(blocked_id(&s), None, "{case}");
+        }
+    }
+}
+/// The released turn's end lifts its own prompt only: not a newer turn's, as a Codex cook can have,
+/// nor a block of another kind.
+#[test]
+fn a_released_turns_end_leaves_other_blocks() {
+    for newer in [Some("p2"), None] {
+        let (_home, mut s) = active();
+        s.command(&request(json!({"op":"release","name":"eng"})))
+            .unwrap();
+        s.state.agents.get_mut("eng").unwrap().prompt = newer.map(String::from);
+        let kind = if newer.is_some() {
+            BlockKind::Approval
+        } else {
+            BlockKind::Startup
+        };
+        s.state.block("eng", kind, "other".into(), "waits".into());
+        s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"Stop","prompt_id":"p1","last_assistant_message":"finished"}}), "end");
+        assert_eq!(reports_saying(&s, "finished"), 1);
+        assert_eq!(blocked_id(&s), Some("other"), "newer: {newer:?}");
+    }
+}
+/// Work a turn left in the background can ask after the turn ended. A block would have no turn whose
+/// end lifts it, and would hold the queue for good.
+#[test]
+fn a_permission_prompt_from_a_turn_that_is_over_is_reported_without_a_block() {
+    for newer in [false, true] {
+        let (_home, mut s) = active();
+        s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"Stop","prompt_id":"p1","last_assistant_message":"finished"}}), "end");
+        if newer {
+            typed(&mut s, "UserPromptSubmit");
+        }
+        for asked in 1..=2 {
+            ask_permission(&mut s);
+            remind_permission(&mut s);
+            s.tick().unwrap();
+            assert_eq!(
+                reports_saying(&s, "needs approval"),
+                asked,
+                "newer: {newer}"
+            );
+            assert_eq!(blocked_id(&s), None, "newer: {newer}");
+        }
+    }
+    let (_home, mut s) = active();
+    let mut sous = s.state.agents.remove("eng").unwrap();
+    sous.name = "sous".into();
+    (sous.prompt, sous.busy) = (None, false);
+    s.state.agents.insert("sous".into(), sous);
+    ask_permission(&mut s);
+    assert_eq!(s.state.reports.len(), 0, "the sous isn't told of its own");
+}
 /// A prompt the turn has outlived must not come back with the dialog's close.
 #[test]
 fn a_permission_prompt_behind_a_dialog_ends_with_its_turn() {
@@ -2797,6 +2897,32 @@ fn a_restart_cut_short_by_a_new_supervisor_is_finished_or_reported() {
             assert_eq!(s.state.reports.len(), 1);
         }
     }
+}
+/// A close that can't see the old Claude exit keeps the cook's record, and the supervisor a later
+/// `kitchen open` starts took it for a restart to finish.
+#[test]
+fn a_close_during_a_restart_leaves_nothing_to_restart() {
+    let (home, mut s, pid) = slow_relaunch(|| Ok(()));
+    s.state.tickets.clear();
+    s.state.agents.get_mut("eng").unwrap().moving = true;
+    relaunch(&mut s);
+    assert!(s.state.agents["eng"].restarting);
+    let closed = s.command(&request(json!({"op":"close"}))).unwrap();
+    assert_eq!(closed["stopped"], false, "{closed}");
+    platform::kill(pid);
+    drop(s);
+    let none = std::process::Command::new("true").spawn().unwrap();
+    let mut s = Supervisor::new(home.path().into(), Box::new(SlowExit(none, false))).unwrap();
+    s.open_mailboxes().unwrap();
+    claude::install(&s.home, &std::env::current_exe().unwrap()).unwrap();
+    for _check in 0..20 {
+        s.last_liveness = None;
+        s.tick().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let a = &s.state.agents["eng"];
+    assert_eq!(a.execution, "main-session", "nothing was started");
+    assert!(!a.restarting);
 }
 /// A supervisor that dies as it stops the old Claude leaves it either running or marked as stopped.
 #[test]

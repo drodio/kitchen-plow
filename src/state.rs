@@ -123,6 +123,18 @@ impl Agent {
         }
         (shown.kind == Some(BlockKind::Approval)).then_some(shown)
     }
+    /// Whether the turn that ended, `prompt`, is the released one. That ends the permission prompt it
+    /// raised too; a newer turn's own stays.
+    pub fn end_released(&mut self, prompt: Option<&str>) -> bool {
+        let ended = prompt.is_some() && self.released.as_deref() == prompt;
+        if ended {
+            self.released = None;
+            if self.prompt.is_none() && self.permission_prompt().is_some() {
+                self.blocked = None;
+            }
+        }
+        ended
+    }
     /// The lifecycle label shown by `status` and `peek`; `alive` is the host's
     /// view of whether the session process is still running.
     pub fn state(&self, alive: bool) -> &'static str {
@@ -350,10 +362,7 @@ impl State {
     ) -> bool {
         let count = self.reports.len();
         let a = self.agents.get_mut(name).unwrap();
-        let released = prompt.is_some() && a.released.as_deref() == prompt;
-        if released {
-            a.released = None;
-        }
+        let released = a.end_released(prompt);
         let tracked =
             !released && a.ticket_prompt.is_some() && a.ticket_prompt.as_deref() == prompt;
         if !tracked && !released && a.prompt.as_deref() != prompt {

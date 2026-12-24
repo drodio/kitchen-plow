@@ -69,7 +69,10 @@ pub fn decode<'a>(event: &'a Value, key: &'a str) -> Option<Event<'a>> {
                 prompt: prompt?,
                 text: format!(
                     "Claude blocked, needs approval: {}",
-                    p["message"].as_str().unwrap_or("PermissionRequest")
+                    p["message"]
+                        .as_str()
+                        .or(p["tool_name"].as_str())
+                        .unwrap_or("PermissionRequest")
                 ),
             }
         }
