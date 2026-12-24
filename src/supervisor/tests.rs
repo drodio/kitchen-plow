@@ -2474,9 +2474,15 @@ fn a_permission_report_names_the_tool() {
 /// cook waited for an answer with nobody told.
 #[test]
 fn a_released_turns_permission_prompt_is_reported_and_blocks_until_that_turn_ends() {
-    for end in ["Stop", "StopFailure", "Interrupt"] {
+    // A failure can come without its turn's id.
+    for (end, id) in [
+        ("Stop", Some("p1")),
+        ("StopFailure", Some("p1")),
+        ("StopFailure", None),
+        ("Interrupt", Some("p1")),
+    ] {
         for dialog in [false, true] {
-            let case = format!("{end}, behind a dialog: {dialog}");
+            let case = format!("{end} {id:?}, behind a dialog: {dialog}");
             let (_home, mut s) = active();
             let mailbox = s.home.join("agents/main-session/mailbox");
             s.command(&request(json!({"op":"release","name":"eng"})))
@@ -2491,7 +2497,7 @@ fn a_released_turns_permission_prompt_is_reported_and_blocks_until_that_turn_end
                 assert_eq!(blocked_id(&s), Some("dialog"), "{case}");
                 fs::remove_file(mailbox.join("dialog")).unwrap();
             }
-            s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":end,"prompt_id":"p1","last_assistant_message":"finished"}}), "end");
+            s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":end,"prompt_id":id,"last_assistant_message":"finished"}}), "end");
             s.tick().unwrap();
             assert_eq!(blocked_id(&s), None, "{case}");
             // One it left behind asks once more: no end is coming to lift a block.

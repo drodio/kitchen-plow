@@ -2134,6 +2134,8 @@ impl Supervisor {
                 }
                 a.paused = Some(text.clone());
                 if prompt.is_none() || prompt == a.prompt.as_deref() {
+                    // Claude runs one turn at a time, so a released one is over too.
+                    a.released = None;
                     a.busy = false;
                     a.prompt = None;
                     a.blocked = None;
