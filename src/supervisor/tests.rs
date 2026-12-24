@@ -3274,6 +3274,7 @@ fn a_move_clears_the_pause_however_the_cook_is_started_again() {
         platform::kill(pid);
         let started = std::time::Instant::now();
         if by_hand {
+            s.claude.login_checked = true;
             s.resume_agent("eng", None).unwrap();
         }
         while s.state.agents["eng"].restarting && started.elapsed() < Duration::from_secs(20) {
@@ -3286,17 +3287,31 @@ fn a_move_clears_the_pause_however_the_cook_is_started_again() {
         assert_eq!(a.paused, None, "by hand: {by_hand}");
     }
 }
-/// It promised to move when the turn ended, with no turn and no session to end.
+/// It promised to move when the turn ended, though kitchen had no session it could restart.
 #[test]
-fn a_move_of_a_cook_with_no_running_claude_says_what_starts_it() {
+fn a_move_kitchen_cannot_make_itself_says_what_starts_the_cook() {
     let (_home, mut s, pid) = movable(None, || Ok(()));
     move_to(&mut s, Some("new")).unwrap();
     relaunch(&mut s);
     s.relaunch.as_mut().unwrap().since -= Duration::from_secs(13);
     relaunch(&mut s);
     assert_eq!(blocked_id(&s), Some("startup"), "its stop failed");
+    // Its Claude outlived the stop. It never ran on new.
     let told = move_to(&mut s, Some("old")).unwrap();
-    // It never ran on new.
+    assert_eq!(
+        told["message"],
+        "eng moves to old once its Claude has exited and kitchen open --resume starts it again."
+    );
+    let mut gone = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let process = platform::Process::capture(gone.id()).unwrap();
+    s.state.agents.get_mut("eng").unwrap().handle = Handle::Terminal(process);
+    gone.kill().unwrap();
+    gone.wait().unwrap();
+    move_to(&mut s, Some("new")).unwrap();
+    let told = move_to(&mut s, Some("old")).unwrap();
     assert_eq!(
         told["message"],
         "eng has no running Claude to move. kitchen open --resume starts it on old with its conversation."

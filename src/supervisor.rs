@@ -916,9 +916,9 @@ impl Supervisor {
         if a.cutover.is_some() {
             bail!("the sous already has an account cutover");
         }
-        // A move that failed in an older build left the new account named and its copy still owed,
-        // with the session on an account that build didn't record.
-        let unknown = a.carry && !a.moving && matches!(a.handle, Handle::Hosted(_));
+        // A failed move whose copy is still owed left an account named that the cook never ran on: one
+        // that failed after the stop, or in an older build, which didn't record where the session is.
+        let unknown = a.carry && !a.moving;
         let running = matches!(a.handle, Handle::Hosted(_)) && a.handle.alive(&mut *self.host);
         // Once that session has exited there is nothing left to move.
         if a.account == account && !(unknown && running) {
@@ -952,6 +952,11 @@ impl Supervisor {
             format!("{name} moves {leaves}to {to} as kitchen restarts it.")
         } else if running {
             format!("{name} moves {leaves}to {to} when its current turn ends.")
+        } else if a.handle.alive(&mut *self.host) {
+            // In someone's own terminal, or left by a stop it outlived: kitchen can't restart it.
+            format!(
+                "{name} moves {leaves}to {to} once its Claude has exited and kitchen open --resume starts it again."
+            )
         } else {
             format!(
                 "{name} has no running Claude to move. kitchen open --resume starts it on {to} with its conversation."
