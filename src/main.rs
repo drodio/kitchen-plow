@@ -158,7 +158,7 @@ enum Action {
         /// Filter ticket and report history by ticket ID. Separate full or short IDs with commas. Requires --full.
         #[arg(long, requires = "full", value_delimiter = ',')]
         tickets: Option<Vec<String>>,
-        /// Filter ticket and report history to the tickets the current agents hold and each current agent's latest report that isn't archived. Requires --full.
+        /// Show each current agent's held ticket and latest report that isn't archived. Requires --full.
         #[arg(long, requires = "full", conflicts_with_all = ["since", "tickets"])]
         latest: bool,
     },
@@ -591,7 +591,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             let unknown = format!("{e:#}").contains("doesn't know the request op");
             match request {
                 Request::StatusChanges { .. } | Request::StatusLatest if unknown => anyhow::anyhow!(
-                    "This kitchen's supervisor does not support status filters. Run `kitchen status --full` without filters."
+                    "This kitchen's supervisor does not support this status filter. Run `kitchen status --full` without filters."
                 ),
                 Request::Transcript { .. } if unknown => anyhow::anyhow!(
                     "UNSUPPORTED: This kitchen's supervisor does not support transcripts. Restart the supervisor with a version that supports `kitchen transcript`."
