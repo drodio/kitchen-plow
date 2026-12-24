@@ -58,6 +58,10 @@ pub struct Agent {
     /// `kitchen move` changed `account`; the session relaunches on it once its turn has ended.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub moving: bool,
+    /// While `moving`, the account its session still runs on, which a move that fails goes back to.
+    /// Absent when a build that didn't record it began the move, or left an earlier one failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving_from: Option<RunsOn>,
     /// Kitchen stopped its Claude to restart it and has not started the new one, so a supervisor
     /// that starts meanwhile finishes the restart.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -68,6 +72,12 @@ pub struct Agent {
     pub carry: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cutover: Option<LeadCutover>,
+}
+
+/// The account a session runs on; none is the user's own login.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RunsOn {
+    pub account: Option<String>,
 }
 
 /// An account change stays separate from the effective account until the new lead checks in.

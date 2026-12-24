@@ -317,9 +317,10 @@ daemon. Keep a full state backup before upgrading; reverting only the binary is 
 `kitchen move eng --account work` moves a running Claude cook to another account, for example when its account reaches
 a plan limit. Once its current turn ends, kitchen stops the cook, copies its conversation into the new account's
 configuration folder and relaunches it there with `--resume`; a cook paused on a limit moves at once and its pause is cleared.
-Without `--account` the cook moves back to your own login. If an account launcher sets its own `CLAUDE_CONFIG_DIR`,
-set the account's `config_dir` in global `kitchen.json` to that same existing absolute path so Kitchen can put the
-conversation where Claude resumes it. Codex cooks can't move; clock one out and hire it again.
+Without `--account` the cook moves back to your own login. If the move fails before kitchen stops the cook, the cook
+stays on the account it runs on, `kitchen status` says why, and you can run the same move again. If an account
+launcher sets its own `CLAUDE_CONFIG_DIR`, set the account's `config_dir` in global `kitchen.json` to that same
+existing absolute path so Kitchen can put the conversation where Claude resumes it. Codex cooks can't move; clock one out and hire it again.
 
 `kitchen move --cutover --account work -- sous` changes the sous account immediately, interrupting its current turn.
 Kitchen resumes the saved conversation and asks the sous to continue the interrupted work from it. Tickets waiting to

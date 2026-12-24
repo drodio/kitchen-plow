@@ -2958,16 +2958,228 @@ fn a_stall_or_a_lost_outcome_behind_a_stop_or_a_permission_prompt_is_reported_af
         }
     }
 }
+/// eng as an idle cook on the delivery mod, running on `from`, and a kitchen.json with both accounts.
+fn movable(from: Option<&str>, login: fn() -> Result<()>) -> (TestHome, Supervisor, u32) {
+    let (home, mut s, pid) = slow_relaunch(login);
+    let mailbox = s.home.join("agents/main-session/mailbox");
+    fs::create_dir_all(&mailbox).unwrap();
+    fs::write(mailbox.join("ready"), "test").unwrap();
+    let accounts = json!({"accounts": {"old": {"launcher": ["/usr/bin/env"]}, "new": {"launcher": ["/usr/bin/env"]}}});
+    let global = home.root.path().join("kitchen.json");
+    fs::write(&global, accounts.to_string()).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&global, fs::Permissions::from_mode(0o600)).unwrap();
+    s.state.agents.get_mut("eng").unwrap().account = from.map(Into::into);
+    (home, s, pid)
+}
+fn move_to(s: &mut Supervisor, account: Option<&str>) -> Result<Value> {
+    s.command(&request(
+        json!({"op":"move","name":"eng","account":account}),
+    ))
+}
+/// A failed move left status naming an account the cook wasn't on, refused the same move as done
+/// already, and told the sous about a restart on the delivery mod.
 #[test]
-fn a_move_whose_relaunch_fails_still_owes_its_transcript_copy() {
-    let (_home, mut s, pid) = slow_relaunch(|| Err(anyhow::anyhow!("logged out")));
-    // Moved back to the user's own login, which the relaunch checks first.
-    let a = s.state.agents.get_mut("eng").unwrap();
-    (a.account, a.moving, a.carry) = (None, true, true);
+fn a_move_that_fails_before_the_stop_leaves_the_cook_on_its_account_and_can_be_tried_again() {
+    let to_own = (Some("old"), None, "to your own login");
+    let to_new = (None, Some("new"), "to new");
+    for (failure, (from, to, named)) in [
+        ("logged out", to_own),
+        ("transcript is missing", to_own),
+        ("transcript is missing", to_new),
+        ("no longer exists", to_own),
+        ("no longer exists", to_new),
+    ] {
+        let case = format!("{failure} {named}");
+        let (_home, mut s, pid) = movable(from, || Ok(()));
+        move_to(&mut s, to).unwrap();
+        let (transcript, cwd) = {
+            let a = &s.state.agents["eng"];
+            (a.transcript.clone().unwrap(), a.cwd.clone())
+        };
+        match failure {
+            "logged out" => s.login = || Err(anyhow::anyhow!("logged out")),
+            "transcript is missing" => fs::remove_file(&transcript).unwrap(),
+            _ => fs::remove_dir(&cwd).unwrap(),
+        }
+        relaunch(&mut s);
+        relaunch(&mut s);
+        assert!(s.relaunch.is_none() && s.host.alive("pane"), "{case}");
+        let a = &s.state.agents["eng"];
+        assert_eq!(a.account.as_deref(), from, "{case}");
+        assert!(!a.moving && !a.carry && a.moving_from.is_none(), "{case}");
+        let status = s.command(&request(json!({"op":"status"}))).unwrap();
+        let row = &status["agents"][0];
+        assert_eq!(row["account"].as_str(), from, "{case}");
+        let reason = row["blocked"]["reason"].as_str().unwrap();
+        let says = format!("eng could not be moved {named}: ");
+        assert!(
+            reason.starts_with(&says) && reason.contains(failure),
+            "{reason}"
+        );
+        assert!(!reason.contains("delivery mod"), "{reason}");
+        assert_eq!(reports_saying(&s, &says), 1, "{case}");
+
+        // The same move goes through once the cause is gone, and is told as the first was.
+        s.login = || Ok(());
+        fs::write(&transcript, "").unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+        move_to(&mut s, to).unwrap();
+        relaunch(&mut s);
+        assert!(!s.host.alive("pane"), "{case}: stopped, to start again");
+        assert_eq!(s.state.agents["eng"].account.as_deref(), to, "{case}");
+        assert_eq!(reports_saying(&s, "eng moves from"), 2, "{case}");
+        platform::kill(pid);
+    }
+}
+#[test]
+fn a_move_changed_before_it_started_falls_back_to_the_account_the_cook_runs_on() {
+    let (_home, mut s, pid) = movable(Some("old"), || Err(anyhow::anyhow!("logged out")));
+    move_to(&mut s, Some("new")).unwrap();
+    move_to(&mut s, None).unwrap();
     relaunch(&mut s);
     let a = &s.state.agents["eng"];
-    assert!(a.blocked.is_some(), "the failed relaunch blocks the cook");
+    assert!(a.blocked.is_some());
+    assert_eq!(a.account.as_deref(), Some("old"));
+    platform::kill(pid);
+}
+/// A Claude from before the delivery mod still takes no tickets when its move fails.
+#[test]
+fn a_failed_move_of_a_cook_without_the_mod_also_says_how_to_load_it() {
+    let (_home, mut s, pid) = movable(Some("old"), || Err(anyhow::anyhow!("logged out")));
+    fs::remove_dir_all(s.home.join("agents/main-session/mailbox")).unwrap();
+    // The first failure makes its mailbox, but the mod still hasn't loaded.
+    for _attempt in 0..2 {
+        move_to(&mut s, None).unwrap();
+        relaunch(&mut s);
+        let reason = &s.state.agents["eng"].blocked.as_ref().unwrap().reason;
+        assert!(reason.contains("could not be moved"), "{reason}");
+        assert!(reason.contains("/reload-plugins"), "{reason}");
+    }
+    platform::kill(pid);
+}
+/// It was told twice: once as a move, and on the next tick as a restart on the delivery mod.
+#[test]
+fn a_failed_move_of_a_cook_without_the_mod_or_its_folder_is_told_once() {
+    let (_home, mut s, pid) = movable(Some("old"), || Ok(()));
+    fs::remove_dir_all(s.home.join("agents/main-session/mailbox")).unwrap();
+    move_to(&mut s, None).unwrap();
+    fs::remove_dir(&s.state.agents["eng"].cwd).unwrap();
+    for _tick in 0..3 {
+        relaunch(&mut s);
+    }
+    let reason = &s.state.agents["eng"].blocked.as_ref().unwrap().reason;
+    assert!(reason.contains("could not be moved"), "{reason}");
+    assert_eq!(reports_saying(&s, "no longer exists"), 1);
+    platform::kill(pid);
+}
+/// Release ends the pause, which would send its next ticket to the account that is out of allowance.
+#[test]
+fn a_failed_move_of_a_cook_paused_on_a_limit_does_not_advise_release() {
+    let (_home, mut s, pid) = movable(Some("old"), || Err(anyhow::anyhow!("logged out")));
+    s.state.agents.get_mut("eng").unwrap().paused = Some("limit".into());
+    move_to(&mut s, None).unwrap();
+    relaunch(&mut s);
+    let a = &s.state.agents["eng"];
+    let reason = &a.blocked.as_ref().unwrap().reason;
+    assert!(
+        a.paused.is_some() && !reason.contains("release"),
+        "{reason}"
+    );
+    assert!(reason.contains("run kitchen move again"), "{reason}");
+    platform::kill(pid);
+}
+/// An older build saved no account to go back to, so the message must not name one.
+#[test]
+fn a_failed_move_saved_by_an_older_build_does_not_claim_to_know_the_account() {
+    let (_home, mut s, pid) = movable(Some("old"), || Err(anyhow::anyhow!("logged out")));
+    move_to(&mut s, None).unwrap();
+    s.state.agents.get_mut("eng").unwrap().moving_from = None;
+    // Then the same move again, and another: what it left behind still names no account it runs on.
+    for next in [None, Some(None), Some(Some("new"))] {
+        if let Some(to) = next {
+            let told = move_to(&mut s, to).unwrap();
+            let told = told["message"].as_str().unwrap();
+            assert!(told.starts_with("eng moves to "), "{told}");
+        }
+        if next == Some(Some("new")) {
+            let transcript = s.state.agents["eng"].transcript.clone().unwrap();
+            fs::remove_file(transcript).unwrap();
+        }
+        relaunch(&mut s);
+        let a = &s.state.agents["eng"];
+        let reason = &a.blocked.as_ref().unwrap().reason;
+        assert!(reason.contains("the account it had before"), "{reason}");
+        assert!(!a.moving && a.moving_from.is_none());
+        assert!(a.carry, "the next resume must still copy the conversation");
+    }
+    platform::kill(pid);
+}
+/// The old Claude takes seconds to exit, and would claim a ticket posted to it meanwhile.
+#[test]
+fn a_move_tried_again_posts_no_waiting_ticket_to_the_claude_it_stops() {
+    let (_home, mut s, pid) = movable(Some("old"), || Err(anyhow::anyhow!("logged out")));
+    s.state.agents.get_mut("eng").unwrap().ready = true;
+    s.state.tickets[0].status = "queued".into();
+    move_to(&mut s, None).unwrap();
+    relaunch(&mut s);
+    assert_eq!(blocked_id(&s), Some("startup"));
+    s.login = || Ok(());
+    move_to(&mut s, None).unwrap();
+    while s.host.alive("pane") {
+        s.tick().unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    s.tick().unwrap();
+    assert!(s.relaunch.is_some(), "waits for its old Claude");
+    assert_eq!(s.state.tickets[0].status, "queued");
+    assert!(!s.home.join("agents/main-session/mailbox/t1.json").exists());
+    platform::kill(pid);
+}
+/// Once the old Claude is stopped the cook starts next on the account the move chose, so it stays
+/// named and the conversation still has to be copied there.
+#[test]
+fn a_move_that_fails_after_the_stop_keeps_the_new_account_and_still_owes_the_copy() {
+    let (_home, mut s, pid) = movable(None, || Ok(()));
+    move_to(&mut s, Some("new")).unwrap();
+    relaunch(&mut s);
+    let waiting = s.relaunch.as_mut().expect("waits for its old Claude");
+    waiting.since -= Duration::from_secs(13);
+    relaunch(&mut s);
+    let a = &s.state.agents["eng"];
+    assert_eq!(a.account.as_deref(), Some("new"));
     assert!(!a.moving, "a failed move is not retried");
+    assert!(a.moving_from.is_none());
+    assert!(a.carry, "the next resume must still copy the conversation");
+    let reason = &a.blocked.as_ref().unwrap().reason;
+    assert!(reason.contains("move to new failed"), "{reason}");
+    assert!(reason.contains("kitchen open --resume"), "{reason}");
+    assert!(!reason.contains("delivery mod"), "{reason}");
+    // With no session left to move, the same move again would only wait for good.
+    let again = move_to(&mut s, Some("new")).unwrap_err().to_string();
+    assert!(again.contains("already"), "{again}");
+    platform::kill(pid);
+}
+/// The next supervisor finds the cook stopped, and what it can't finish is still told as a move.
+#[test]
+fn a_move_cut_short_by_a_new_supervisor_that_then_fails_is_told_as_a_failed_move() {
+    let (_home, mut s, pid) = movable(Some("old"), || Ok(()));
+    move_to(&mut s, None).unwrap();
+    relaunch(&mut s);
+    let a = &s.state.agents["eng"];
+    assert!(a.restarting && a.moving, "stopped, to start again");
+    // Only what is saved outlives the supervisor.
+    s.relaunch = None;
+    s.state = load(&s.home).unwrap();
+    relaunch(&mut s);
+    let waiting = s.relaunch.as_mut().expect("takes the restart up again");
+    waiting.since -= Duration::from_secs(13);
+    relaunch(&mut s);
+    let a = &s.state.agents["eng"];
+    let reason = &a.blocked.as_ref().unwrap().reason;
+    assert!(reason.contains("move to your own login failed"), "{reason}");
+    assert!(!a.moving && !a.restarting && a.moving_from.is_none());
+    assert_eq!(a.account, None);
     assert!(a.carry, "the next resume must still copy the conversation");
     platform::kill(pid);
 }
