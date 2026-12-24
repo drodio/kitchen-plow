@@ -350,7 +350,9 @@ pub enum Lifecycle<'a> {
         prompt: Option<&'a str>,
         text: String,
     },
+    /// Claude waits on a permission prompt. `again` is its reminder of one it already raised.
     Blocked {
+        again: bool,
         prompt: &'a str,
         text: String,
     },

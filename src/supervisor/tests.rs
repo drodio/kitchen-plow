@@ -1023,15 +1023,16 @@ fn a_block_stays_through_tool_and_idle_hooks_until_the_turn_ends() {
     }
     s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"PermissionRequest","prompt_id":"p1"}}), "test-event");
     s.tick().unwrap();
-    assert_eq!(s.state.reports.len(), 1);
+    assert_eq!(s.state.reports.len(), 2, "each prompt is reported");
     s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"Stop","prompt_id":"p1","last_assistant_message":"finished"}}), "test-event");
     assert!(s.state.agents["eng"].blocked.is_none());
 }
 #[test]
-fn successive_codex_approvals_in_one_turn_file_one_report() {
+fn each_codex_approval_in_a_turn_is_reported_once() {
     let (_home, mut s) = active();
     s.state.agents.get_mut("eng").unwrap().backend = Backend::Codex;
-    for id in ["0", "1"] {
+    // The last is request 1 sent again, as after kitchen reconnects.
+    for id in ["0", "1", "1"] {
         s.event(
             "eng",
             Lifecycle::Approval {
@@ -1040,8 +1041,8 @@ fn successive_codex_approvals_in_one_turn_file_one_report() {
             },
         );
     }
-    assert_eq!(s.state.reports.len(), 1);
-    assert_eq!(s.state.reports[0].outcome, "blocked");
+    assert_eq!(s.state.reports.len(), 2);
+    assert!(s.state.reports.iter().all(|r| r.outcome == "blocked"));
     let turn = json!({"id":"p1","status":"completed","items":[{"type":"agentMessage","phase":"final_answer","text":"done"}]});
     s.event("eng", codex::finished(&turn).unwrap());
     assert!(s.state.agents["eng"].blocked.is_none());
@@ -2379,6 +2380,10 @@ fn time_behind_a_dialog_does_not_count_as_a_stall_or_a_lost_claim() {
 fn ask_permission(s: &mut Supervisor) {
     s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"PermissionRequest","prompt_id":"p1","message":"Bash"}}), "permission");
 }
+/// Claude's reminder, some seconds into a prompt, that it still waits.
+fn remind_permission(s: &mut Supervisor) {
+    s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"Notification","notification_type":"permission_prompt","prompt_id":"p1","message":"Bash"}}), "reminder");
+}
 fn blocked_id(s: &Supervisor) -> Option<&str> {
     let blocked = s.state.agents["eng"].blocked.as_ref();
     blocked.map(|b| b.id.as_str())
@@ -2421,7 +2426,7 @@ fn a_permission_prompt_during_a_dialog_is_reported_and_shows_once_the_dialog_clo
     s.tick().unwrap();
     // Claude raises a hook and a notification for the one prompt.
     ask_permission(&mut s);
-    ask_permission(&mut s);
+    remind_permission(&mut s);
     s.tick().unwrap();
     assert_eq!(blocked_id(&s), Some("dialog"));
     assert_eq!(s.state.reports.len(), 2);
@@ -2430,6 +2435,29 @@ fn a_permission_prompt_during_a_dialog_is_reported_and_shows_once_the_dialog_clo
     s.tick().unwrap();
     assert_eq!(blocked_id(&s), Some("p1"));
     assert_eq!(s.state.reports.len(), 2);
+}
+/// Kitchen isn't told when a prompt is answered, so the first one's block hid every later prompt of
+/// the turn: the cook waited on it, and whoever answered the first took the cook to be working.
+#[test]
+fn each_permission_prompt_of_a_turn_is_reported_and_its_reminder_is_not() {
+    for dialog in [false, true] {
+        let (_home, mut s) = active();
+        let mailbox = s.home.join("agents/main-session/mailbox");
+        fs::create_dir_all(&mailbox).unwrap();
+        if dialog {
+            fs::write(mailbox.join("dialog"), "1000").unwrap();
+            s.tick().unwrap();
+        }
+        for asked in 1..=2 {
+            ask_permission(&mut s);
+            remind_permission(&mut s);
+            s.tick().unwrap();
+            let told = reports_saying(&s, "needs approval");
+            assert_eq!(told, asked, "behind a dialog: {dialog}");
+        }
+        let shown = if dialog { "dialog" } else { "p1" };
+        assert_eq!(blocked_id(&s), Some(shown));
+    }
 }
 /// A prompt the turn has outlived must not come back with the dialog's close.
 #[test]
@@ -2670,6 +2698,74 @@ fn a_cook_kitchen_is_restarting_is_not_reported_as_exited() {
     assert!(mailbox.exists());
     platform::kill(pid);
 }
+/// With nothing queued, a cook whose new Claude quit at once (a bad login, say) was missing from every
+/// report, and whoever restarted or moved it took it to be back.
+#[test]
+fn a_cook_that_exits_before_it_checks_in_is_reported_once() {
+    let (_home, mut s) = active();
+    let mailbox = idle_with_queued_ticket(&mut s);
+    fs::remove_file(mailbox.join("ready")).unwrap();
+    s.state.tickets.clear();
+    let mut claude = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let process = platform::Process::capture(claude.id()).unwrap();
+    let a = s.state.agents.get_mut("eng").unwrap();
+    a.handle = Handle::Terminal(process);
+    (a.ready, a.startup_deadline) = (false, Some(crate::pause::now() + 30));
+    s.last_liveness = None;
+    s.tick().unwrap();
+    assert_eq!(s.state.reports.len(), 0);
+    claude.kill().unwrap();
+    claude.wait().unwrap();
+    for _check in 0..3 {
+        s.last_liveness = None;
+        s.tick().unwrap();
+    }
+    assert_eq!(reports_saying(&s, "kitchen open --resume restarts it"), 1);
+    assert_eq!(s.state.reports.len(), 1);
+}
+/// Kitchen stopped the cook itself, and only the supervisor that did so knew to start it again: one
+/// that took over in between, as an update has it do, left the cook down with nobody told.
+#[test]
+fn a_restart_cut_short_by_a_new_supervisor_is_finished_or_reported() {
+    for resumable in [true, false] {
+        let (home, mut s, pid) = slow_relaunch(|| Ok(()));
+        let mailbox = s.home.join("agents/main-session/mailbox");
+        fs::create_dir_all(&mailbox).unwrap();
+        fs::write(mailbox.join("ready"), "").unwrap();
+        s.state.tickets.clear();
+        let a = s.state.agents.get_mut("eng").unwrap();
+        (a.moving, a.ready) = (true, true);
+        a.paused = Some("the old account's limit".into());
+        relaunch(&mut s);
+        assert!(s.relaunch.as_ref().is_some_and(|r| r.login.is_none()));
+        platform::kill(pid);
+        drop(s);
+        let none = std::process::Command::new("true").spawn().unwrap();
+        let mut s = Supervisor::new(home.path().into(), Box::new(SlowExit(none, false))).unwrap();
+        // Without kitchen's launch files the new Claude can't start.
+        if resumable {
+            claude::install(&s.home, &std::env::current_exe().unwrap()).unwrap();
+        }
+        let started = std::time::Instant::now();
+        while s.state.agents["eng"].restarting && started.elapsed() < Duration::from_secs(20) {
+            s.last_liveness = None;
+            s.tick().unwrap();
+        }
+        let a = &s.state.agents["eng"];
+        assert_eq!(reports_saying(&s, "Claude exited"), 0);
+        if resumable {
+            assert_ne!(a.execution, "main-session", "{:?}", a.blocked);
+            assert!(a.blocked.is_none() && a.paused.is_none() && !a.moving);
+            assert_eq!(s.state.reports.len(), 0);
+        } else {
+            assert_eq!(blocked_id(&s), Some("startup"));
+            assert_eq!(s.state.reports.len(), 1);
+        }
+    }
+}
 /// Behind a failed restart a dialog waits its turn, since the failure is what someone must act on;
 /// it is reported once that is dealt with.
 #[test]
@@ -2709,9 +2805,8 @@ fn a_permission_prompt_takes_over_from_any_other_block_and_that_returns_after_th
         }
         s.tick().unwrap();
         assert_eq!(blocked_kind(&mut s), before);
-        for _hook_and_notification in 0..2 {
-            typed(&mut s, "PermissionRequest");
-        }
+        typed(&mut s, "PermissionRequest");
+        s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"Notification","notification_type":"permission_prompt","prompt_id":"typed"}}), "reminder");
         s.tick().unwrap();
         assert_eq!(blocked_kind(&mut s), "approval", "{before}");
         assert_eq!(reports_saying(&s, "needs approval"), 1, "{before}");
