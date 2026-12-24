@@ -1584,11 +1584,15 @@ fn slow_relaunch(login: fn() -> Result<()>) -> (TestHome, Supervisor, u32) {
     let (home, mut s) = active();
     s.login = login;
     // A Claude that a stop's SIGTERM doesn't end.
-    let ignoring = r#"$SIG{TERM} = "IGNORE"; sleep 30"#;
-    let claude = std::process::Command::new("perl")
+    let ignoring = r#"$SIG{TERM} = "IGNORE"; $| = 1; print "ready\n"; sleep 30"#;
+    let mut claude = std::process::Command::new("perl")
         .args(["-e", ignoring])
+        .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    // Until it says so, a SIGTERM would still end it.
+    let mut ready = [0; 6];
+    std::io::Read::read_exact(claude.stdout.as_mut().unwrap(), &mut ready).unwrap();
     let pid = claude.id();
     s.host = Box::new(SlowExit(claude, false));
     fs::remove_dir_all(home.path().join("agents/main-session/mailbox")).unwrap();
