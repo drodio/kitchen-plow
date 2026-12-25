@@ -16,8 +16,9 @@ import type { Register } from 'claude-code'
 // that failed, hung or landed late is put right.
 // Every RECORD_EVERY seconds <box>/tick says what the claiming timer is doing, for kitchen's report
 // of a ticket nobody took: an old record means the timer (or its writes) stopped, a fresh one names
-// the step a check is held at. It opens with the time it was taken, since a write given up on can
-// still land, over a newer record: the file's own time would then make it look fresh.
+// the step a check is held at, or why the last check failed. It opens with the time it was taken,
+// since a write given up on can still land, over a newer record: the file's own time would then make
+// it look fresh.
 const RECORD_EVERY = 10
 const SUBMIT_TIMEOUT_MS = 60_000
 // Each listing, claim, touch and marker call gets STEP_TIMEOUT_MS. A call that never answers (seen
@@ -57,6 +58,9 @@ export const register: Register = on => {
     box = `${home}/agents/${execution}/mailbox`
     // Read once a load: after that the file trails `stopped` by up to a second.
     if (!polling && (await $.fs.exists(`${box}/stopped`))) stopped = true
+    // A program starts in the session's folder unless told otherwise, and can't once an agent deleted
+    // that folder. The mailbox is there for as long as the session is.
+    const run = (argv: string[]) => $.process.run(argv, { cwd: box })
     const { version } = await $.session.version()
     await $.fs.write(`${box}/ready`, version)
     const deliver = async (key: string, at: (step: string) => void) => {
@@ -113,7 +117,7 @@ export const register: Register = on => {
           if (open() && opened && !marked) {
             // Written aside, then moved into place: a write isn't atomic, and kitchen polls the file.
             await within(`marking a ${hold}`, $.fs.write(`${file}.new`, opened))
-            const placed = await within(`placing a ${hold} marker`, $.process.run(['/bin/mv', `${file}.new`, file]))
+            const placed = await within(`placing a ${hold} marker`, run(['/bin/mv', `${file}.new`, file]))
             if (placed.exitCode !== 0) throw new Error(`kitchen delivery: placing a ${hold} marker failed: ${placed.stderr}`)
           } else if (!open() && marked) await within(`clearing a ${hold} marker`, $.fs.remove(file))
           unmarked = ''
@@ -134,6 +138,7 @@ export const register: Register = on => {
     let running = false
     let shown = ''
     let step = ''
+    let failed = ''
     let held = 0
     let fired = 0
     let recording = false
@@ -144,7 +149,14 @@ export const register: Register = on => {
       try {
         const taken = await within('reading the clock', Promise.resolve($.clock.now()))
         // A check that began this second is an ordinary one, not held up.
-        const doing = running && held > 0 ? `a check has run for about ${held} s, at: ${step}` : stopped || dialog ? 'holding tickets for a Stop or a dialog' : 'no check is held up'
+        const doing =
+          running && held > 0
+            ? `a check has run for about ${held} s, at: ${step}`
+            : stopped || dialog
+              ? 'holding tickets for a Stop or a dialog'
+              : failed
+                ? `the last check failed at: ${failed}`
+                : 'no check is held up'
         await within('recording the last check', $.fs.write(`${box}/tick`, `${taken} ${doing}`))
       } catch {}
       recording = false
@@ -154,6 +166,7 @@ export const register: Register = on => {
       if (++fired % RECORD_EVERY === 0) void record()
       if (running || stopped || dialog) return
       running = true
+      let failure = ''
       try {
         step = 'listing the mailbox'
         const names = new Set((await within('listing the mailbox', $.fs.list(box))).map(f => f.name))
@@ -162,7 +175,7 @@ export const register: Register = on => {
           if (stopped || dialog) break
           if (!name.endsWith('.json') || names.has(`${key}.claimed`) || names.has(`${key}.not_submitted`)) continue
           step = `claiming ${key}`
-          const claim = await within('claiming a delivery', $.process.run(['/bin/mv', `${box}/${name}`, `${box}/${key}.claimed`])).catch(
+          const claim = await within('claiming a delivery', run(['/bin/mv', `${box}/${name}`, `${box}/${key}.claimed`])).catch(
             async (error: unknown) => {
               // A claim that failed outright didn't land, so the next tick tries it again.
               if (error instanceof NoAnswer) {
@@ -172,9 +185,12 @@ export const register: Register = on => {
               throw error
             },
           )
-          if (claim.exitCode !== 0) continue
+          if (claim.exitCode !== 0) {
+            failure = `${step}: ${claim.stderr}`
+            continue
+          }
           step = `marking the claim of ${key}`
-          await within('marking a claim', $.process.run(['/usr/bin/touch', `${box}/${key}.claimed`])).catch(() => {})
+          await within('marking a claim', run(['/usr/bin/touch', `${box}/${key}.claimed`])).catch(() => {})
           // A delivery no longer waited for must not rename a later check's step.
           let waiting = true
           await Promise.race([deliver(key, doing => waiting && (step = doing)), $.clock.sleep(SUBMIT_TIMEOUT_MS)])
@@ -182,6 +198,7 @@ export const register: Register = on => {
         }
         shown = ''
       } catch (error) {
+        failure = `${step}: ${String(error)}`
         // Shown once per problem, not once a second while it lasts; the next tick tries again.
         if (String(error) !== shown) {
           shown = String(error)
@@ -191,6 +208,8 @@ export const register: Register = on => {
             .catch(() => {})
         }
       } finally {
+        // One line of the report.
+        failed = failure.replace(/\s+/g, ' ').trim()
         running = false
       }
     })
