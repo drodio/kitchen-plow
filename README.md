@@ -320,7 +320,9 @@ configuration folder and relaunches it there with `--resume`; a cook paused on a
 Without `--account` the cook moves back to your own login. If the move fails before kitchen stops the cook, the cook
 stays on the account it runs on, `kitchen status` says why, and you can run the same move again. If an account
 launcher sets its own `CLAUDE_CONFIG_DIR`, set the account's `config_dir` in global `kitchen.json` to that same
-existing absolute path so Kitchen can put the conversation where Claude resumes it. Codex cooks can't move; clock one out and hire it again.
+existing absolute path so Kitchen can put the conversation where Claude resumes it. Before it stops a running agent,
+with or without `--cutover`, Kitchen runs the launcher once with a command that prints that folder. If the two differ,
+or the launcher can't start the command within 30 seconds, the move is refused and the agent keeps running. Codex cooks can't move; clock one out and hire it again.
 
 `kitchen move --cutover --account work -- sous` changes the sous account immediately, interrupting its current turn.
 Kitchen resumes the saved conversation and asks the sous to continue the interrupted work from it. Tickets waiting to

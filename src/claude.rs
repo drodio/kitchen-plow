@@ -388,35 +388,87 @@ pub fn check_login() -> Result<()> {
 }
 /// Runs `claude auth status`, killing it if it hasn't finished within `timeout`.
 fn login_status(mut command: Command, timeout: std::time::Duration) -> Result<()> {
+    let run = output_within(command.args(["auth", "status"]), timeout).with_context(|| {
+        let path = env::var("PATH").unwrap_or_default();
+        format!("Claude Code not found in PATH {path}; install it or add its directory to PATH")
+    })?;
+    let Some((status, stdout)) = run else {
+        bail!("claude auth status didn't finish in time");
+    };
+    let v: Value = serde_json::from_slice(&stdout)
+        .context("cannot read Claude login status; check claude auth status")?;
+    if !status.success() || v["loggedIn"] != true {
+        bail!("Claude is not logged in; sign in before opening a kitchen");
+    }
+    Ok(())
+}
+/// Runs `command` for its exit status and output, or kills it with what it started and returns
+/// None if it hasn't finished within `timeout`.
+fn output_within(
+    command: &mut Command,
+    timeout: std::time::Duration,
+) -> Result<Option<(std::process::ExitStatus, Vec<u8>)>> {
     use std::io::Seek;
     let deadline = std::time::Instant::now() + timeout;
     // A file, not a pipe: a descendant that keeps its output open can't hold up the read.
     let mut output = tempfile::tempfile()?;
-    let mut child = (command.args(["auth", "status"]))
-        .stdout(output.try_clone()?)
-        .spawn()
-        .with_context(|| {
-            let path = env::var("PATH").unwrap_or_default();
-            format!("Claude Code not found in PATH {path}; install it or add its directory to PATH")
-        })?;
+    use std::os::unix::process::CommandExt;
+    let mut child = (command.stdout(output.try_clone()?).process_group(0)).spawn()?;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            child.wait()?;
-            bail!("claude auth status didn't finish in time");
+            platform::kill_group(&mut child)?;
+            return Ok(None);
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     let mut stdout = Vec::new();
     output.rewind()?;
     output.read_to_end(&mut stdout)?;
-    let v: Value = serde_json::from_slice(&stdout)
-        .context("cannot read Claude login status; check claude auth status")?;
-    if !status.success() || v["loggedIn"] != true {
-        bail!("Claude is not logged in; sign in before opening a kitchen");
+    Ok(Some((status, stdout)))
+}
+/// Checks that Claude started through `account`'s launcher reads the config folder a move copies
+/// the conversation to. Only the launcher knows which folder it sets, so it is run as for Claude,
+/// with a command that prints that folder in Claude's place.
+pub fn check_account_config(home: &Path, agent: &crate::state::Agent, account: &str) -> Result<()> {
+    const FOLDER: &str = "kitchen reads config folder ";
+    let file = crate::kitchen_json::read(home)?;
+    let mut probe = Launch {
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            r#"printf '\n%s%s\n' "$0" "${CLAUDE_CONFIG_DIR-$HOME/.claude}""#.into(),
+            FOLDER.into(),
+        ],
+        env: crate::session::environment(home, &agent.name, &agent.execution)?,
+        unset: Vec::new(),
+        cwd: agent.cwd.clone(),
+    };
+    let copied_to = through_account(&mut probe, &file, home, account)?;
+    let mut command = probe.command();
+    // A launcher handles credentials, so nothing it says is logged or reported.
+    (command.stdin(std::process::Stdio::null())).stderr(std::process::Stdio::null());
+    let run = output_within(&mut command, std::time::Duration::from_secs(30))?;
+    let Some((status, stdout)) = run else {
+        bail!("the launcher of account {account} in kitchen.json didn't start a command in time");
+    };
+    let stdout = String::from_utf8_lossy(&stdout);
+    let read = (stdout.lines().next_back())
+        .and_then(|line| line.strip_prefix(FOLDER))
+        .filter(|read| status.success() && !read.is_empty());
+    let Some(read) = read else {
+        bail!(
+            "the launcher of account {account} in kitchen.json didn't run the command it was given with a config folder set ({status})"
+        );
+    };
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    if real(Path::new(read)) != real(&copied_to) {
+        bail!(
+            "its launcher has Claude read the config folder {read}, but the conversation would be copied to {}. Set config_dir to {read} for account {account} in the global kitchen.json",
+            copied_to.display()
+        );
     }
     Ok(())
 }
@@ -532,27 +584,38 @@ pub fn launch(home: &Path, agent: &crate::state::Agent, resume: Option<&str>) ->
             launch.args.extend([flag.into(), value.clone()]);
         }
     }
-    // The account's launcher chooses the login, then execs Claude's command line. The supervisor's
-    // own login must not reach it: Claude would prefer an inherited token over the account's.
     if let Some(account) = &agent.account {
-        let launcher = file.launcher(account)?;
-        launch.unset = ACCOUNT_VARS.iter().map(|v| v.to_string()).collect();
-        // Without a config folder Claude would read ~/.claude, the default account's settings and
-        // credentials; this one is the account's own unless its launcher names another.
-        let config = file.account_config_dir(home, account)?;
-        launch
-            .env
-            .insert("CLAUDE_CONFIG_DIR".into(), config.display().to_string());
-        let claude = std::mem::replace(&mut launch.program, launcher[0].clone());
-        let args = std::mem::take(&mut launch.args);
-        launch.args = launcher[1..]
-            .iter()
-            .cloned()
-            .chain([claude])
-            .chain(args)
-            .collect();
+        through_account(&mut launch, &file, home, account)?;
     }
     Ok(launch)
+}
+/// Starts `launch` through `account`'s launcher, which chooses the login, then execs the command
+/// line it is given. Returns the config folder the launcher is handed.
+fn through_account(
+    launch: &mut Launch,
+    file: &crate::kitchen_json::File,
+    home: &Path,
+    account: &str,
+) -> Result<PathBuf> {
+    let launcher = file.launcher(account)?;
+    // The supervisor's own login must not reach the launcher: Claude would prefer an inherited
+    // token over the account's.
+    launch.unset = ACCOUNT_VARS.iter().map(|v| v.to_string()).collect();
+    // Without a config folder Claude would read ~/.claude, the default account's settings and
+    // credentials; this one is the account's own unless its launcher names another.
+    let config = file.account_config_dir(home, account)?;
+    launch
+        .env
+        .insert("CLAUDE_CONFIG_DIR".into(), config.display().to_string());
+    let program = std::mem::replace(&mut launch.program, launcher[0].clone());
+    let args = std::mem::take(&mut launch.args);
+    launch.args = launcher[1..]
+        .iter()
+        .cloned()
+        .chain([program])
+        .chain(args)
+        .collect();
+    Ok(config)
 }
 
 /// The variables that choose which Claude login, endpoint or configuration a cook runs with.
@@ -1148,6 +1211,15 @@ mod tests {
             !run("exec sleep 60", "didn't finish"),
             "claude auth status still runs"
         );
+        run("sleep 60 & echo $! > \"$0.child\"; wait", "didn't finish");
+        let child = fs::read_to_string(dir.path().join("claude.child")).unwrap();
+        let child = child.trim().parse().unwrap();
+        // Orphaned, it still counts as alive until init reaps it.
+        let killed = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            !platform::alive(child)
+        });
+        assert!(killed, "what it started still runs");
     }
 
     #[test]

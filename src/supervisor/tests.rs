@@ -3240,6 +3240,95 @@ fn a_move_that_fails_before_the_stop_leaves_the_cook_on_its_account_and_can_be_t
         platform::kill(pid);
     }
 }
+/// Only a launcher that has Claude read the folder the conversation is copied to may stop the cook.
+#[test]
+fn a_move_runs_its_launcher_before_the_stop_and_goes_on_only_with_a_matching_config_folder() {
+    let sh = |script: &str| json!(["/bin/sh", "-c", script, "sh"]);
+    let refusals = [
+        (sh("exit 3"), "didn't run the command it was given"),
+        (
+            json!(["/no/such/launcher"]),
+            "didn't run the command it was given",
+        ),
+        (
+            sh("unset CLAUDE_CONFIG_DIR; exec \"$@\""),
+            "Set config_dir to ",
+        ),
+        (
+            sh("CLAUDE_CONFIG_DIR= exec \"$@\""),
+            "didn't run the command it was given",
+        ),
+        // What it prints may be a credential, so it is never taken for the folder.
+        (sh("echo sk-secret"), "didn't run the command it was given"),
+        (sh("echo signed in; exec \"$@\""), ""),
+    ];
+    for (launcher, refusal) in refusals {
+        let (home, mut s, pid) = movable(None, || Ok(()));
+        let accounts = json!({"accounts": {"new": {"launcher": launcher}}});
+        fs::write(home.root.path().join("kitchen.json"), accounts.to_string()).unwrap();
+        move_to(&mut s, Some("new")).unwrap();
+        relaunch(&mut s);
+        let a = &s.state.agents["eng"];
+        if refusal.is_empty() {
+            assert!(a.blocked.is_none(), "{launcher}: {:?}", a.blocked);
+            assert!(!s.host.alive("pane"), "{launcher}: stopped, to start again");
+        } else {
+            assert_eq!(a.account, None, "{launcher}");
+            let reason = &a.blocked.as_ref().unwrap().reason;
+            assert!(
+                reason.contains(refusal) && reason.contains("It still runs on your own login"),
+                "{reason}"
+            );
+            assert!(!reason.contains("sk-secret"), "{reason}");
+            assert!(s.host.alive("pane"), "{launcher}: not stopped");
+        }
+        platform::kill(pid);
+    }
+}
+/// The first account's check let the cook be stopped for the second, which nothing had checked.
+#[test]
+fn a_move_changed_while_its_account_is_checked_goes_by_the_account_it_ends_on() {
+    // None is a relaunch on the delivery mod that was already under way when the move was made.
+    for (first, last, moves) in [
+        (Some("new"), "bad", false),
+        (None, "bad", false),
+        (Some("bad"), "new", true),
+    ] {
+        let case = format!("{first:?} then {last}");
+        let (home, mut s, pid) = movable(None, || Ok(()));
+        let accounts = json!({"accounts": {
+            "new": {"launcher": ["/usr/bin/env"]},
+            "bad": {"launcher": ["/usr/bin/env", "CLAUDE_CONFIG_DIR=/tmp"]},
+        }});
+        fs::write(home.root.path().join("kitchen.json"), accounts.to_string()).unwrap();
+        if first.is_some() {
+            move_to(&mut s, first).unwrap();
+        } else {
+            fs::remove_dir_all(s.home.join("agents/main-session/mailbox")).unwrap();
+        }
+        s.relaunch_without_mod().unwrap();
+        assert!(
+            s.relaunch.as_ref().is_some_and(|r| r.login.is_some()),
+            "{case}"
+        );
+        move_to(&mut s, Some(last)).unwrap();
+        // The check under way, then the one for the account it ends on.
+        relaunch(&mut s);
+        relaunch(&mut s);
+        let a = &s.state.agents["eng"];
+        if moves {
+            assert!(a.blocked.is_none(), "{case}: {:?}", a.blocked);
+            assert_eq!(a.account.as_deref(), Some(last), "{case}");
+            assert!(!s.host.alive("pane"), "{case}: stopped, to start again");
+        } else {
+            let reason = &a.blocked.as_ref().expect(&case).reason;
+            assert!(reason.contains("Set config_dir to /tmp"), "{reason}");
+            assert_eq!(a.account, None, "{case}");
+            assert!(s.host.alive("pane"), "{case}: not stopped");
+        }
+        platform::kill(pid);
+    }
+}
 #[test]
 fn a_move_changed_before_it_started_falls_back_to_the_account_the_cook_runs_on() {
     let (_home, mut s, pid) = movable(Some("old"), || Err(anyhow::anyhow!("logged out")));

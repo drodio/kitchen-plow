@@ -1069,6 +1069,80 @@ fn a_moved_cook_resumes_its_conversation_through_the_new_accounts_launcher() {
     assert_eq!(history[0]["execution"], first);
 }
 
+/// Claude looked for the conversation in the launcher's folder, found none and exited, after the
+/// move had already stopped the agent.
+#[test]
+fn a_move_whose_launcher_reads_another_config_folder_stops_nothing_and_names_the_setting() {
+    let k = Kitchen::new();
+    let folder = |name: &str| {
+        let path = fs::canonicalize(k.home.path()).unwrap().join(name);
+        fs::create_dir(&path).unwrap();
+        path
+    };
+    let (read, other) = (folder("read-by-claude"), folder("other"));
+    let accounts = |config_dir: Option<&Path>| {
+        let set = format!("CLAUDE_CONFIG_DIR={}", read.display());
+        let mut work = json!({"launcher": ["/usr/bin/env", set]});
+        if let Some(dir) = config_dir {
+            work["config_dir"] = json!(dir);
+        }
+        write_global(&k, json!({"accounts": {"work": work}}).to_string());
+    };
+    accounts(None);
+    k.open();
+    k.call(&["hire", "eng"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "sous")["ready"] == true);
+    for name in ["eng", "sous"] {
+        fs::write(agent(&ready, name)["transcript"].as_str().unwrap(), "{}\n").unwrap();
+    }
+    let moves: [(&str, &[&str]); 2] = [
+        ("eng", &["move", "eng", "--account", "work"]),
+        (
+            "sous",
+            &["move", "--cutover", "--account", "work", "--", "sous"],
+        ),
+    ];
+    let says = format!("Set config_dir to {}", read.display());
+    for (attempt, config_dir) in [None, Some(other.as_path())].into_iter().enumerate() {
+        accounts(config_dir);
+        for (name, args) in moves {
+            k.call(args);
+            // Each refusal is told once.
+            let after = k.wait(|s| {
+                let told = s["reports"].as_array().unwrap().iter();
+                told.filter(|r| r["cook"] == name && r["text"].as_str().unwrap().contains(&says))
+                    .count()
+                    > attempt
+            });
+            let (was, is) = (agent(&ready, name), agent(&after, name));
+            assert_eq!(is["execution"], was["execution"], "{name} {config_dir:?}");
+            assert_eq!(is["handle"], was["handle"], "{name} {config_dir:?}");
+            assert!(is["account"].is_null(), "{name} {config_dir:?}");
+            let mut rows = after["agents"].as_array().unwrap().iter();
+            let row = rows.find(|a| a["agent"]["name"] == name).unwrap();
+            assert_eq!(row["alive"], true, "{name} {config_dir:?}");
+        }
+    }
+
+    // With the setting it asks for, both moves go through and Claude finds the conversation.
+    accounts(Some(&read));
+    for (name, args) in moves {
+        k.call(args);
+        let first = agent(&ready, name);
+        k.wait(|s| {
+            agent(s, name)["ready"] == true
+                && agent(s, name)["account"] == "work"
+                && agent(s, name)["execution"] != first["execution"]
+        });
+        let transcript = Path::new(first["transcript"].as_str().unwrap());
+        let copy = read
+            .join("projects")
+            .join(transcript.parent().unwrap().file_name().unwrap())
+            .join(transcript.file_name().unwrap());
+        assert_eq!(fs::read_to_string(copy).unwrap(), "{}\n", "{name}");
+    }
+}
+
 #[test]
 fn a_cook_moved_mid_turn_carries_the_rest_of_that_turn_to_the_new_account() {
     let k = Kitchen::new();

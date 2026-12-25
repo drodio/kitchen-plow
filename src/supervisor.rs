@@ -78,6 +78,8 @@ struct Relaunch {
     process: Option<platform::Process>,
     /// The login check, run on its own thread while the old session still runs.
     login: Option<std::thread::JoinHandle<Result<()>>>,
+    /// The account that check is for.
+    account: Option<String>,
     /// When the old session was stopped; it is resumed once its process has exited, which is
     /// forced after 10 seconds.
     since: std::time::Instant,
@@ -163,6 +165,10 @@ const LOAD_MOD: &str = "Once kitchen peek shows no dialog open in it, run /reloa
 /// An account as people read it; none is the user's own login.
 fn login_name(account: &Option<String>) -> &str {
     account.as_deref().unwrap_or("your own login")
+}
+/// The account an agent's next launch uses.
+fn target(a: &Agent) -> &Option<String> {
+    a.cutover.as_ref().map_or(&a.account, |p| &p.account)
 }
 fn restart_failed(name: &str, e: &anyhow::Error) -> String {
     format!(
@@ -444,6 +450,11 @@ impl Supervisor {
             // A prompt submitted during the check makes it busy; it is retried on a later tick.
             self.drain_events()?;
             let a = &self.state.agents[&r.name];
+            // A move made during the check may name an account it says nothing about; the next tick
+            // checks that one.
+            if *target(a) != r.account {
+                return Ok(());
+            }
             // A folder deleted during the check is blocked on the next tick, before anything stops.
             if !cutover && ready.is_ok() && (a.busy || a.released.is_some() || !a.cwd.is_dir()) {
                 return Ok(());
@@ -606,6 +617,7 @@ impl Supervisor {
                     execution: a.execution.clone(),
                     process: a.handle.process(&*self.host),
                     login: None,
+                    account: None,
                     since: std::time::Instant::now(),
                     name,
                 });
@@ -625,6 +637,7 @@ impl Supervisor {
                     execution,
                     process,
                     login: None,
+                    account: None,
                     since: std::time::Instant::now(),
                 });
                 return Ok(None);
@@ -670,21 +683,23 @@ impl Supervisor {
             }
             // What a relaunch needs is checked while the original still runs.
             let process = a.handle.process(&*self.host);
-            // The supervisor's own login says nothing about another account's; that launch is
-            // checked by starting it.
-            let account = cutover.map_or(&a.account, |p| &p.account);
-            let login: fn() -> Result<()> = if (a.moving || cutover.is_some()) && account.is_some()
-            {
-                || Ok(())
-            } else {
-                self.login
+            // The supervisor's own login says nothing about another account's; that login is
+            // checked by starting it, and only its config folder is checked here.
+            let account = target(a).clone();
+            let login = match &account {
+                Some(account) if a.moving || cutover.is_some() => {
+                    let (home, a, account) = (self.home.clone(), a.clone(), account.clone());
+                    std::thread::spawn(move || claude::check_account_config(&home, &a, &account))
+                }
+                _ => std::thread::spawn(self.login),
             };
             let execution = a.execution.clone();
             self.relaunch = Some(Relaunch {
                 name,
                 execution,
                 process,
-                login: Some(std::thread::spawn(login)),
+                login: Some(login),
+                account,
                 since: std::time::Instant::now(),
             });
             return Ok(None);
@@ -1116,7 +1131,7 @@ impl Supervisor {
             }
             return Ok(());
         };
-        let account = a.cutover.as_ref().map_or(&a.account, |p| &p.account);
+        let account = target(a);
         let config = match account {
             Some(account) => {
                 crate::kitchen_json::read(&self.home)?.account_config_dir(&self.home, account)?
