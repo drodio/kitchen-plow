@@ -11,7 +11,7 @@
 
 use anyhow::{Context, Result, bail};
 use minisign_verify::{PublicKey, Signature};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -152,8 +152,7 @@ pub fn run(root: &Path, restart_only: bool) -> Result<Value> {
     let exe = fs::canonicalize(std::env::current_exe()?)
         .context("cannot find this kitchen executable")?;
     if restart_only {
-        let (restarted, warnings) = restart_supervisors(root, &exe)?;
-        return Ok(json!({"restarted":restarted,"warnings":warnings}));
+        return Ok(serde_json::to_value(restart_supervisors(root, &exe)?)?);
     }
     if build()
         .and_then(|build| build.parse::<u64>().ok())
@@ -164,7 +163,7 @@ pub fn run(root: &Path, restart_only: bool) -> Result<Value> {
         );
     }
     let mut result = update(&Source::releases()?, &exe)?;
-    let (restarted, warnings) = if result["updated"] == true {
+    let pass = if result["updated"] == true {
         restart_from(root, &exe).with_context(|| {
             format!(
                 "kitchen updated from {} to {}, but kitchens may still run the old build; run {} update --restart-supervisors to restart every running kitchen. {}",
@@ -175,11 +174,15 @@ pub fn run(root: &Path, restart_only: bool) -> Result<Value> {
             )
         })?
     } else {
-        (Vec::new(), Vec::new())
+        Pass::default()
     };
-    result["restarted"] = json!(restarted);
-    if !warnings.is_empty() {
-        result["warnings"] = json!(warnings);
+    result["restarted"] = json!(pass.restarted);
+    result["finished"] = json!(pass.not_restarted.is_empty());
+    if !pass.not_restarted.is_empty() {
+        result["not_restarted"] = json!(pass.not_restarted);
+    }
+    if !pass.warnings.is_empty() {
+        result["warnings"] = json!(pass.warnings);
     }
     Ok(result)
 }
@@ -315,15 +318,20 @@ fn check_ins(home: &Path, name: &str, window: Duration) -> Vec<String> {
         .collect()
 }
 
+/// What restarting the supervisors came to, by kitchen name.
+#[derive(Default, Serialize, Deserialize)]
+struct Pass {
+    restarted: Vec<String>,
+    /// Kitchens still on the old build, or left stopped. An update with any isn't finished.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    not_restarted: Vec<String>,
+    warnings: Vec<String>,
+}
+
 /// Has the newly installed `exe` restart the supervisors, so it checks them in its own format,
 /// which this older build may not read.
-fn restart_from(root: &Path, exe: &Path) -> Result<(Vec<String>, Vec<String>)> {
-    #[derive(Deserialize)]
-    struct Pass {
-        restarted: Vec<String>,
-        warnings: Vec<String>,
-    }
-    let pass = Command::new(exe)
+fn restart_from(root: &Path, exe: &Path) -> Result<Pass> {
+    Command::new(exe)
         .args(["update", "--restart-supervisors"])
         .env("KITCHEN_HOME", root)
         .stdin(Stdio::null())
@@ -337,8 +345,7 @@ fn restart_from(root: &Path, exe: &Path) -> Result<(Vec<String>, Vec<String>)> {
             serde_json::from_slice::<Pass>(&out.stdout)
                 .with_context(|| format!("its answer is not valid: {}", stderr.trim()))
         })
-        .with_context(|| format!("{} update --restart-supervisors failed", exe.display()))?;
-    Ok((pass.restarted, pass.warnings))
+        .with_context(|| format!("{} update --restart-supervisors failed", exe.display()))
 }
 
 /// `exe` as a shell command that acts on the kitchens under `root`.
@@ -355,10 +362,10 @@ fn if_stopped(root: &Path, exe: &Path) -> String {
 /// Stops each running supervisor under `root` and starts it again from
 /// `exe`. Agents are left running; the new supervisor picks them up from
 /// saved state. Every kitchen is restarted before any is checked, so a slow check doesn't leave
-/// the rest on the old build. Returns the restarted kitchens' names, and warnings for any that
-/// could not be restarted or checked.
-fn restart_supervisors(root: &Path, exe: &Path) -> Result<(Vec<String>, Vec<String>)> {
+/// the rest on the old build. Warns about each that could not be restarted or checked.
+fn restart_supervisors(root: &Path, exe: &Path) -> Result<Pass> {
     let (mut restarted, mut warnings) = (Vec::<(PathBuf, String)>::new(), Vec::new());
+    let mut not_restarted = Vec::new();
     for home in crate::project::homes(root)? {
         let name = crate::project::read(&home)
             .map(|project| project.name)
@@ -376,6 +383,7 @@ fn restart_supervisors(root: &Path, exe: &Path) -> Result<(Vec<String>, Vec<Stri
                     home.display(),
                     invocation(root, exe)
                 ));
+                not_restarted.push(name);
                 continue;
             }
         };
@@ -405,20 +413,24 @@ fn restart_supervisors(root: &Path, exe: &Path) -> Result<(Vec<String>, Vec<Stri
                 home.display(),
                 invocation(root, exe)
             ));
+            not_restarted.push(name);
             continue;
         }
         if crate::platform::supervisor_running(&home) {
             warnings.push(format!("{name}: supervisor did not stop"));
+            not_restarted.push(name);
             continue;
         }
         // An exiting supervisor frees its supervisor lock just before its lifecycle lock, and a
         // new one started in between would find the kitchen busy and exit.
         if let Err(err) = crate::platform::lock_kitchen(&home, Duration::from_secs(5)) {
             warnings.push(format!("{name}: {err:#}. {}", if_stopped(root, exe)));
+            not_restarted.push(name);
             continue;
         }
-        if let Err(err) = crate::ensure_supervisor(&home, exe) {
+        if let Err(err) = crate::ensure_supervisor(&home, exe, false) {
             warnings.push(format!("{name}: {err:#}. {}", if_stopped(root, exe)));
+            not_restarted.push(name);
             continue;
         }
         restarted.push((home, name));
@@ -426,10 +438,11 @@ fn restart_supervisors(root: &Path, exe: &Path) -> Result<(Vec<String>, Vec<Stri
     for (home, name) in &restarted {
         warnings.extend(check_ins(home, name, Duration::from_secs(60)));
     }
-    Ok((
-        restarted.into_iter().map(|(_, name)| name).collect(),
+    Ok(Pass {
+        restarted: restarted.into_iter().map(|(_, name)| name).collect(),
+        not_restarted,
         warnings,
-    ))
+    })
 }
 
 #[cfg(test)]

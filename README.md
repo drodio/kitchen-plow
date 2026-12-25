@@ -48,6 +48,10 @@ inside it, so `web/` in `myapp` is `myapp-web`, and `web/admin` is `myapp-web-ad
 Kitchens in one repository share its wiki and keep their own notes. To get back to a kitchen, run `kitchen open`
 in the folder it was opened in; in a subfolder it opens that subfolder's own kitchen.
 
+Over a kitchen that stopped without closing, `kitchen open` starts a new sous. It is saved only once it has checked
+in: if the open fails before that, the saved kitchen stays exactly as it was, and you can open it again or use
+`kitchen open --resume`.
+
 From a shell, other commands work on the nearest kitchen at or above the folder you run them in. In a Git
 repository the search stops at the checkout's top folder. Outside Git, it is only the current folder's own kitchen.
 Inside an agent, commands always work on that agent's own kitchen. To be explicit, or to reach a kitchen from
@@ -139,6 +143,9 @@ kitchen update
 
 This replaces `kitchen` with the newest release and restarts running kitchens on it. Your cooks keep running. A
 `kitchen` you built from source can't update itself; install a release instead.
+
+Its answer says `"finished": false` and names the kitchens under `not_restarted` when some still run the old build or
+stayed stopped; `warnings` says what to do about each.
 
 ## Restarting with Rex
 

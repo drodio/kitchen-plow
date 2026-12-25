@@ -574,6 +574,14 @@ fn report_while_sous_is_down_replays_on_reopen() {
     );
 }
 
+/// An open that found the sous running brought back the supervisor that had died.
+fn assert_revived(output: &Output) {
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{error}");
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["already_running"], true, "{answer}");
+}
+
 #[test]
 fn confirmed_delivery_survives_restart() {
     for buffered in [false, true] {
@@ -621,8 +629,7 @@ fn confirmed_delivery_survives_restart() {
             .args(["open", "--detach"])
             .output()
             .unwrap();
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("attach sous"));
+        assert_revived(&output);
         assert!(
             fs::canonicalize(k.instance().join("bin/kitchen")).is_ok(),
             "reopen must not create a self-referential binary link"
@@ -746,7 +753,7 @@ fn a_supervisor_crash_mid_delivery_never_resends_a_ticket() {
             fs::write(mailbox.join("uncertain.claimed"), "{}").unwrap();
         }
         let output = k.command().args(["open", "--detach"]).output().unwrap();
-        assert!(String::from_utf8_lossy(&output.stderr).contains("attach sous"));
+        assert_revived(&output);
         if claimed {
             let state = k.wait(|s| agent(s, "worker")["ready"] == true);
             assert_eq!(agent(&state, "worker")["active"], "uncertain");
@@ -1905,7 +1912,7 @@ fn control_request_can_arrive_after_accept() {
     assert!(response.ends_with('\n'), "{response}");
     assert_eq!(
         serde_json::from_str::<Value>(&response).unwrap(),
-        json!({"ok":true,"backends":["claude","codex","agy","hermes"],"version":8})
+        json!({"ok":true,"backends":["claude","codex","agy","hermes"],"build":"0.1.0 (local)","version":8})
     );
 }
 
@@ -1945,7 +1952,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     assert_eq!(
         refused,
         format!(
-            "UNSUPPORTED: this kitchen's supervisor (pid {pid}) runs an older build and reads up to format version 8, but the request uses version 9. Restart it with kill {pid}, then kitchen --kitchen-id {id} open --resume."
+            "UNSUPPORTED: this kitchen's supervisor (pid {pid}) runs an older build, kitchen 0.1.0 (local), and reads up to format version 8, but the request from a kitchen that didn't say its build uses version 9. Restart it with kill {pid}, then kitchen --kitchen-id {id} open --resume."
         )
     );
     // Run the two commands the refusal prints, from a folder that belongs to no kitchen.
@@ -2000,13 +2007,253 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     close_keeping_record(&k);
     let mut state: Value = serde_json::from_slice(&saved).unwrap();
     state["version"] = json!(14);
-    fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    state["supervisor"]["build"] = json!("9.1.0 (77)");
+    let newer = serde_json::to_vec(&state).unwrap();
+    fs::write(&state_path, &newer).unwrap();
+    for args in [["open", "--detach"], ["open", "--resume"]] {
+        let out = k.command().args(args).output().unwrap();
+        assert!(!out.status.success());
+        let error = String::from_utf8_lossy(&out.stderr);
+        for part in [
+            "the kitchen was not opened or changed",
+            "UNSUPPORTED: state file",
+            "uses kitchen format version 14",
+            "kitchen 9.1.0 (77)",
+            "kitchen 0.1.0 (local)",
+        ] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+        assert_eq!(fs::read(&state_path).unwrap(), newer);
+        assert!(!k.instance().join("supervisor.log").exists());
+    }
+}
+
+/// A kitchen whose supervisor and sous died with a ticket in progress, one queued and a hook event
+/// waiting, and a cook still running.
+struct Crashed {
+    k: Kitchen,
+    state: Vec<u8>,
+    before: Value,
+}
+impl Crashed {
+    fn new() -> Self {
+        let k = Kitchen::new();
+        k.open();
+        k.call(&["hire", "worker"]);
+        k.wait(|s| agent(s, "worker")["ready"] == true);
+        k.call(&["ticket", "sous", "sleep=60 in progress"]);
+        k.wait(|s| agent(s, "sous")["prompt"].is_string());
+        k.call(&["ticket", "sous", "still queued"]);
+        let before = k.call(&["status", "--full"]);
+        kill_hard(before["supervisor_pid"].as_i64().unwrap());
+        kill_hard(hosted(agent(&before, "sous")));
+        let event = json!({"owned":true,"recorded_at":1,"execution":agent(&before, "worker")["execution"],
+            "payload":{"hook_event_name":"UserPromptSubmit","session_id":agent(&before, "worker")["session"],"prompt_id":"p","prompt":"typed"}});
+        fs::write(
+            k.instance().join("events/1-waiting.json"),
+            event.to_string(),
+        )
+        .unwrap();
+        let state = fs::read(k.instance().join("state.json")).unwrap();
+        Self { k, state, before }
+    }
+    fn assert_unchanged(&self, when: &str) {
+        let home = self.k.instance();
+        let state = fs::read(home.join("state.json")).unwrap();
+        assert!(state == self.state, "{when}: state.json changed");
+        assert!(
+            home.join("events/1-waiting.json").exists(),
+            "{when}: the event is gone"
+        );
+        assert!(!home.join("opening.json").exists(), "{when}");
+        assert_eq!(self.sous_running(), 0, "{when}: a sous is still running");
+        assert_eq!(
+            unsafe { libc::kill(hosted(agent(&self.before, "worker")) as i32, 0) },
+            0
+        );
+    }
+    /// How many sous of this kitchen run, by the pid each one records.
+    fn sous_running(&self) -> usize {
+        let started = fs::read_dir(self.k.instance().join("agents")).unwrap();
+        let pids =
+            started.filter_map(|a| fs::read_to_string(a.unwrap().path().join("sous-pid")).ok());
+        pids.filter(|pid| unsafe { libc::kill(pid.parse().unwrap(), 0) } == 0)
+            .count()
+    }
+    fn refused(&self, args: &[&str]) -> String {
+        let out = self.k.command().args(args).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+}
+fn hosted(agent: &Value) -> i64 {
+    agent["handle"]["Hosted"].as_str().unwrap().parse().unwrap()
+}
+fn kill_hard(pid: i64) {
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    wait_for_exit(pid);
+}
+
+#[test]
+fn a_plain_open_that_fails_leaves_the_saved_kitchen_as_it_was() {
+    let c = Crashed::new();
+    let fixture = |name: &str| c.k.home.path().join(name);
+    // Refused before anything starts.
+    let settings = fs::canonicalize(&c.k.cwd).unwrap().join(".kitchen.json");
+    fs::write(&settings, "{").unwrap();
+    c.refused(&["open", "--detach"]);
+    c.assert_unchanged("broken settings");
+    fs::remove_file(settings).unwrap();
+    // Started, and gone before it checked in.
+    fs::write(fixture("exit-start"), "").unwrap();
+    let error = c.refused(&["open", "--detach"]);
+    assert!(error.contains("exited before it checked in"), "{error}");
+    c.assert_unchanged("the sous exited");
+    fs::remove_file(fixture("exit-start")).unwrap();
+    // The next open finds everything the failed ones did.
+    c.k.call(&["open", "--detach"]);
+    let after = c.k.wait(|s| agent(s, "worker")["prompt"] == "p");
+    assert_eq!(c.sous_running(), 1);
+    assert_ne!(
+        agent(&after, "sous")["execution"],
+        agent(&c.before, "sous")["execution"]
+    );
+    assert_eq!(
+        agent(&after, "worker")["execution"],
+        agent(&c.before, "worker")["execution"]
+    );
+    assert!(!c.k.instance().join("events/1-waiting.json").exists());
+    // Only the open that succeeded gave up the ticket still queued for the old sous.
+    let given_up = after["reports"].as_array().unwrap().iter();
+    let given_up = given_up.filter(|r| r["cook"] == "sous" && r["outcome"] == "interrupted");
+    assert_eq!(given_up.count(), 1, "{after}");
+}
+
+#[test]
+fn a_foreground_open_saves_its_sous_only_once_it_has_checked_in() {
+    let c = Crashed::new();
+    let first_run = c.k.home.path().join("first-run");
+    fs::write(&first_run, "").unwrap();
+    let mut open = c.k.command();
+    let open = open.arg("open").stdin(Stdio::null());
+    let open = open.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut opened = open.spawn().unwrap();
+    let start = Instant::now();
+    while c.sous_running() == 0 {
+        assert!(start.elapsed() < Duration::from_secs(20), "no sous started");
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(fs::read(c.k.instance().join("state.json")).unwrap() == c.state);
+    // Its terminal is closed before it checked in.
+    unsafe { libc::kill(opened.id() as i32, libc::SIGTERM) };
+    opened.wait().unwrap();
+    c.k.wait_for_supervisor_exit();
+    c.assert_unchanged("its terminal closed");
+    fs::remove_file(first_run).unwrap();
+    let mut opened = open.spawn().unwrap();
+    let after = c.k.wait_for_sous();
+    assert_ne!(
+        agent(&after, "sous")["execution"],
+        agent(&c.before, "sous")["execution"]
+    );
+    assert!(fs::read(c.k.instance().join("state.json")).unwrap() != c.state);
+    unsafe { libc::kill(opened.id() as i32, libc::SIGTERM) };
+    opened.wait().unwrap();
+}
+
+#[test]
+fn a_plain_open_whose_sous_never_checks_in_leaves_the_saved_kitchen_as_it_was() {
+    let c = Crashed::new();
+    fs::write(c.k.home.path().join("first-run"), "").unwrap();
+    let mut open = c.k.command();
+    open.args(["open", "--detach"]);
+    let opening = open
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while c.sous_running() == 0 {
+        assert!(start.elapsed() < Duration::from_secs(20), "no sous started");
+        thread::sleep(Duration::from_millis(30));
+    }
+    // Meanwhile it can be looked at, and nothing that would be lost is taken on.
+    let status = c.k.call(&["status", "--full"]);
+    assert_eq!(agent(&status, "sous")["ready"], false);
+    let error = c.refused(&["ticket", "worker", "new"]);
+    assert!(error.contains("still starting"), "{error}");
+    assert!(fs::read(c.k.instance().join("state.json")).unwrap() == c.state);
+    let out = opening.wait_with_output().unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        error.contains("did not load kitchen's delivery mod")
+            && error.contains("left the saved kitchen as it was"),
+        "{error}"
+    );
+    c.assert_unchanged("no check-in");
+}
+
+#[test]
+fn a_plain_open_cut_off_before_the_check_in_leaves_one_sous_after_the_next() {
+    let c = Crashed::new();
+    let first_run = c.k.home.path().join("first-run");
+    fs::write(&first_run, "").unwrap();
+    c.k.call(&["open", "--detach", "--no-wait"]);
+    let status = c.k.call(&["status", "--full"]);
+    assert_eq!(c.sous_running(), 1);
+    kill_hard(status["supervisor_pid"].as_i64().unwrap());
+    assert!(fs::read(c.k.instance().join("state.json")).unwrap() == c.state);
+    fs::remove_file(&first_run).unwrap();
+    c.k.open();
+    let after = c.k.call(&["status", "--full"]);
+    assert_ne!(
+        agent(&after, "sous")["execution"],
+        agent(&status, "sous")["execution"]
+    );
+    assert_eq!(c.sous_running(), 1);
+}
+
+#[test]
+fn a_running_kitchens_failed_open_puts_its_sous_back() {
+    let k = Kitchen::new();
+    k.open();
+    let before = k.call(&["status", "--full"]);
+    kill_hard(hosted(agent(&before, "sous")));
+    let settled = k.wait(|s| agent(s, "sous")["ready"] == false);
+    let state = fs::read(k.instance().join("state.json")).unwrap();
+    fs::write(k.home.path().join("exit-start"), "").unwrap();
     let out = k.command().args(["open", "--detach"]).output().unwrap();
     assert!(!out.status.success());
-    let log = fs::read_to_string(k.instance().join("supervisor.log")).unwrap();
-    assert!(
-        log.contains("UNSUPPORTED: state file") && log.contains("uses kitchen format version 14"),
-        "{log}"
+    assert!(fs::read(k.instance().join("state.json")).unwrap() == state);
+    let after = k.call(&["status", "--full"]);
+    assert_eq!(after["supervisor_pid"], settled["supervisor_pid"]);
+    assert_eq!(
+        agent(&after, "sous")["execution"],
+        agent(&before, "sous")["execution"]
+    );
+    fs::remove_file(k.home.path().join("exit-start")).unwrap();
+    k.open();
+}
+
+/// With the supervisor dead and the sous alive, a plain open brings the kitchen back, and says so.
+#[test]
+fn a_plain_open_restarts_the_supervisor_of_a_running_sous() {
+    let k = Kitchen::new();
+    k.open();
+    let before = k.call(&["status", "--full"]);
+    kill_hard(before["supervisor_pid"].as_i64().unwrap());
+    let opened = k.call(&["open", "--detach"]);
+    assert_eq!(opened["already_running"], true, "{opened}");
+    let after = k.call(&["status", "--full"]);
+    assert_ne!(after["supervisor_pid"], before["supervisor_pid"]);
+    assert_eq!(
+        agent(&after, "sous")["execution"],
+        agent(&before, "sous")["execution"]
     );
 }
 
@@ -3117,7 +3364,7 @@ fn codex_recovery_cases() {
             );
         }
         let output = k.command().args(["open", "--detach"]).output().unwrap();
-        assert!(String::from_utf8_lossy(&output.stderr).contains("attach sous"));
+        assert_revived(&output);
         let state = k.wait(|s| {
             s["reports"]
                 .as_array()
@@ -5466,6 +5713,8 @@ fn update_tells_how_to_resume_a_kitchen_whose_new_supervisor_cannot_start() {
     );
     let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(answer["restarted"], json!([]), "{answer}");
+    assert_eq!(answer["finished"], false, "{answer}");
+    assert_eq!(answer["not_restarted"], json!(["plain folder"]), "{answer}");
     let warning = answer["warnings"][0].as_str().unwrap();
     let (_, open) = warning
         .split_once("If a kitchen stayed stopped, run ")
@@ -5758,7 +6007,7 @@ fn update_restarts_running_supervisors_and_keeps_agents() {
     let name = before["kitchen"]["name"].clone();
     assert_eq!(
         answer,
-        json!({"updated": true, "from": format!("v{}-41", env!("CARGO_PKG_VERSION")), "to": tag, "restarted": [name]})
+        json!({"updated": true, "from": format!("v{}-41", env!("CARGO_PKG_VERSION")), "to": tag, "restarted": [name], "finished": true})
     );
     let installed = fs::metadata(&exe).unwrap();
     assert_ne!(
@@ -6905,6 +7154,8 @@ fn update_finds_a_supervisor_started_under_another_spelling_of_its_home() {
     assert!(out.status.success());
     let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(answer["restarted"], json!(["plain folder"]), "{answer}");
+    assert_eq!(answer["finished"], true, "{answer}");
+    assert!(answer.get("not_restarted").is_none(), "{answer}");
 }
 
 #[test]
