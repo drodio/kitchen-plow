@@ -670,21 +670,22 @@ impl Supervisor {
             }
             // What a relaunch needs is checked while the original still runs.
             let process = a.handle.process(&*self.host);
-            // The supervisor's own login says nothing about another account's; that launch is
-            // checked by starting it.
+            // The supervisor's own login says nothing about another account's; that login is
+            // checked by starting it, and only its config folder is checked here.
             let account = cutover.map_or(&a.account, |p| &p.account);
-            let login: fn() -> Result<()> = if (a.moving || cutover.is_some()) && account.is_some()
-            {
-                || Ok(())
-            } else {
-                self.login
+            let login = match account {
+                Some(account) if a.moving || cutover.is_some() => {
+                    let (home, a, account) = (self.home.clone(), a.clone(), account.clone());
+                    std::thread::spawn(move || claude::check_account_config(&home, &a, &account))
+                }
+                _ => std::thread::spawn(self.login),
             };
             let execution = a.execution.clone();
             self.relaunch = Some(Relaunch {
                 name,
                 execution,
                 process,
-                login: Some(std::thread::spawn(login)),
+                login: Some(login),
                 since: std::time::Instant::now(),
             });
             return Ok(None);
