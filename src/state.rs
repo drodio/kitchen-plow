@@ -246,10 +246,56 @@ pub enum LifecycleKind {
     ClockedOut,
 }
 
+/// What was last asked of the kitchen as a whole, written at each open, suspend and close. A
+/// supervisor that dies leaves `Running` behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    Running,
+    Suspended,
+    Closed,
+}
+/// Which supervisor process last served the kitchen.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SupervisorIdentity {
+    /// Random, new at each start.
+    pub id: String,
+    #[serde(flatten)]
+    pub process: crate::platform::Process,
+    /// The machine's boot it started in, where the system names one.
+    pub boot: Option<String>,
+    pub build: String,
+    pub formats: crate::protocol::Formats,
+}
+impl SupervisorIdentity {
+    /// A new identity for this process.
+    pub fn current() -> anyhow::Result<Self> {
+        Ok(Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            process: crate::platform::Process::capture(std::process::id())?,
+            boot: crate::platform::boot_id(),
+            build: crate::update::version().into(),
+            formats: crate::protocol::FORMATS,
+        })
+    }
+    /// Whether that same process still runs, not another that was given its pid.
+    pub fn alive(&self) -> bool {
+        self.boot == crate::platform::boot_id() && self.process.alive()
+    }
+}
+
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct State {
+    /// Also false after a close and in state saved before it existed; `run_state` tells them apart.
     #[serde(default)]
     pub suspended: bool,
+    /// Absent on state saved before it was recorded, and dropped by a build that doesn't know it.
+    /// Either way nothing is known, so it needs no new state version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_state: Option<RunState>,
+    /// Absent under the same conditions as `run_state`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor: Option<SupervisorIdentity>,
     /// Where the kitchen runs its agents, saved by its first open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<crate::settings::Host>,

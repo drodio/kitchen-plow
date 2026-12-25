@@ -6597,6 +6597,149 @@ fn ls_gives_a_running_kitchen_the_command_that_attaches_it_and_a_stopped_one_non
     assert_eq!(listed()["attach_command"], Value::Null);
 }
 
+/// Every file and folder under `dir`, with each file's content and modification time.
+fn tree(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>, std::time::SystemTime)> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let modified = fs::symlink_metadata(&path).unwrap().modified().unwrap();
+        if path.is_dir() {
+            found.push((path.clone(), None, modified));
+            found.extend(tree(&path));
+        } else {
+            found.push((path.clone(), fs::read(&path).ok(), modified));
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn ls_tells_a_crashed_kitchen_from_a_suspended_one() {
+    let k = Kitchen::new();
+    k.open();
+    let listed = || k.call(&["ls"])["kitchens"][0].clone();
+    let running = listed();
+    assert_eq!(running["lifecycle"], "running");
+    assert_eq!(running["resumable"], true);
+    let supervisor = &running["supervisor"];
+    let pid = k.call(&["status", "--full"])["supervisor_pid"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(supervisor["pid"], pid);
+    assert_eq!(supervisor["alive"], true);
+    assert!(supervisor["started"].as_u64().unwrap() > 0);
+    assert!(!supervisor["boot"].as_str().unwrap().is_empty());
+    let version = k.command().arg("--version").output().unwrap().stdout;
+    let version = String::from_utf8(version).unwrap();
+    assert_eq!(
+        version.trim(),
+        format!("kitchen {}", supervisor["build"].as_str().unwrap())
+    );
+    assert_eq!(supervisor["formats"], json!({"request": 8, "state": 12}));
+    assert_eq!(running["state_format"], 12);
+
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    wait_for_exit(pid);
+    let before = tree(k.home.path());
+    let crashed = listed();
+    assert_eq!(tree(k.home.path()), before, "ls changed something");
+    assert_eq!(crashed["running"], false);
+    assert_eq!(crashed["lifecycle"], "running");
+    assert_eq!(crashed["resumable"], true);
+    assert_eq!(crashed["supervisor"]["id"], supervisor["id"]);
+    assert_eq!(crashed["supervisor"]["alive"], false);
+
+    // The next supervisor is another one, and a suspend is not a crash.
+    k.call(&["open", "--resume", "--detach"]);
+    let resumed = listed();
+    assert_eq!(resumed["lifecycle"], "running");
+    assert_ne!(resumed["supervisor"]["id"], supervisor["id"]);
+    assert_eq!(resumed["supervisor"]["alive"], true);
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    let suspended = listed();
+    assert_eq!(suspended["lifecycle"], "suspended");
+    assert_eq!(suspended["resumable"], true);
+}
+
+#[test]
+fn ls_does_not_take_another_process_or_boot_for_the_supervisor() {
+    let k = Kitchen::new();
+    k.open();
+    let pid = k.call(&["status", "--full"])["supervisor_pid"]
+        .as_i64()
+        .unwrap();
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    wait_for_exit(pid);
+    let path = k.instance().join("state.json");
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    // A supervisor of another kitchen, whose identity is of a process that still runs.
+    let other = Kitchen::new();
+    other.open();
+    let live = other.call(&["ls"])["kitchens"][0]["supervisor"].clone();
+    let alive = |identity: &Value| {
+        let mut state = saved.clone();
+        state["supervisor"] = identity.clone();
+        fs::write(&path, state.to_string()).unwrap();
+        k.call(&["ls"])["kitchens"][0]["supervisor"]["alive"].clone()
+    };
+    assert_eq!(alive(&live), true);
+    let mut reused = live.clone();
+    reused["started"] = json!(live["started"].as_u64().unwrap() - 1);
+    assert_eq!(alive(&reused), false);
+    let mut rebooted = live.clone();
+    rebooted["boot"] = json!("an-earlier-boot");
+    assert_eq!(alive(&rebooted), false);
+}
+
+#[test]
+fn ls_says_unknown_for_state_that_does_not_say_and_state_it_cannot_read() {
+    let k = Kitchen::new();
+    let home = k.home.path().join("kitchens/saved");
+    fs::create_dir_all(&home).unwrap();
+    let project = json!({"name": "plain folder", "cwd": fs::canonicalize(&k.cwd).unwrap()});
+    fs::write(home.join("project.json"), project.to_string()).unwrap();
+    let shown = || {
+        let listed = k.call(&["ls"])["kitchens"][0].clone();
+        assert_eq!(listed["running"], false);
+        assert_eq!(listed["supervisor"], Value::Null);
+        ["lifecycle", "resumable", "state_format"].map(|key| listed[key].clone())
+    };
+    assert_eq!(shown(), [json!("unknown"), json!(false), Value::Null]);
+    let state = home.join("state.json");
+    let old = include_str!("fixtures/v0/state.json");
+    fs::write(&state, old).unwrap();
+    assert_eq!(shown(), [json!("unknown"), json!(false), json!(0)]);
+    // The newest state from before the lifecycle was recorded.
+    let mut value: Value = serde_json::from_str(old).unwrap();
+    value["version"] = json!(12);
+    fs::write(&state, value.to_string()).unwrap();
+    assert_eq!(shown(), [json!("unknown"), json!(false), json!(12)]);
+    // A newer build may mean something else by the same names.
+    let newer =
+        json!({"version": 99, "run_state": "running", "agents": {}, "tickets": [], "reports": []});
+    fs::write(&state, newer.to_string()).unwrap();
+    assert_eq!(shown(), [json!("unknown"), Value::Null, json!(99)]);
+    fs::write(&state, "{ cut off").unwrap();
+    assert_eq!(shown(), [json!("unknown"), Value::Null, Value::Null]);
+}
+
+#[test]
+fn ls_lists_this_builds_formats_and_commands_even_without_a_kitchen() {
+    let k = Kitchen::new();
+    let listed = k.call(&["ls"]);
+    assert_eq!(listed["kitchens"], json!([]));
+    assert_eq!(listed["formats"], json!({"request": 8, "state": 12}));
+    let operations = listed["operations"].as_array().unwrap();
+    for name in ["open", "suspend", "clock-out", "ls"] {
+        assert!(operations.contains(&json!(name)), "{name}: {operations:?}");
+    }
+    for name in ["hook", "supervisor", "resume-only"] {
+        assert!(!operations.contains(&json!(name)), "{name}: {operations:?}");
+    }
+}
+
 #[test]
 fn ls_quotes_a_kitchen_id_the_shell_would_split() {
     let k = Kitchen::new();

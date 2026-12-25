@@ -5,7 +5,8 @@ use crate::{
     session::{Adapter, Backend, Handle, Host, Lifecycle, Living},
     settings::{self, Permissions},
     state::{
-        Agent, BlockKind, CutoverPhase, LeadCutover, LifecycleKind, RunsOn, State, Ticket, short,
+        Agent, BlockKind, CutoverPhase, LeadCutover, LifecycleKind, RunState, RunsOn, State,
+        SupervisorIdentity, Ticket, short,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -1316,6 +1317,7 @@ impl Supervisor {
     }
     fn opened(&mut self, result: Value) -> Result<Value> {
         self.state.suspended = false;
+        self.state.run_state = Some(RunState::Running);
         self.save()?;
         Ok(result)
     }
@@ -1935,6 +1937,14 @@ impl Supervisor {
                 let suspend = *request == Request::Suspend;
                 self.runs.clear();
                 self.drain_events()?;
+                // Saved before any agent stops, so a supervisor that dies partway doesn't leave a
+                // kitchen someone stopped looking like one that crashed.
+                self.state.run_state = Some(if suspend {
+                    RunState::Suspended
+                } else {
+                    RunState::Closed
+                });
+                self.save()?;
                 let mut warnings = Vec::new();
                 // An unconfirmed Codex retirement may leave a turn running, so close counts it as not stopped.
                 let mut stop_failures = Vec::new();
@@ -3043,6 +3053,7 @@ impl Supervisor {
             .context("kitchen home has no id")?
             .to_string_lossy()
             .into_owned();
+        self.state.supervisor = Some(SupervisorIdentity::current()?);
         self.open_mailboxes()?;
         claude::install(&self.home, &fs::canonicalize(std::env::current_exe()?)?)?;
         // Before the first drain reconnects Codex and resumes each saved thread. A broken settings
