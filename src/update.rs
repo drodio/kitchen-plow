@@ -174,7 +174,8 @@ pub fn run(root: &Path, restart_only: bool) -> Result<Value> {
             )
         })?
     } else {
-        Pass::default()
+        // An earlier update may have installed this build without restarting every kitchen.
+        outdated_supervisors(root, &exe)?
     };
     result["restarted"] = json!(pass.restarted);
     result["finished"] = json!(pass.not_restarted.is_empty());
@@ -359,6 +360,38 @@ fn if_stopped(root: &Path, exe: &Path) -> String {
     format!("If a kitchen stayed stopped, run {open} open --resume in its folder")
 }
 
+/// The running kitchens under `root` whose supervisor doesn't say it runs the build installed at
+/// `exe`, with a warning for each. It restarts none.
+fn outdated_supervisors(root: &Path, exe: &Path) -> Result<Pass> {
+    let installed = installed_build(exe)?;
+    let mut pass = Pass::default();
+    for home in crate::project::homes(root)? {
+        if !crate::platform::supervisor_running(&home) {
+            continue;
+        }
+        let build = crate::platform::supervisor_build(&home);
+        if (build.as_ref()).is_some_and(|build| build.ends_with(&format!("({installed})"))) {
+            continue;
+        }
+        let name = kitchen_name(&home);
+        let runs = build.map_or("didn't say which build it runs".into(), |build| {
+            format!("runs kitchen {build}")
+        });
+        pass.warnings.push(format!(
+            "{name}: its supervisor {runs}, and build {installed} is installed; run {} update --restart-supervisors to restart every running kitchen",
+            invocation(root, exe)
+        ));
+        pass.not_restarted.push(name);
+    }
+    Ok(pass)
+}
+
+fn kitchen_name(home: &Path) -> String {
+    crate::project::read(home)
+        .map(|project| project.name)
+        .unwrap_or_else(|_| home.display().to_string())
+}
+
 /// Stops each running supervisor under `root` and starts it again from
 /// `exe`. Agents are left running; the new supervisor picks them up from
 /// saved state. Every kitchen is restarted before any is checked, so a slow check doesn't leave
@@ -367,9 +400,7 @@ fn restart_supervisors(root: &Path, exe: &Path) -> Result<Pass> {
     let (mut restarted, mut warnings) = (Vec::<(PathBuf, String)>::new(), Vec::new());
     let mut not_restarted = Vec::new();
     for home in crate::project::homes(root)? {
-        let name = crate::project::read(&home)
-            .map(|project| project.name)
-            .unwrap_or_else(|_| home.display().to_string());
+        let name = kitchen_name(&home);
         if !crate::platform::supervisor_running(&home) {
             continue;
         }

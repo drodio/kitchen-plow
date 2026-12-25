@@ -168,7 +168,8 @@ impl Supervisor {
         self.opening = None;
         self.start_up()
     }
-    /// Runs a plain open. With a saved sous to replace, the new one is saved once it checks in.
+    /// Runs a plain open. Over saved state, the new sous is saved once it checks in. A first open
+    /// has none to go back to, so its sous is saved at once and may wait at a popup.
     pub(super) fn open_unsaved(&mut self, request: &Request) -> Result<Value> {
         if self.opening.is_none() {
             self.opening = Some(Opening::new(&self.state, false)?);
@@ -182,12 +183,12 @@ impl Supervisor {
             a.startup_deadline = Some(crate::pause::now() + WAIT);
             a.clone()
         });
-        let replaces = lead.is_some() && old.is_some();
+        let waits = lead.is_some() && self.home.join("state.json").exists();
         let opening = self.opening.as_mut().context("no open in progress")?;
         (opening.lead, opening.old) = (lead, old);
         opening.wait = matches!(request, Request::Open { wait: true, .. });
         let finished = opened.and_then(|result| {
-            if replaces {
+            if waits {
                 self.record_starting()?;
             } else {
                 self.commit_open()?;
@@ -304,7 +305,7 @@ impl Supervisor {
             return Err(e);
         }
         let taken = opening.taken.into_iter();
-        for path in taken.chain(replaced.then(|| self.home.join(FILE))) {
+        for path in taken.chain([self.home.join(FILE)]) {
             if let Err(e) = fs::remove_file(&path)
                 && e.kind() != std::io::ErrorKind::NotFound
             {
