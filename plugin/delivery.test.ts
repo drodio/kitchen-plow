@@ -2,13 +2,14 @@ import { expect, mock, test } from 'claude-code/testing'
 
 const BOX = '/k/agents/x/mailbox'
 
-// A mailbox in memory beneath the mod: file name to contents. `listed` runs after each listing.
+// A mailbox in memory beneath the mod: file name to contents. `listed` runs after each listing. `run`
+// may give the error a program ends with.
 function mailbox(
   on: Parameters<Parameters<typeof test>[1]>[1],
   files: Record<string, string>,
   listed = (_: Map<string, string>) => {},
   list?: (box: Map<string, string>) => Promise<void> | void,
-  run?: (argv: string[]) => Promise<void> | void,
+  run?: (argv: string[], cwd?: string) => Promise<string | void> | string | void,
   remove?: () => Promise<void> | void,
   write?: (name: string, box: Map<string, string>) => Promise<void> | void,
   exists?: (name: string) => void,
@@ -37,7 +38,8 @@ function mailbox(
   })
   on('fs.remove', async (_, e) => (await remove?.(), box.delete(e.path.slice(BOX.length + 1)), { value: undefined }))
   on('process.run', async (_, e) => {
-    await run?.(e.argv)
+    const stderr = await run?.(e.argv, e.init?.cwd)
+    if (stderr) return { value: { exitCode: 1, stdout: '', stderr } }
     const [command, ...paths] = e.argv
     const [from, to] = paths.map(path => path.slice(BOX.length + 1))
     const ok = { value: { exitCode: 0, stdout: '', stderr: '' } }
@@ -587,4 +589,54 @@ test('a submit that settles after its wait ended does not rename a later check',
   settle()
   await clock.advance(10_000)
   expect(doing(box)).toContain('at: submitting t2')
+})
+
+// As Claude does when the folder the session works in was deleted: no program can start there.
+const folderGone = (_: string[], cwd?: string) => {
+  if (!cwd) throw new Error('ENOENT: no such file or directory, posix_spawn')
+}
+
+test('a session whose folder was deleted still takes its tickets, and marks a dialog and a Stop', async ($, on) => {
+  const clock = mock.clock(on)
+  const box = mailbox(on, { 't1.json': delivery('first') }, undefined, undefined, folderGone)
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => (submitted.push(e.text), { text: e.text }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  on('session.stop', (_, e) => ({ isTurnRunning: e.isTurnRunning }))
+  await $.session.start({ cwd: '/deleted', surface: 'terminal', isInteractive: true })
+  await clock.advance(1000)
+  expect(submitted).toEqual(['first'])
+  expect(box.has('t1.accepted')).toBe(true)
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await clock.advance(1000)
+  expect(box.has('dialog')).toBe(true)
+  await $.session.stop({ isTurnRunning: true })
+  await clock.advance(1000)
+  expect(box.has('stopped')).toBe(true)
+})
+
+test('a claim that fails says why in the check record, until one goes through', async ($, on) => {
+  const clock = mock.clock(on)
+  let fail = true
+  const box = mailbox(on, { 't1.json': delivery('first') }, undefined, undefined, () => {
+    if (fail) throw new Error('the program could not start')
+  })
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('ui.toast', () => ({ value: undefined }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(10_000)
+  expect(doing(box)).toContain('the last check failed at: claiming t1: ')
+  expect(box.has('t1.json')).toBe(true)
+  fail = false
+  await clock.advance(10_000)
+  expect(box.has('t1.accepted')).toBe(true)
+  expect(doing(box)).toBe('no check is held up')
+})
+
+test('a claim the system refuses says why in the check record', async ($, on) => {
+  const clock = mock.clock(on)
+  const box = mailbox(on, { 't1.json': delivery('first') }, undefined, undefined, () => 'mv: t1.json:\nPermission denied\n')
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(10_000)
+  expect(doing(box)).toBe('the last check failed at: claiming t1: mv: t1.json: Permission denied')
 })
