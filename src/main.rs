@@ -256,10 +256,12 @@ fn home() -> Result<PathBuf> {
     fs::create_dir_all(&p)?;
     Ok(fs::canonicalize(p)?)
 }
-fn ensure_supervisor(home: &std::path::Path, exe: &std::path::Path) -> Result<()> {
+/// Starts kitchen `home`'s supervisor if none answers, and says whether it did. One started for a
+/// plain open (`opening`) saves nothing until that open has succeeded.
+fn ensure_supervisor(home: &std::path::Path, exe: &std::path::Path, opening: bool) -> Result<bool> {
     crate::runtime::socket_path(home, "control.sock")?;
     if platform::answers(home) {
-        return Ok(());
+        return Ok(false);
     }
     let log = fs::OpenOptions::new()
         .create(true)
@@ -275,12 +277,15 @@ fn ensure_supervisor(home: &std::path::Path, exe: &std::path::Path) -> Result<()
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
+    if opening {
+        command.env(supervisor::opening::ENV, "1");
+    }
     platform::detach(&mut command);
     let mut child = command.spawn()?;
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while std::time::Instant::now() < deadline {
         if platform::answers(home) {
-            return Ok(());
+            return Ok(true);
         }
         if let Some(status) = child.try_wait()? {
             bail!(
@@ -334,7 +339,11 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
         return output(&update::run(&root, restart_supervisors)?);
     }
     if matches!(cli.command, Action::Supervisor) {
-        return supervisor::run(&PathBuf::from(env::var("KITCHEN_INSTANCE")?));
+        let opening = env::var_os(supervisor::opening::ENV).is_some();
+        // Its agents are given kitchen's variables, and this one is only for it.
+        // SAFETY: no other thread exists yet to read the environment concurrently.
+        unsafe { env::remove_var(supervisor::opening::ENV) };
+        return supervisor::run(&PathBuf::from(env::var("KITCHEN_INSTANCE")?), opening);
     }
     let (home, created) = match &cli.command {
         Action::Open {
@@ -377,6 +386,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
     let mut extra = serde_json::Map::new();
     let mut transcript_since = None;
     let mut stopped = None;
+    let mut started = false;
     let wait_for_check_in = matches!(
         cli.command,
         Action::Hire { .. } | Action::Open { no_wait: false, .. }
@@ -385,7 +395,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
         Action::Open {
             name: _,
             detach,
-            no_wait: _,
+            no_wait,
             resume,
             model,
             effort,
@@ -396,6 +406,8 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             if !home.join("project.json").exists() {
                 bail!("kitchen close just deleted this kitchen; run kitchen open again");
             }
+            // Before anything is written: saved state this build can't read stays as it is.
+            supervisor::load(&home).context("the kitchen was not opened or changed")?;
             if created {
                 let project = project::read(&home)?;
                 extra.insert(
@@ -415,7 +427,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
                 extra.insert("wiki_created".into(), json!(wiki));
             }
             drop(lock);
-            ensure_supervisor(&home, &fs::canonicalize(env::current_exe()?)?)?;
+            started = ensure_supervisor(&home, &fs::canonicalize(env::current_exe()?)?, !resume)?;
             // From a terminal, a kitchen that is already running shows its sous instead of an answer.
             let attach = !detach && std::io::stdin().is_terminal();
             Request::Open {
@@ -425,6 +437,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
                 effort,
                 cwd: project::read(&home)?.cwd,
                 terminal_pid: (!detach).then(std::process::id),
+                wait: detach && !no_wait,
             }
         }
         Action::Close => {
@@ -604,7 +617,11 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
     let mut response = match stopped {
         Some(_locks) => supervisor::close_stopped(&home)?,
         // A supervisor from before the status filters or schedules refuses their op by name.
-        None => platform::request(&home, &request).map_err(|e| {
+        None => platform::request_timeout(&home, &request, answer_within(&request)).map_err(|e| {
+            if started && matches!(request, Request::Open { resume: false, .. }) {
+                // The supervisor started for this open exits with it; the next open needs it gone.
+                let _ = platform::lock_kitchen(&home, Duration::from_secs(5));
+            }
             let unknown = format!("{e:#}").contains("doesn't know the request op");
             match request {
                 Request::StatusChanges { .. } | Request::StatusLatest if unknown => anyhow::anyhow!(
@@ -696,6 +713,14 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
         obj.remove("launch");
     }
     output(&response)
+}
+/// How long the supervisor may take to answer. A plain open covers the sign-in check and the wait
+/// for its sous to check in, each up to 30 seconds, so the CLI never gives up on one that succeeds.
+fn answer_within(request: &Request) -> Duration {
+    match request {
+        Request::Open { resume: false, .. } => Duration::from_secs(120),
+        _ => Duration::from_secs(20),
+    }
 }
 /// Waits until a Claude agent's delivery mod has checked in, so a hire or resume that can never
 /// take tickets fails here with the supervisor's reason instead of leaving them queued.

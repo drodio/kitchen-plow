@@ -19,6 +19,8 @@ use std::{
     time::Duration,
 };
 
+pub mod opening;
+
 const CUTOVER_NOTICE_SENDER: &str = "kitchen-supervisor";
 
 /// Seconds since kitchen posted the agent's Claude ticket, once it has waited unclaimed longer
@@ -68,6 +70,8 @@ pub struct Supervisor {
     runs: HashMap<String, schedule::Run>,
     /// When finished work was last moved out of the saved state; `None` until the first tick.
     last_prune: Option<std::time::Instant>,
+    /// A plain open in progress, while nothing is saved.
+    opening: Option<opening::Opening>,
 }
 /// How often a running supervisor moves finished work out of the saved state.
 const PRUNE_EVERY: Duration = Duration::from_secs(600);
@@ -253,6 +257,7 @@ impl Supervisor {
             hermes: hermes::Hermes::default(),
             runs: HashMap::new(),
             last_prune: None,
+            opening: None,
             changes: Changes {
                 epoch: crate::state::short_id(),
                 ..Changes::default()
@@ -283,7 +288,11 @@ impl Supervisor {
         }
         agent
     }
+    /// Saves the state, except during a plain open, which saves once it has succeeded.
     fn save(&self) -> Result<()> {
+        if self.opening.is_some() {
+            return Ok(());
+        }
         platform::atomic(
             &self.home.join("state.json"),
             &serde_json::to_vec_pretty(&protocol::stamp_state(&self.state)?)?,
@@ -917,7 +926,7 @@ impl Supervisor {
         }
         // A hire that fails leaves the old cook and its queued tickets for the next one. The old
         // record is still in place here, so the reports name its execution.
-        if replaced {
+        if replaced && self.opening.is_none() {
             self.interrupt(name, "agent replaced before completing its tickets");
         }
         // A new cook saved before its first turn has its hire on record already.
@@ -1515,6 +1524,13 @@ impl Supervisor {
         json!({"kitchen_id": kitchen, "sous": sous, "agents": agents, "tickets": tickets, "reports": reports})
     }
     pub fn command(&mut self, request: &Request) -> Result<Value> {
+        self.admit(request)?;
+        match request {
+            Request::Open { resume: false, .. } => self.open_unsaved(request),
+            _ => self.perform(request),
+        }
+    }
+    fn perform(&mut self, request: &Request) -> Result<Value> {
         match request {
             Request::Wake => Ok(json!({"ok":true,"backends":["claude","codex","agy","hermes"]})),
             Request::Open {
@@ -1524,6 +1540,7 @@ impl Supervisor {
                 effort,
                 cwd,
                 terminal_pid,
+                wait: _,
             } => {
                 // A broken settings file refuses the open, even when every agent resumes.
                 let settings = settings::for_kitchen(&self.home)?;
@@ -1580,7 +1597,9 @@ impl Supervisor {
                         let attach = self.host.attach(h)?;
                         return self.opened(json!({"attach":attach,"warnings":warnings}));
                     }
-                    if *resume {
+                    // Its supervisor had died, and this open has brought it back.
+                    let revived = self.opening.as_ref().is_some_and(|o| o.fresh);
+                    if *resume || revived {
                         return self.opened(json!({"agent":"sous","already_running":true,"view":a.handle.view(&*self.host),"warnings":warnings}));
                     }
                     if matches!(a.handle, Handle::Terminal(_)) {
@@ -2685,7 +2704,9 @@ impl Supervisor {
             if path.extension().is_some_and(|x| x == "json") {
                 let bytes = fs::read(&path)?;
                 let v: Value = serde_json::from_slice(&bytes)?;
-                events.push((path, v));
+                if self.opening.as_ref().is_none_or(|o| o.takes(&path, &v)) {
+                    events.push((path, v));
+                }
             }
         }
         // Files may be enumerated out of order. Hooks carry their submission order in the spool name.
@@ -2698,10 +2719,20 @@ impl Supervisor {
                     .to_str()
                     .context("invalid event filename")?,
             );
+            if let Some(opening) = &mut self.opening {
+                opening.took(path);
+                continue;
+            }
             self.save()?;
             fs::remove_file(path)?;
         }
+        let hears = |opening: &Option<opening::Opening>, backend, name: Option<&str>| {
+            (opening.as_ref()).is_none_or(|o| o.hears(backend, name))
+        };
         for &backend in <Backend as clap::ValueEnum>::value_variants() {
+            if !hears(&self.opening, backend, None) {
+                continue;
+            }
             let events = adapter(
                 &mut self.claude,
                 &mut self.codex,
@@ -2712,7 +2743,9 @@ impl Supervisor {
             .poll(&self.home, &self.state)?;
             if !events.is_empty() {
                 for (name, fact) in events {
-                    self.event(&name, fact);
+                    if hears(&self.opening, backend, Some(&name)) {
+                        self.event(&name, fact);
+                    }
                 }
                 self.save()?;
             }
@@ -3179,18 +3212,10 @@ impl Supervisor {
         }
         Ok(())
     }
-    pub fn run(mut self, lock: platform::KitchenLock) -> Result<()> {
-        platform::watch_termination()?;
-        let endpoint = platform::Endpoint::bind(&self.home, lock)?;
-        let kitchen = self
-            .home
-            .file_name()
-            .context("kitchen home has no id")?
-            .to_string_lossy()
-            .into_owned();
+    /// Takes over the saved kitchen: what happened while no supervisor ran is settled and saved.
+    fn start_up(&mut self) -> Result<()> {
         self.state.supervisor = Some(SupervisorIdentity::current()?);
         self.open_mailboxes()?;
-        claude::install(&self.home, &fs::canonicalize(std::env::current_exe()?)?)?;
         // Before the first drain reconnects Codex and resumes each saved thread. A broken settings
         // file is reported by the open that follows, so here it leaves the saved modes.
         if let Ok(settings) = settings::for_kitchen(&self.home) {
@@ -3236,33 +3261,65 @@ impl Supervisor {
                 }
             }
         }
-        self.save()?;
+        self.save()
+    }
+    /// Runs until the kitchen closes. With `opening`, a plain open started this supervisor, and
+    /// nothing is saved until that has succeeded.
+    pub fn run(mut self, lock: platform::KitchenLock, opening: bool) -> Result<()> {
+        platform::watch_termination()?;
+        let endpoint = platform::Endpoint::bind(&self.home, lock)?;
+        let kitchen = self
+            .home
+            .file_name()
+            .context("kitchen home has no id")?
+            .to_string_lossy()
+            .into_owned();
+        claude::install(&self.home, &fs::canonicalize(std::env::current_exe()?)?)?;
+        self.clear_unfinished_open()?;
+        if opening {
+            self.await_open()?;
+        } else {
+            self.start_up()?;
+        }
         while !self.closing && !platform::termination_requested() {
             match endpoint.listener.accept() {
                 Ok((mut stream, _)) => {
                     let mut line = String::new();
+                    let mut waits = false;
                     let result = (|| -> Result<Value> {
                         stream.set_nonblocking(false)?;
                         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
                         BufReader::new(&stream).read_line(&mut line)?;
-                        self.command(&protocol::decode_request(&line, &kitchen)?)
+                        let request = protocol::decode_request(&line, &kitchen)?;
+                        let result = self.command(&request)?;
+                        waits = matches!(request, Request::Open { resume: false, .. })
+                            && self.answers_later(&stream, &result)?;
+                        Ok(result)
                     })();
                     let response = match result {
                         Ok(v) => v,
                         Err(e) => json!({"error":format!("{e:#}")}),
                     };
                     let response = protocol::stamp(&response)?;
-                    let _ = reply(&mut stream, &response);
+                    if !waits {
+                        let _ = reply(&mut stream, &response);
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(50))
                 }
                 Err(e) => return Err(e.into()),
             }
-            if !self.closing && !self.state.suspended {
+            if self.closing {
+                break;
+            }
+            if self.opening.is_some() {
+                self.tick_open()?;
+            } else if !self.state.suspended {
                 self.tick()?;
             }
         }
+        self.cut_off_open();
         Ok(())
     }
 }
@@ -3346,13 +3403,14 @@ pub fn host_for(home: &Path, state: &State) -> Result<Box<dyn Host>> {
 pub fn host(home: &Path) -> Result<Box<dyn Host>> {
     host_for(home, &load(home)?)
 }
-pub fn run(home: &Path) -> Result<()> {
+/// Runs kitchen `home`'s supervisor, for a plain open with `opening`.
+pub fn run(home: &Path, opening: bool) -> Result<()> {
     #[cfg(feature = "test-host")]
     if let Ok(reply) = std::env::var("KITCHEN_TEST_SUPERVISOR_REPLY") {
         return stand_in(home, &reply);
     }
     let lock = lifecycle_lock(home)?;
-    Supervisor::new(home.to_owned(), host(home)?)?.run(lock)
+    Supervisor::new(home.to_owned(), host(home)?)?.run(lock, opening)
 }
 
 /// Closes kitchen `home`, whose supervisor isn't running, in this process: the close a supervisor
@@ -3362,7 +3420,9 @@ pub fn close_stopped(home: &Path) -> Result<Value> {
     if !home.join("project.json").exists() {
         bail!("kitchen {} was already closed", home.display());
     }
-    let response = Supervisor::new(home.to_owned(), host(home)?)?.command(&Request::Close)?;
+    let mut supervisor = Supervisor::new(home.to_owned(), host(home)?)?;
+    supervisor.clear_unfinished_open()?;
+    let response = supervisor.command(&Request::Close)?;
     protocol::stamp(&response)
 }
 

@@ -888,8 +888,12 @@ pub fn hook() -> Result<()> {
             }
             Err(_) => None,
         };
-        if let Some(state) = &state
-            && let Some(agent) = state.agents.values().find(|a| a.execution == execution)
+        // A sous that kitchen open just started isn't in the saved state until it checks in.
+        let starting = crate::supervisor::opening::starting(&home);
+        let states = state.iter().chain(&starting);
+        if let Some((state, agent)) = states
+            .flat_map(|state| state.agents.values().map(move |a| (state, a)))
+            .find(|(_, a)| a.execution == execution)
         {
             let host = crate::supervisor::host_for(&home, state)?;
             if !agent.handle.owns_hook(&*host, platform::parent_pid()) {

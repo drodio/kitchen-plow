@@ -43,7 +43,11 @@ if "--resume" in sys.argv and os.environ.get("PROFILE_SENTINEL") == "wrong-sessi
 if session == "missing-session":
     sys.exit(1)
 name = os.environ['KITCHEN_AGENT']
+if name == 'sous' and (fixture / 'exit-start').exists():
+    sys.exit(1)
 root = home / 'agents' / execution
+if name == 'sous':
+    (root / 'sous-pid').write_text(str(os.getpid()))
 if sys.argv[1:2] == ['resume']:
     # A real Codex UI takes a moment to start before it opens its thread.
     time.sleep(0.3)
