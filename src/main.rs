@@ -174,7 +174,8 @@ enum Action {
     },
     /// Show this kitchen's permissions setting and the file it came from.
     Config,
-    /// List known kitchens and running supervisors.
+    /// List known kitchens and running supervisors, what each kitchen's saved state says, and the
+    /// formats and commands this build has. Starts nothing and changes nothing.
     Ls,
     /// Free a cook that is idle on screen but still holds a ticket, is paused or is blocked:
     /// its open ticket is reported interrupted and its queue moves on.
@@ -306,6 +307,14 @@ fn roles(catalog: bool, home: Option<&std::path::Path>) -> Result<Value> {
     });
     Ok(json!({"roles": names, "custom": custom.collect::<Vec<_>>(), "errors": roles.errors()}))
 }
+/// The commands this build has, so a caller can tell whether one exists without running it.
+fn operations() -> Vec<String> {
+    <Cli as clap::CommandFactory>::command()
+        .get_subcommands()
+        .filter(|command| !command.is_hide_set())
+        .map(|command| command.get_name().to_owned())
+        .collect()
+}
 fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
     // Global flags can sit on either side of the subcommand, where clap doesn't check conflicts.
     if cli.kitchen.is_some() && cli.kitchen_id.is_some() {
@@ -313,7 +322,10 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
     }
     let root = home()?;
     if matches!(cli.command, Action::Ls) {
-        return output(&project::list(&root)?);
+        let mut listed = project::list(&root)?;
+        listed["formats"] = json!(protocol::FORMATS);
+        listed["operations"] = json!(operations());
+        return output(&listed);
     }
     if let Action::Update {
         restart_supervisors,

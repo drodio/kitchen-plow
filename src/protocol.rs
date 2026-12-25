@@ -38,6 +38,16 @@ pub const VERSION: u64 = 8;
 /// Version 13 saves the login each agent was hired on; a version 12 binary would drop it on save
 /// and start the agent on whichever login its shell had.
 pub const STATE_VERSION: u64 = 13;
+/// The newest request and state formats a build reads, which are also the ones it writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Formats {
+    pub request: u64,
+    pub state: u64,
+}
+pub const FORMATS: Formats = Formats {
+    request: VERSION,
+    state: STATE_VERSION,
+};
 /// One control-socket request. Variant and field names are the wire format; old clients send them
 /// without `version`, so fields they never sent need a default.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -253,7 +263,8 @@ fn read_up_to<T: DeserializeOwned>(value: Value, what: &str, newest: u64) -> Res
     serde_json::from_value(value).with_context(|| format!("invalid {what}"))
 }
 
-fn version_of(value: &Value, what: &str) -> Result<u64> {
+/// The version `value` is stamped with; 0 without a stamp.
+pub fn version_of(value: &Value, what: &str) -> Result<u64> {
     match value.get("version") {
         None => Ok(0),
         Some(version) => version

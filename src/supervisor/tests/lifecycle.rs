@@ -1,5 +1,6 @@
 use super::*;
-/// A host whose `stop` fails for one handle, the way a stuck pane refuses to close.
+/// A host whose `stop` fails for one handle, the way a stuck pane refuses to close, and whose
+/// `close` fails for the handle "host".
 struct FakeHost(Option<&'static str>);
 impl Host for FakeHost {
     fn start(&mut self, _: &crate::session::Launch) -> Result<String> {
@@ -18,6 +19,9 @@ impl Host for FakeHost {
         "fake".into()
     }
     fn close(&mut self) -> Result<()> {
+        if self.0 == Some("host") {
+            bail!("the host would not close");
+        }
         Ok(())
     }
 }
@@ -189,4 +193,53 @@ fn close_that_keeps_a_stuck_cook_records_the_departures_it_finished() {
         (last.agent.as_str(), &last.kind, last.reason.as_str()),
         ("flash", &LifecycleKind::ClockedOut, "clocked_out")
     );
+}
+
+/// The only kitchen `kitchen ls` finds beside `home`.
+fn listed(home: &TestHome) -> Value {
+    crate::project::list(home.root.path()).unwrap()["kitchens"][0].clone()
+}
+
+#[test]
+fn a_close_that_keeps_its_kitchen_lists_it_as_closed() {
+    let (home, mut s, _mock) = fixture();
+    let sous = s.state.agents.get_mut("sous").unwrap();
+    sous.backend = Backend::Claude;
+    sous.handle = Handle::Hosted("stuck".into());
+    s.host = Box::new(FakeHost(Some("stuck")));
+    s.opened(json!({})).unwrap();
+    assert_eq!(listed(&home)["lifecycle"], "running");
+    let closed = s.command(&request(json!({"op":"close"}))).unwrap();
+    assert_eq!(closed["deleted"], false, "{closed}");
+    assert_eq!(listed(&home)["lifecycle"], "closed");
+}
+
+#[test]
+fn a_suspend_or_close_cut_off_partway_is_not_listed_as_running() {
+    for (op, lifecycle) in [("suspend", "suspended"), ("close", "closed")] {
+        let (home, mut s, _mock) = fixture();
+        s.host = Box::new(FakeHost(Some("host")));
+        s.opened(json!({})).unwrap();
+        s.command(&request(json!({"op":op}))).unwrap_err();
+        assert_eq!(listed(&home)["lifecycle"], lifecycle, "{op}");
+    }
+}
+
+#[test]
+fn only_a_sous_with_a_saved_conversation_is_listed_as_resumable() {
+    let (home, mut s, _mock) = fixture();
+    let transcript = home.root.path().join("sous.jsonl");
+    let sous = s.state.agents.get_mut("sous").unwrap();
+    sous.session = Some("saved".into());
+    sous.transcript = Some(transcript.clone());
+    s.save().unwrap();
+    assert_eq!(listed(&home)["resumable"], false, "its file is missing");
+    std::fs::write(&transcript, "{}\n").unwrap();
+    assert_eq!(listed(&home)["resumable"], true);
+    s.state.agents.get_mut("sous").unwrap().session = None;
+    s.save().unwrap();
+    assert_eq!(listed(&home)["resumable"], false);
+    s.state.agents.clear();
+    s.save().unwrap();
+    assert_eq!(listed(&home)["resumable"], false);
 }

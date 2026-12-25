@@ -77,7 +77,7 @@ You rarely need these. Each prints indented JSON (`--pretty` is still accepted a
 | `kitchen release eng` | Frees a cook that is paused, blocked or idle but still holding a ticket. |
 | `kitchen clock-out eng` | Stops a cook and marks its unfinished tickets interrupted. |
 | `kitchen clock-out --idle-only eng` | Stops a cook only when the supervisor finds it idle with no unfinished work. |
-| `kitchen ls` | Lists your kitchens. A kitchen's `attach_command` opens it from any folder; it is `null` while the kitchen is stopped, or before any of its agents runs in the background (a sous opened in your terminal, no cook hired yet). |
+| `kitchen ls` | Lists your kitchens. A kitchen's `attach_command` opens it from any folder; it is `null` while the kitchen is stopped, or before any of its agents runs in the background (a sous opened in your terminal, no cook hired yet). It reads saved state only, so it also answers for a kitchen whose supervisor is gone; see [What `kitchen ls` reports](#what-kitchen-ls-reports). |
 
 `kitchen help COMMAND` shows every option.
 
@@ -90,6 +90,21 @@ kitchen schedule add mail-check --every 5m --run ./check-mail.sh
 `check-mail.sh` exits 0 and runs `kitchen ticket sous "New mail: ..."` only when there is some, so a quiet check costs
 no model turn. A command runs as an outside caller, so that ticket arrives `From: outside`. A failed run (nonzero
 exit, timeout) still tickets the schedule's `--to` with the end of its output, so don't print secrets.
+
+### What `kitchen ls` reports
+
+For each kitchen, from its saved state, starting nothing and changing nothing:
+
+- `lifecycle`: `running`, `suspended` or `closed`, whichever was last asked for, or `unknown` when the saved state
+  doesn't say. A supervisor that dies leaves `running`, so `running` with `"running": false` beside it means it crashed
+  or was killed.
+- `supervisor`: the last one that served the kitchen: an `id` made at each start, its `pid`, `started` and `boot`
+  (compare these, don't read them as times), its `build` and `formats`, and whether that same process is `alive`.
+- `resumable`: whether `kitchen open --resume` has a sous conversation to bring back, its transcript file included; `null`
+  when the state can't be read.
+- `state_format`: the format the saved state is stamped with (0 if from before stamps); `null` with no readable state.
+
+For the build you run: `formats`, the newest `request` and `state` formats it reads, and `operations`, its commands.
 
 ## Worktrees
 
