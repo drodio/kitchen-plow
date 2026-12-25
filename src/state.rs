@@ -55,6 +55,10 @@ pub struct Agent {
     /// The kitchen.json account a Claude or Codex cook was hired under, kept for every relaunch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// The login it was hired, moved or confirmed on. Absent on an agent saved before logins were,
+    /// which starts on whatever its account names now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<crate::binding::Binding>,
     /// `kitchen move` changed `account`; the session relaunches on it once its turn has ended.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub moving: bool,
@@ -89,6 +93,9 @@ pub struct LeadCutover {
     /// This execution belongs to a rejected replacement, even while an explicit retry stops it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub failed_replacement: bool,
+    /// The replacement's login, which becomes the sous's once it checks in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<crate::binding::Binding>,
 }
 
 impl LeadCutover {
@@ -253,6 +260,9 @@ pub struct State {
     /// Where the kitchen runs its agents, saved by its first open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<crate::settings::Host>,
+    /// The user's own login for this kitchen, saved with its sous.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_login: Option<crate::binding::OwnLogin>,
     pub agents: BTreeMap<String, Agent>,
     pub tickets: Vec<Ticket>,
     pub reports: Vec<Report>,

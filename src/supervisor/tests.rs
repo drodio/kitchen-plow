@@ -3580,7 +3580,6 @@ fn a_move_clears_the_pause_however_the_cook_is_started_again() {
         platform::kill(pid);
         let started = std::time::Instant::now();
         if by_hand {
-            s.claude.login_checked = true;
             s.resume_agent("eng", None).unwrap();
         }
         while s.state.agents["eng"].restarting && started.elapsed() < Duration::from_secs(20) {

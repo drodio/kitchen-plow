@@ -1,6 +1,11 @@
 use crate::session::{Adapter, Backend, Events, Lifecycle};
 use crate::state::{Agent, BlockKind, Report, State, Ticket};
-use crate::{platform, session::Launch, settings::Permissions};
+use crate::{
+    binding::{self, Binding, Folder, Refusal, Who},
+    platform,
+    session::Launch,
+    settings::Permissions,
+};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -124,13 +129,10 @@ pub fn signals<'a>(state: &State, event: &'a Value, key: &'a str) -> Events<'a> 
     facts
 }
 
-#[derive(Default)]
-pub struct Claude {
-    /// Set for one launch whose caller has just checked the login itself.
-    pub login_checked: bool,
-}
+pub struct Claude;
 impl Adapter for Claude {
     fn hire(&mut self, home: &Path, _: &State, agent: &mut Agent) -> Result<Option<Launch>> {
+        agent.binding = Some(bind(home, agent, &agent.account, check_login)?);
         self.launch(home, agent, false).map(Some)
     }
     fn reopen(&mut self, _: &Path, _: &State, agent: &Agent) -> Result<()> {
@@ -140,9 +142,6 @@ impl Adapter for Claude {
         Ok(())
     }
     fn launch(&mut self, home: &Path, agent: &Agent, resume: bool) -> Result<Launch> {
-        if !std::mem::take(&mut self.login_checked) {
-            check_login()?;
-        }
         launch(home, agent, agent.session.as_deref().filter(|_| resume))
     }
     fn turns_outlive_ui(&self) -> bool {
@@ -586,8 +585,23 @@ pub fn launch(home: &Path, agent: &crate::state::Agent, resume: Option<&str>) ->
     }
     if let Some(account) = &agent.account {
         through_account(&mut launch, &file, home, account)?;
+    } else if let Some(binding) = &agent.binding {
+        on_own_login(&mut launch, binding);
     }
     Ok(launch)
+}
+/// Starts `launch` on the user's own login as `binding` saved it, whatever this supervisor or its
+/// host inherited.
+fn on_own_login(launch: &mut Launch, binding: &Binding) {
+    launch.unset = vec!["CLAUDE_CONFIG_DIR".into()];
+    if let Some(folder) = &binding.folder.set {
+        launch
+            .env
+            .insert("CLAUDE_CONFIG_DIR".into(), folder.display().to_string());
+    }
+    if binding.who.is_some() {
+        (launch.unset).extend(binding::LOGIN_VARS.iter().map(|v| v.to_string()));
+    }
 }
 /// Starts `launch` through `account`'s launcher, which chooses the login, then execs the command
 /// line it is given. Returns the config folder the launcher is handed.
@@ -1143,12 +1157,242 @@ pub fn catalog(home: Option<&Path>) -> Result<Value> {
     Ok(json!({"specVersion":"0.9","entries":entries,"errors":roles.errors()}))
 }
 
-/// The config folder a cook on the user's own login reads: the supervisor's `CLAUDE_CONFIG_DIR`,
+/// The config folder an agent on the user's own login reads: `CLAUDE_CONFIG_DIR` when it is set,
 /// else `~/.claude`.
+fn own_folder(set: Option<PathBuf>) -> Folder {
+    let path = (set.clone())
+        .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".claude"));
+    Folder { set, path }
+}
 pub fn own_config_dir() -> PathBuf {
-    env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".claude"))
+    own_folder(env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from)).path
+}
+
+/// What Claude says about the login a launch would use.
+struct SignIn {
+    /// `CLAUDE_CONFIG_DIR` as Claude was given it.
+    folder: Option<PathBuf>,
+    /// Whether a variable, rather than the folder, may sign it in or send its login elsewhere.
+    in_environment: bool,
+    /// None when Claude gave no answer.
+    logged_in: Option<bool>,
+    /// The email and organization, which Claude gives for a login kept in a folder.
+    who: Option<[String; 2]>,
+}
+/// Asks Claude who is signed in, started just as `agent` would be on `account` with `saved`, or
+/// with what it inherits when nothing is saved. None if it can't be asked.
+fn ask_sign_in(
+    home: &Path,
+    agent: &Agent,
+    account: &Option<String>,
+    saved: Option<&Binding>,
+) -> Result<Option<SignIn>> {
+    const MARK: &str = "kitchen asks who is signed in";
+    let program = String::from("claude");
+    #[cfg(feature = "test-host")]
+    let program = env::var("KITCHEN_TEST_AGENT").unwrap_or(program);
+    // Unit tests never reach the login of whoever runs them.
+    #[cfg(test)]
+    if program == "claude" {
+        return Ok(None);
+    }
+    let script = format!(
+        r#"printf '\n%s\n' "$1"
+if [ -n "${{CLAUDE_CONFIG_DIR+x}}" ]; then printf 'set %s\n' "$CLAUDE_CONFIG_DIR"; else echo unset; fi
+login=folder; for v in $(compgen -e); do case $v in {}) login=environment;; esac; done; echo $login
+exec "$0" auth status --json"#,
+        binding::LOGIN_VARS.join("|")
+    );
+    let mut ask = Launch {
+        program: "bash".into(),
+        args: vec!["-c".into(), script, program, MARK.into()],
+        env: crate::session::environment(home, &agent.name, &agent.execution)?,
+        unset: Vec::new(),
+        cwd: agent.cwd.clone(),
+    };
+    match (account, saved) {
+        (Some(account), _) => {
+            let file = crate::kitchen_json::read(home)?;
+            through_account(&mut ask, &file, home, account)?;
+        }
+        (None, Some(binding)) => on_own_login(&mut ask, binding),
+        (None, None) => {}
+    }
+    let mut command = ask.command();
+    // A launcher handles credentials, so nothing it says is logged or reported.
+    (command.stdin(std::process::Stdio::null())).stderr(std::process::Stdio::null());
+    let run = output_within(&mut command, std::time::Duration::from_secs(30))
+        .context("asking Claude who is signed in")?;
+    let Some((_, stdout)) = run else {
+        return Ok(None);
+    };
+    let stdout = String::from_utf8_lossy(&stdout);
+    let Some((_, answer)) = stdout.rsplit_once(&format!("\n{MARK}\n")) else {
+        return Ok(None);
+    };
+    let mut lines = answer.splitn(3, '\n');
+    let folder = lines.next().and_then(|l| l.strip_prefix("set "));
+    let in_environment = lines.next() == Some("environment");
+    let status: Value = serde_json::from_str(lines.next().unwrap_or("")).unwrap_or_default();
+    let text = |key: &str| status[key].as_str().filter(|v| !v.is_empty());
+    Ok(Some(SignIn {
+        folder: folder.map(PathBuf::from),
+        in_environment,
+        logged_in: status["loggedIn"].as_bool(),
+        who: text("email").map(|email| [email.into(), text("orgId").unwrap_or("").into()]),
+    }))
+}
+/// The folder and launcher `account` names now, the launcher as a keyed hash.
+fn named_login(home: &Path, account: &str, create: bool) -> Result<(Folder, String)> {
+    let file = crate::kitchen_json::read(home)?;
+    let folder = Folder::named(file.account_config_dir(home, account)?);
+    let launcher: Vec<&str> = file.launcher(account)?.iter().map(String::as_str).collect();
+    Ok((folder, binding::keyed(home, &launcher, create)?))
+}
+/// Who `found` says is signed in, or else who kitchen.json says `account` is.
+fn who(
+    home: &Path,
+    account: &Option<String>,
+    found: Option<&SignIn>,
+    create: bool,
+) -> Result<Option<Who>> {
+    if let Some([email, organization]) = found.and_then(|f| f.who.as_ref()) {
+        let hash = binding::keyed(home, &["claude", email, organization], create)?;
+        return Ok(Some(Who::Reported(hash)));
+    }
+    let Some(account) = account else {
+        return Ok(None);
+    };
+    let file = crate::kitchen_json::read(home)?;
+    (file.identity(account))
+        .map(|id| binding::keyed(home, &["declared", id], create).map(Who::Declared))
+        .transpose()
+}
+/// The login `agent` would start on now under `account`, to be saved as its own.
+pub fn bind(
+    home: &Path,
+    agent: &Agent,
+    account: &Option<String>,
+    own_login: fn() -> Result<()>,
+) -> Result<Binding> {
+    let named = (account.as_ref())
+        .map(|account| named_login(home, account, true))
+        .transpose()?;
+    let found = ask_sign_in(home, agent, account, None)?;
+    let signed_out = found.as_ref().is_some_and(|f| f.logged_in == Some(false));
+    if let Some((folder, launcher)) = named {
+        // A new account's folder has no login until someone answers Claude's first screens.
+        let who = if signed_out {
+            None
+        } else {
+            who(home, account, found.as_ref(), true)?
+        };
+        return Ok(Binding {
+            account: account.clone(),
+            folder,
+            launcher: Some(launcher),
+            who,
+        });
+    }
+    if signed_out {
+        bail!("Claude is not logged in; sign in before opening a kitchen");
+    }
+    let in_folder = found.as_ref().filter(|f| !f.in_environment);
+    let who = who(home, account, in_folder, true)?;
+    if who.is_none() {
+        own_login()?;
+    }
+    let set = match found {
+        Some(found) => found.folder,
+        None => env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from),
+    };
+    Ok(Binding {
+        account: None,
+        folder: own_folder(set),
+        launcher: None,
+        who,
+    })
+}
+/// Refuses `agent` when its saved login is no longer the one it would start on.
+fn verify(
+    home: &Path,
+    agent: &Agent,
+    saved: &Binding,
+    own_login: fn() -> Result<()>,
+) -> Result<()> {
+    let name = &agent.name;
+    let accept = format!(
+        "Sign in to the right account, or run kitchen confirm-account {name} to continue on this one"
+    );
+    let uncompared = |e: anyhow::Error| {
+        Refusal::unknown(format!(
+            "kitchen can't tell whether {name}'s login is the one it was hired on: {e:#}. {accept}."
+        ))
+    };
+    if let Some(account) = &saved.account {
+        // An account that is gone or unusable says so itself.
+        crate::kitchen_json::read(home)?.account_config_dir(home, account)?;
+        let (folder, launcher) = named_login(home, account, false).map_err(uncompared)?;
+        if folder != saved.folder || Some(launcher) != saved.launcher {
+            return Err(Refusal::mismatch(format!(
+                "account {account} in kitchen.json has another launcher or config_dir than when {name} was hired on it. Put it back, or run kitchen confirm-account {name} to continue on the new one."
+            )));
+        }
+    } else if saved.folder.set.is_none() && own_folder(None) != saved.folder {
+        return Err(Refusal::mismatch(format!(
+            "{name} was hired on the login in {}, but HOME now names another folder",
+            saved.folder.path.display()
+        )));
+    }
+    let Some(was) = &saved.who else {
+        return if saved.account.is_none() {
+            own_login()
+        } else {
+            Ok(())
+        };
+    };
+    let found = ask_sign_in(home, agent, &saved.account, Some(saved))?;
+    let folder = saved.folder.path.display();
+    if found.as_ref().is_some_and(|f| f.logged_in == Some(false)) {
+        return Err(Refusal::signed_out(format!(
+            "Claude is signed out in {folder}, where {name} was hired. Sign in there again."
+        )));
+    }
+    match (
+        was,
+        who(home, &saved.account, found.as_ref(), false).map_err(uncompared)?,
+    ) {
+        (was, Some(is)) if *was == is => Ok(()),
+        (Who::Reported(_), Some(Who::Reported(_))) => Err(Refusal::mismatch(format!(
+            "Claude in {folder} is signed in to a different account than when {name} was hired. {accept}."
+        ))),
+        _ => Err(Refusal::unknown(format!(
+            "kitchen can't confirm that Claude's account in {folder} is the one {name} was hired on. {accept}."
+        ))),
+    }
+}
+/// The login check for one launch, done.
+pub struct Checked(
+    /// The login to save with the agent; none for one saved before logins were, which starts on
+    /// whatever its account names until someone confirms it.
+    pub Option<Binding>,
+);
+/// Checks the login `agent` starts on next, under `account`. `moved` says that a move chose it.
+pub fn check_binding(
+    home: &Path,
+    agent: &Agent,
+    account: &Option<String>,
+    moved: bool,
+    own_login: fn() -> Result<()>,
+) -> Result<Checked> {
+    match &agent.binding {
+        Some(saved) if saved.account == *account => {
+            verify(home, agent, saved, own_login)?;
+            Ok(Checked(Some(saved.clone())))
+        }
+        None if !moved => own_login().map(|()| Checked(None)),
+        _ => bind(home, agent, account, own_login).map(|new| Checked(Some(new))),
+    }
 }
 
 pub fn can_resume(agent: &crate::state::Agent) -> bool {
@@ -1158,6 +1402,54 @@ pub fn can_resume(agent: &crate::state::Agent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A tmux server keeps the variables of the shell that first started it, whatever the
+    /// supervisor's are now.
+    #[test]
+    fn an_agent_on_your_own_login_drops_the_login_its_host_inherited() {
+        let run = |set: Option<&str>, who: Option<Who>| {
+            let mut launch = Launch {
+                program: "/usr/bin/env".into(),
+                args: Vec::new(),
+                env: Default::default(),
+                unset: Vec::new(),
+                cwd: "/".into(),
+            };
+            let binding = Binding {
+                account: None,
+                folder: own_folder(set.map(PathBuf::from)),
+                launcher: None,
+                who,
+            };
+            on_own_login(&mut launch, &binding);
+            let mut command = launch.command();
+            command
+                .env_clear()
+                .env("PATH", env::var_os("PATH").unwrap());
+            for name in ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"] {
+                command.env(name, "/other");
+            }
+            let out = command.env("AWS_PROFILE", "/other").output().unwrap();
+            let out = String::from_utf8(out.stdout).unwrap();
+            let mut kept: Vec<_> = out
+                .lines()
+                .filter(|l| l.starts_with("CLAUDE") || l.starts_with("AWS"))
+                .map(String::from)
+                .collect();
+            kept.sort();
+            kept
+        };
+        let known = || Some(Who::Reported("hash".into()));
+        assert_eq!(run(None, known()), ["AWS_PROFILE=/other"]);
+        assert_eq!(
+            run(Some("/mine"), known()),
+            ["AWS_PROFILE=/other", "CLAUDE_CONFIG_DIR=/mine"]
+        );
+        // Here the variables may be the login itself.
+        assert_eq!(
+            run(None, None),
+            ["AWS_PROFILE=/other", "CLAUDE_CODE_OAUTH_TOKEN=/other"]
+        );
+    }
     #[test]
     fn the_global_review_setting_chooses_the_sous_review_guidance() {
         let root = tempfile::tempdir().unwrap();

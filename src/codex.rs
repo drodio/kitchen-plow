@@ -425,7 +425,8 @@ fn overlay(home: &Path, directory: &Path) -> Result<Value> {
     }
     Ok(config)
 }
-fn codex_home() -> Result<std::path::PathBuf> {
+/// The user's own Codex folder.
+pub fn codex_home() -> Result<std::path::PathBuf> {
     let path: PathBuf = match env::var_os("CODEX_HOME") {
         Some(home) => home.into(),
         None => {
@@ -442,10 +443,18 @@ fn codex_home() -> Result<std::path::PathBuf> {
 
 /// The folder an agent's Codex saves its conversations in.
 pub fn home_of(home: &Path, agent: &Agent) -> Result<PathBuf> {
-    match &agent.account {
-        Some(name) => crate::kitchen_json::read(home)?.codex_home(name),
-        None => codex_home(),
+    let saved = agent.binding.as_ref().map(|b| b.folder.path.clone());
+    let Some(name) = &agent.account else {
+        return saved.map_or_else(codex_home, Ok);
+    };
+    let named = crate::kitchen_json::read(home)?.codex_home(name)?;
+    if saved.is_some_and(|saved| saved != named) {
+        return Err(crate::binding::Refusal::mismatch(format!(
+            "account {name} in kitchen.json has another codex_home than when {} was hired on it. Put it back, or clock {} out and hire it again.",
+            agent.name, agent.name
+        )));
     }
+    Ok(named)
 }
 
 /// The login folder an agent runs with. A named account's agent is also told the default one, so a
@@ -548,20 +557,16 @@ impl Runtime {
         let directory = match self.bindings.get(&agent.execution) {
             Some(path) => path.clone(),
             None => {
-                let path = match &agent.account {
-                    Some(name) => {
-                        let path = crate::kitchen_json::read(home)?.codex_home(name)?;
-                        // A default daemon may inherit its terminal's API-key login. A named
-                        // profile must never share that daemon and depend on which cook came first.
-                        if path == codex_home()? {
-                            bail!(
-                                "Codex account {name} uses the default CODEX_HOME; hire without --account or choose a separate login folder"
-                            );
-                        }
-                        path
-                    }
-                    None => codex_home()?,
-                };
+                let path = home_of(home, agent)?;
+                // A default daemon may inherit its terminal's API-key login. A named profile must
+                // never share that daemon and depend on which cook came first.
+                if let Some(name) = &agent.account
+                    && path == codex_home()?
+                {
+                    bail!(
+                        "Codex account {name} uses the default CODEX_HOME; hire without --account or choose a separate login folder"
+                    );
+                }
                 self.bindings.insert(agent.execution.clone(), path.clone());
                 path
             }
@@ -578,7 +583,7 @@ impl Runtime {
     fn existing(&mut self, agent: &Agent) -> Result<&mut AccountRuntime> {
         let directory = self.bindings.get(&agent.execution).cloned().or_else(|| {
             if agent.account.is_none() {
-                codex_home().ok()
+                home_of(Path::new(""), agent).ok()
             } else {
                 None
             }
@@ -676,6 +681,13 @@ impl Adapter for Runtime {
     fn hire(&mut self, home: &Path, state: &State, agent: &mut Agent) -> Result<Option<Launch>> {
         self.for_agent(home, agent)?;
         let directory = self.bindings[&agent.execution].clone();
+        // Codex signs in within its folder, so the folder is what every later start goes back to.
+        agent.binding = Some(crate::binding::Binding {
+            account: agent.account.clone(),
+            folder: crate::binding::Folder::named(directory.clone()),
+            launcher: None,
+            who: None,
+        });
         let group = self.group(state, &directory);
         self.accounts
             .get_mut(&directory)

@@ -14,6 +14,7 @@ test-host = []
 anyhow = "1"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
+hmac = "0.12"
 libc = "0.2"
 minisign-verify = "0.3.0"
 serde = { version = "1", features = ["derive"] }
