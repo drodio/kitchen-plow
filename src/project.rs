@@ -769,8 +769,9 @@ fn saved(home: &Path) -> (Option<crate::state::State>, Option<u64>) {
     (state, format)
 }
 
-/// What is saved about each kitchen. It asks no supervisor and writes nothing, so it also answers
-/// for a kitchen whose supervisor died or whose state is from a newer build.
+/// What is saved about each kitchen. It asks no supervisor, so it also answers for a kitchen whose
+/// supervisor died or whose state is from a newer build. For `attach_command` it asks a running
+/// kitchen's host, which may create the runtime folder.
 pub fn list(root: &Path) -> Result<serde_json::Value> {
     let mut kitchens = Vec::new();
     for home in homes(root)? {

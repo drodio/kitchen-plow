@@ -77,7 +77,7 @@ You rarely need these. Each prints indented JSON (`--pretty` is still accepted a
 | `kitchen release eng` | Frees a cook that is paused, blocked or idle but still holding a ticket. |
 | `kitchen clock-out eng` | Stops a cook and marks its unfinished tickets interrupted. |
 | `kitchen clock-out --idle-only eng` | Stops a cook only when the supervisor finds it idle with no unfinished work. |
-| `kitchen ls` | Lists your kitchens. A kitchen's `attach_command` opens it from any folder; it is `null` while the kitchen is stopped, or before any of its agents runs in the background (a sous opened in your terminal, no cook hired yet). It reads saved state only, so it also answers for a kitchen whose supervisor is gone; see [What `kitchen ls` reports](#what-kitchen-ls-reports). |
+| `kitchen ls` | Lists your kitchens. A kitchen's `attach_command` opens it from any folder; it is `null` while the kitchen is stopped, or before any of its agents runs in the background (a sous opened in your terminal, no cook hired yet). It asks no supervisor, so it also answers for a kitchen whose supervisor is gone; see [What `kitchen ls` reports](#what-kitchen-ls-reports). |
 
 `kitchen help COMMAND` shows every option.
 
@@ -93,7 +93,7 @@ exit, timeout) still tickets the schedule's `--to` with the end of its output, s
 
 ### What `kitchen ls` reports
 
-For each kitchen, from its saved state, starting nothing and changing nothing:
+For each kitchen, from its saved state, with no supervisor asked:
 
 - `lifecycle`: `running`, `suspended` or `closed`, whichever was last asked for, or `unknown` when the saved state
   doesn't say. A supervisor that dies leaves `running`, so `running` with `"running": false` beside it means it crashed
@@ -102,7 +102,11 @@ For each kitchen, from its saved state, starting nothing and changing nothing:
   (compare these, don't read them as times), its `build` and `formats`, and whether that same process is `alive`.
 - `resumable`: whether `kitchen open --resume` has a sous conversation to bring back, its transcript file included; `null`
   when the state can't be read.
-- `state_format`: the format the saved state is stamped with (0 if from before stamps); `null` with no readable state.
+- `state_format`: the format the saved state is stamped with (0 if from before stamps); `null` with no state
+  file or when its stamp can't be read. A format this build doesn't support still shows its number.
+
+For `attach_command`, `ls` also checks a running kitchen's host (`tmux has-session` in tmux). It may create Kitchen's
+home and runtime folders.
 
 For the build you run: `formats`, the newest `request` and `state` formats it reads, and `operations`, its commands.
 

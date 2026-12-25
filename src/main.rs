@@ -175,7 +175,8 @@ enum Action {
     /// Show this kitchen's permissions setting and the file it came from.
     Config,
     /// List known kitchens and running supervisors, what each kitchen's saved state says, and the
-    /// formats and commands this build has. Starts nothing and changes nothing.
+    /// formats and commands this build has. Asks no supervisor. Checks a running kitchen's session
+    /// host for its attach command, and may create Kitchen's home and runtime folders.
     Ls,
     /// Free a cook that is idle on screen but still holds a ticket, is paused or is blocked:
     /// its open ticket is reported interrupted and its queue moves on.
