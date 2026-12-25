@@ -4,7 +4,9 @@ import type { Register } from 'claude-code'
 // <key>.json. The mod claims one by renaming it to <key>.claimed, which only one caller can do,
 // so a reload, restart or overlapping timer never submits it twice, and one the supervisor
 // withdrew first is never claimed. The claim is touched to record when it was taken. Once the
-// submit settles it writes <key>.accepted (the prompt's turn has started) or <key>.refused.
+// submit settles it writes <key>.accepted (the prompt's turn has started), <key>.not_submitted (it
+// never reached Claude, or a prompt hook dropped it) or <key>.unknown (the submit gave an error,
+// which can come after Claude took the prompt). Only not_submitted lets kitchen send it again.
 // The mailbox waits SUBMIT_TIMEOUT_MS for a submit, then moves on while that submit goes on and
 // records its own outcome when it settles.
 // After a Stop (Esc, Ctrl+C) Claude drops every plugin prompt until a person sends input, so
@@ -21,7 +23,7 @@ const SUBMIT_TIMEOUT_MS = 60_000
 // Each listing, claim, touch and marker call gets STEP_TIMEOUT_MS. A call that never answers (seen
 // on a Mac under very heavy load) would otherwise hold the tick, and with it every later claim, for good.
 // The tick gives up on it, and the next tick starts afresh. A claim that gave no answer may still
-// land, so its delivery is recorded as refused (never submitted) and not tried again; a touch
+// land, so its delivery is recorded as not submitted and not tried again under that key; a touch
 // that gave none only loses the claim's time.
 const STEP_TIMEOUT_MS = 20_000
 /** A step that gave no answer in STEP_TIMEOUT_MS; it may still finish. */
@@ -60,18 +62,20 @@ export const register: Register = on => {
     const deliver = async (key: string, at: (step: string) => void) => {
       let outcome = 'accepted'
       let detail = ''
+      let submitting = false
       at(`reading ${key}`)
       try {
         const delivery = JSON.parse(await $.fs.read(`${box}/${key}.claimed`))
         if (delivery.execution !== execution) {
-          ;[outcome, detail] = ['refused', 'the delivery names another session']
+          ;[outcome, detail] = ['not_submitted', 'the delivery names another session']
         } else {
           at(`submitting ${key}`)
+          submitting = true
           const submitted = await $.prompt.submit({ text: delivery.text, asUser: true })
-          if ('drop' in submitted) [outcome, detail] = ['refused', `a prompt hook dropped it: ${submitted.drop}`]
+          if ('drop' in submitted) [outcome, detail] = ['not_submitted', `a prompt hook dropped it: ${submitted.drop}`]
         }
       } catch (error) {
-        ;[outcome, detail] = ['refused', String(error)]
+        ;[outcome, detail] = [submitting ? 'unknown' : 'not_submitted', String(error)]
       }
       // The supervisor settles a claim left without an outcome, so a failed write is shown here.
       at(`recording the outcome of ${key}`)
@@ -156,14 +160,14 @@ export const register: Register = on => {
         for (const name of [...names].sort()) {
           const key = name.slice(0, -'.json'.length)
           if (stopped || dialog) break
-          if (!name.endsWith('.json') || names.has(`${key}.claimed`) || names.has(`${key}.refused`)) continue
+          if (!name.endsWith('.json') || names.has(`${key}.claimed`) || names.has(`${key}.not_submitted`)) continue
           step = `claiming ${key}`
           const claim = await within('claiming a delivery', $.process.run(['/bin/mv', `${box}/${name}`, `${box}/${key}.claimed`])).catch(
             async (error: unknown) => {
               // A claim that failed outright didn't land, so the next tick tries it again.
               if (error instanceof NoAnswer) {
                 step = `recording the refusal of ${key}`
-                await within('recording a refusal', $.fs.write(`${box}/${key}.refused`, `${error.message}; it was not submitted`)).catch(() => {})
+                await within('recording a refusal', $.fs.write(`${box}/${key}.not_submitted`, `${error.message}; it was not submitted`)).catch(() => {})
               }
               throw error
             },

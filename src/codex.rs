@@ -1175,7 +1175,7 @@ impl Adapter for AccountRuntime {
     }
     fn deliver(&mut self, home: &Path, agent: &Agent, t: &Ticket) -> Result<Option<String>> {
         let dirs = session::shared_dirs(home)?;
-        let text = format!("Kitchen ticket {}\n{}", t.id, t.text);
+        let text = format!("Kitchen ticket {}\n{}{}", t.id, t.sent_again_note(), t.text);
         self.client()?.start_turn(agent, &text, &dirs).map(Some)
     }
     fn poll(&mut self, home: &Path, state: &State) -> Result<Events<'static>> {

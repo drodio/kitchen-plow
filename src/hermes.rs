@@ -496,8 +496,8 @@ impl Adapter for Hermes {
             .is_some_and(|c| c.turn.is_none())
     }
     fn deliver(&mut self, _: &Path, agent: &Agent, t: &Ticket) -> Result<Option<String>> {
-        let text = format!("Kitchen ticket {}\n{}", t.id, t.text);
-        self.prompt(agent, &format!("ticket {}", t.id), &text)
+        let text = format!("Kitchen ticket {}\n{}{}", t.id, t.sent_again_note(), t.text);
+        self.prompt(agent, &format!("ticket {}", t.delivery_key()), &text)
             .map(Some)
     }
     fn poll(&mut self, home: &Path, state: &State) -> Result<Events<'static>> {

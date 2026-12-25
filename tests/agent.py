@@ -120,7 +120,7 @@ for key, delivery in deliveries():
     prompt = str(uuid.uuid4())
     hook('UserPromptSubmit', prompt_id=prompt, prompt=text)
     if 'VETO' in text:
-        (mailbox / (key + '.refused')).write_text('a prompt hook dropped it: vetoed')
+        (mailbox / (key + '.not_submitted')).write_text('a prompt hook dropped it: vetoed')
         continue
     (mailbox / (key + '.accepted')).touch()
     if name == 'sous' and text.endswith('\nHOLD_SOUS_TURN'):

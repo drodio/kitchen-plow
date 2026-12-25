@@ -88,7 +88,8 @@ fn stop(agent: &Agent, host: &mut dyn Host) -> Result<()> {
     }
     Ok(())
 }
-/// Only looks at the kitchen, or at the screen of a sous waiting for an answer before it can start.
+/// Only looks at the kitchen, or at the screen of a sous waiting for an answer before it can start,
+/// or changes a hold, which has a file of its own: a stop never waits for an open.
 fn leaves_state_alone(request: &Request) -> bool {
     matches!(
         request,
@@ -105,6 +106,8 @@ fn leaves_state_alone(request: &Request) -> bool {
             | Request::Press { .. }
             | Request::Type { .. }
             | Request::ScheduleLs
+            | Request::Hold { .. }
+            | Request::LiftHold { .. }
     )
 }
 

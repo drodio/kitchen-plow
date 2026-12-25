@@ -68,14 +68,14 @@ test('a submit held past the timeout lets the mailbox go on and still records it
   expect(submitted).toEqual(['first'])
   await clock.advance(60_000)
   await clock.advance(1000)
-  // The held submit is never refused; the next delivery goes ahead of it.
+  // The held submit is never settled; the next delivery goes ahead of it.
   expect(submitted).toEqual(['first', 'second'])
   expect(box.has('t2.accepted')).toBe(true)
-  expect(box.has('t1.accepted') || box.has('t1.refused')).toBe(false)
+  expect(box.has('t1.accepted') || box.has('t1.not_submitted') || box.has('t1.unknown')).toBe(false)
   settle()
   await clock.settle()
   expect(box.has('t1.accepted')).toBe(true)
-  expect(box.has('t1.refused')).toBe(false)
+  expect(box.has('t1.not_submitted')).toBe(false)
 })
 
 test('a delivery that names another session is refused without a submit', async ($, on) => {
@@ -86,8 +86,24 @@ test('a delivery that names another session is refused without a submit', async 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await clock.advance(1000)
   expect(submitted).toEqual([])
-  expect(box.get('t1.refused')).toBe('the delivery names another session')
+  expect(box.get('t1.not_submitted')).toBe('the delivery names another session')
   expect(box.has('t1.accepted')).toBe(false)
+})
+
+test('a submit that gives an error after Claude took the prompt is not called refused', async ($, on) => {
+  const clock = mock.clock(on)
+  const box = mailbox(on, { 't1.json': delivery('taken') })
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => {
+    submitted.push(e.text)
+    throw new Error('socket closed')
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(1000)
+  await clock.advance(1000)
+  expect(submitted).toEqual(['taken'])
+  expect(box.has('t1.unknown')).toBe(true)
+  expect(box.has('t1.not_submitted') || box.has('t1.accepted')).toBe(false)
 })
 
 test('a delivery a prompt hook drops is refused with the hook reason', async ($, on) => {
@@ -96,7 +112,7 @@ test('a delivery a prompt hook drops is refused with the hook reason', async ($,
   on('prompt.submit', () => ({ drop: 'blocked by policy' }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await clock.advance(1000)
-  expect(box.get('t1.refused')).toBe('a prompt hook dropped it: blocked by policy')
+  expect(box.get('t1.not_submitted')).toBe('a prompt hook dropped it: blocked by policy')
   expect(box.has('t1.accepted')).toBe(false)
 })
 
@@ -180,7 +196,7 @@ test('a claim that never answers is refused, not lost, and the mailbox goes on',
   on('ui.toast', (_, e) => (toasts.push(String(e.text ?? e)), { value: undefined }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await clock.advance(21_000)
-  expect(box.get('t1.refused')).toContain('gave no answer')
+  expect(box.get('t1.not_submitted')).toContain('gave no answer')
   expect(toasts).toHaveLength(1)
   await clock.advance(2000)
   // Refused, so never tried again or submitted.
@@ -213,7 +229,7 @@ test('a claim that fails outright is tried again on the next tick', async ($, on
   on('ui.toast', () => ({ value: undefined }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await clock.advance(1000)
-  expect(box.has('t1.refused')).toBe(false)
+  expect(box.has('t1.not_submitted')).toBe(false)
   await clock.advance(1000)
   expect(submitted).toEqual(['second try'])
   expect(box.has('t1.accepted')).toBe(true)
@@ -524,7 +540,7 @@ test('the last check record tells a held touch and a held refusal from the claim
     },
     undefined,
     name => {
-      if (name === 't2.refused') return new Promise<void>(() => {})
+      if (name === 't2.not_submitted') return new Promise<void>(() => {})
     },
   )
   on('prompt.submit', (_, e) => ({ text: e.text }))
