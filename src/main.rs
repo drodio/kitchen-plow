@@ -1,5 +1,6 @@
 mod acp;
 mod agy;
+mod binding;
 mod claude;
 mod codex;
 mod context;
@@ -122,6 +123,9 @@ enum Action {
         #[arg(long)]
         cutover: bool,
     },
+    /// Save the Claude login an agent's account is signed in to now as the agent's own. Kitchen
+    /// then refuses to start it on any other login.
+    ConfirmAccount { name: String },
     /// Queue a task for a cook or another kitchen’s sous.
     Ticket {
         name: String,
@@ -488,6 +492,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
                 Request::Move { name, account }
             }
         }
+        Action::ConfirmAccount { name } => Request::ConfirmAccount { name },
         Action::Ticket {
             name,
             text,
@@ -760,6 +765,10 @@ fn main() {
                 env::set_var("CODEX_HOME", home);
                 env::remove_var(codex::DEFAULT_HOME);
             }
+        }
+        if let Some(home) = env::var_os("KITCHEN_INSTANCE") {
+            // SAFETY: as above.
+            unsafe { binding::restore_environment(&PathBuf::from(home)) };
         }
     }
     match command.as_deref() {

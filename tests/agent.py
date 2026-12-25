@@ -11,6 +11,20 @@ import time
 import threading
 import uuid
 
+if sys.argv[1:3] == ['auth', 'status']:
+    # As Claude does, it names who is signed in only for a login kept in its folder.
+    folder = Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude')
+    if os.environ.get('CLAUDE_CODE_OAUTH_TOKEN'):
+        status = dict(loggedIn=True, authMethod='oauth_token')
+    elif (folder / 'signed-out').exists():
+        status = dict(loggedIn=False, authMethod='none')
+    else:
+        who = folder / 'signed-in-as'
+        email = who.read_text() if who.exists() else 'you@example.com'
+        status = dict(loggedIn=True, authMethod='claude.ai', email=email, orgId='org-1')
+    print(json.dumps(status, indent=2))
+    sys.exit(0 if status['loggedIn'] else 1)
+
 home = Path(os.environ['KITCHEN_INSTANCE'])
 # The fixture owns these processes even if its supervisor dies before teardown.
 fixture = Path(os.environ['KITCHEN_HOME'])

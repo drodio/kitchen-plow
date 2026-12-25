@@ -34,6 +34,9 @@ struct Account {
     launcher: Vec<String>,
     /// The folder Claude reads when the account keeps its own login and conversation files.
     config_dir: Option<PathBuf>,
+    /// Who the launcher signs in, for a login Claude can't name, such as a token. Any text that
+    /// changes whenever the login behind the launcher does.
+    identity: Option<String>,
     /// Codex owns the login and daemon in this folder; kitchen never reads its credentials.
     codex_home: Option<PathBuf>,
 }
@@ -293,6 +296,11 @@ impl File {
                 )
             }
         }
+    }
+
+    /// The `identity` account `name` gives its login.
+    pub fn identity(&self, name: &str) -> Option<&str> {
+        self.accounts.get(name)?.identity.as_deref()
     }
 
     pub fn account_config_dir(&self, home: &Path, name: &str) -> Result<PathBuf> {

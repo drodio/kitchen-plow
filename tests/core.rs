@@ -472,8 +472,8 @@ fn hook_ignores_state_from_a_newer_kitchen() {
         (9, true),
         (10, true),
         (11, true),
-        (12, true),
-        (13, false),
+        (13, true),
+        (14, false),
         (0, false),
     ] {
         let home = k.home.path().join(format!("kitchens/v{version}"));
@@ -1917,7 +1917,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     assert_eq!(k.call(&["status"])["version"], 8);
     let state_path = k.instance().join("state.json");
     let state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(state["version"], 12);
+    assert_eq!(state["version"], 13);
     let send = |line: &str| {
         let mut stream =
             UnixStream::connect(runtime::socket_path(&k.instance(), "control.sock").unwrap())
@@ -1999,13 +1999,13 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     let saved = fs::read(&state_path).unwrap();
     close_keeping_record(&k);
     let mut state: Value = serde_json::from_slice(&saved).unwrap();
-    state["version"] = json!(13);
+    state["version"] = json!(14);
     fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
     let out = k.command().args(["open", "--detach"]).output().unwrap();
     assert!(!out.status.success());
     let log = fs::read_to_string(k.instance().join("supervisor.log")).unwrap();
     assert!(
-        log.contains("UNSUPPORTED: state file") && log.contains("uses kitchen format version 13"),
+        log.contains("UNSUPPORTED: state file") && log.contains("uses kitchen format version 14"),
         "{log}"
     );
 }
@@ -6636,8 +6636,8 @@ fn ls_tells_a_crashed_kitchen_from_a_suspended_one() {
         version.trim(),
         format!("kitchen {}", supervisor["build"].as_str().unwrap())
     );
-    assert_eq!(supervisor["formats"], json!({"request": 8, "state": 12}));
-    assert_eq!(running["state_format"], 12);
+    assert_eq!(supervisor["formats"], json!({"request": 8, "state": 13}));
+    assert_eq!(running["state_format"], 13);
 
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     wait_for_exit(pid);
@@ -6730,7 +6730,7 @@ fn ls_lists_this_builds_formats_and_commands_even_without_a_kitchen() {
     let k = Kitchen::new();
     let listed = k.call(&["ls"]);
     assert_eq!(listed["kitchens"], json!([]));
-    assert_eq!(listed["formats"], json!({"request": 8, "state": 12}));
+    assert_eq!(listed["formats"], json!({"request": 8, "state": 13}));
     let operations = listed["operations"].as_array().unwrap();
     for name in ["open", "suspend", "clock-out", "ls"] {
         assert!(operations.contains(&json!(name)), "{name}: {operations:?}");
@@ -6963,7 +6963,7 @@ fn older_state_resumes_its_claude_accounts_and_codex_cooks(version: u64) {
     assert!(agent(&resumed, "coder")["account"].is_null());
     assert_eq!(resumed["lifecycle"], json!([]));
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved["version"], 12);
+    assert_eq!(saved["version"], 13);
 }
 
 #[test]
@@ -7016,7 +7016,7 @@ fn release_state_from_version_1_resumes_its_agents_as_auto() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 12);
+    assert_eq!(saved["version"], 13);
 }
 
 fn wait_for_exit(pid: i64) {
@@ -7171,7 +7171,7 @@ fn release_state_from_version_2_resumes_its_agents() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 12);
+    assert_eq!(saved["version"], 13);
 }
 
 #[test]
@@ -8509,4 +8509,328 @@ fn transcript_prints_what_was_said_since_its_cursor() {
         json!([{"role":"assistant","text":"Done.","time":time}])
     );
     assert_ne!(next["cursor"], first["cursor"]);
+}
+
+/// What an agent's Claude or Codex was started with.
+fn launch_env(k: &Kitchen, agent: &Value) -> Value {
+    let execution = agent["execution"].as_str().unwrap();
+    let path = k
+        .instance()
+        .join(format!("agents/{execution}/launch-env.json"));
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+/// Runs kitchen from the shell of an agent on someone else's account.
+fn from_another_accounts_shell(k: &Kitchen, args: &[&str]) -> Output {
+    let other = k.home.path().join("other");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("signed-in-as"), "other@example.com").unwrap();
+    k.command()
+        .env("CLAUDE_CONFIG_DIR", &other)
+        .env("CLAUDE_CODE_OAUTH_TOKEN", "other-token")
+        .env("ANTHROPIC_BASE_URL", "https://other.example.com")
+        .env("CODEX_HOME", &other)
+        .env("CLAUDE_CODE_PARENT_SESSION_ID", "other-session")
+        .args(args)
+        .output()
+        .unwrap()
+}
+fn suspend(k: &Kitchen) {
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+}
+/// The kitchen's saved state, with no supervisor running.
+fn saved_state(k: &Kitchen) -> Value {
+    serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap()
+}
+/// The executions that were ever launched.
+fn launches(k: &Kitchen) -> Vec<PathBuf> {
+    let mut launched: Vec<_> = fs::read_dir(k.instance().join("agents"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.join("launch-env.json").exists())
+        .collect();
+    launched.sort();
+    launched
+}
+fn refusal(out: &Output) -> String {
+    assert!(!out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn agents_keep_their_own_login_when_another_accounts_shell_starts_them() {
+    // With CLAUDE_CONFIG_DIR unset, as for most people, and with a folder of the person's own.
+    for own in [None, Some("mine")] {
+        let k = Kitchen::new_in(Path::new("/tmp"));
+        let _codex = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+        let own = own.map(|name| k.home.path().join(name));
+        // Opening either file would wait for good: only the runtime may read a login.
+        for folder in [
+            own.clone().unwrap_or(k.home.path().join(".claude")),
+            k.home.path().join("other"),
+        ] {
+            fs::create_dir_all(&folder).unwrap();
+            let file = folder.join(".credentials.json");
+            let file = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(file.as_ptr(), 0o600) }, 0);
+        }
+        let mut open = k.command();
+        if let Some(own) = &own {
+            open.env("CLAUDE_CONFIG_DIR", own);
+        }
+        let out = open.args(["open", "--detach"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        k.call(&["hire", "eng"]);
+        k.call(&["hire", "coder", "--backend", "codex"]);
+        let names = ["sous", "eng", "coder"];
+        let ready = |s: &Value| names.iter().all(|name| agent(s, name)["ready"] == true);
+        let first = k.wait(ready);
+        assert!(!first.to_string().contains("you@example.com"));
+        suspend(&k);
+        assert!(!saved_state(&k).to_string().contains("you@example.com"));
+
+        let out = from_another_accounts_shell(&k, &["open", "--detach", "--resume"]);
+        assert!(out.status.success(), "{out:?}");
+        // One hired later belongs to the same person.
+        k.call(&["hire", "late"]);
+        let after = k.wait(|s| ready(s) && agent(s, "late")["ready"] == true);
+        for name in ["sous", "eng", "late"] {
+            let env = launch_env(&k, agent(&after, name));
+            assert_eq!(env["CLAUDE_CONFIG_DIR"], json!(own), "{name}: {env}");
+            assert!(env["CLAUDE_CODE_OAUTH_TOKEN"].is_null(), "{name}: {env}");
+            assert!(env["ANTHROPIC_BASE_URL"].is_null(), "{name}: {env}");
+        }
+        for name in ["sous", "eng"] {
+            let (was, is) = (agent(&first, name), agent(&after, name));
+            assert_eq!(was["session"], is["session"], "{name}");
+        }
+        let env = launch_env(&k, agent(&after, "coder"));
+        let codex = PathBuf::from(env["CODEX_HOME"].as_str().unwrap());
+        assert_eq!(codex.file_name().unwrap(), ".codex", "{env}");
+    }
+}
+
+#[test]
+fn another_login_in_the_same_folder_stops_the_agent_before_anything_starts() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "eng"]);
+    k.wait(|s| agent(s, "eng")["ready"] == true);
+    suspend(&k);
+    let folder = k.home.path().join(".claude");
+    fs::create_dir_all(&folder).unwrap();
+    let (before, launched) = (saved_state(&k), launches(&k));
+    let resume = || {
+        k.command()
+            .args(["open", "--detach", "--resume"])
+            .output()
+            .unwrap()
+    };
+    fs::write(folder.join("signed-out"), "").unwrap();
+    let error = refusal(&resume());
+    assert!(error.contains("not_signed_in"), "{error}");
+    fs::remove_file(folder.join("signed-out")).unwrap();
+    fs::write(folder.join("signed-in-as"), "other@example.com").unwrap();
+    let error = refusal(&resume());
+    assert!(error.contains("binding_mismatch"), "{error}");
+    assert!(!error.contains("example.com"), "{error}");
+    let status = k.call(&["status", "--full"]);
+    assert_eq!(launches(&k), launched, "nothing was started");
+    for name in ["sous", "eng"] {
+        let (was, is) = (&before["agents"][name], agent(&status, name));
+        for kept in ["execution", "session", "transcript"] {
+            assert_eq!(was[kept], is[kept], "{name} {kept}");
+        }
+        let told = status["reports"].as_array().unwrap().iter();
+        let fresh = told.filter(|r| r["text"].as_str().unwrap().contains("fresh conversation"));
+        assert_eq!(fresh.count(), 0, "{name}");
+    }
+
+    // The right person signs in again, or the new one is confirmed.
+    for name in ["sous", "eng"] {
+        k.call(&["confirm-account", name]);
+    }
+    assert!(resume().status.success());
+    let after = k.wait(|s| ["sous", "eng"].iter().all(|n| agent(s, n)["ready"] == true));
+    assert_eq!(
+        agent(&after, "sous")["session"],
+        before["agents"]["sous"]["session"]
+    );
+    suspend(&k);
+    fs::remove_file(folder.join("signed-in-as")).unwrap();
+    let error = refusal(&resume());
+    assert!(error.contains("binding_mismatch"), "{error}");
+}
+
+#[test]
+fn an_agent_saved_without_a_login_is_unconfirmed_until_someone_confirms_it() {
+    let k = Kitchen::new();
+    k.open();
+    suspend(&k);
+    let mut state = saved_state(&k);
+    state["version"] = json!(12);
+    state["agents"]["sous"]
+        .as_object_mut()
+        .unwrap()
+        .remove("binding")
+        .unwrap();
+    state.as_object_mut().unwrap().remove("own_login").unwrap();
+    fs::write(k.instance().join("state.json"), state.to_string()).unwrap();
+    let confirmed = |s: &Value| s["agents"][0]["login_confirmed"].clone();
+
+    k.call(&["open", "--detach", "--resume"]);
+    let resumed = k.wait(|s| agent(s, "sous")["ready"] == true);
+    assert_eq!(confirmed(&resumed), false, "resuming it guesses nothing");
+    k.call(&["confirm-account", "sous"]);
+    assert_eq!(confirmed(&k.call(&["status", "--full"])), true);
+    suspend(&k);
+    let out = from_another_accounts_shell(&k, &["open", "--detach", "--resume"]);
+    assert!(out.status.success(), "{out:?}");
+    let after = k.wait(|s| agent(s, "sous")["ready"] == true);
+    let env = launch_env(&k, agent(&after, "sous"));
+    assert!(env["CLAUDE_CONFIG_DIR"].is_null(), "{env}");
+}
+
+#[test]
+fn a_named_accounts_agent_stops_when_its_launcher_or_identity_changes() {
+    let k = Kitchen::new();
+    let account = |launcher: Value, identity: &str| {
+        let work = json!({"launcher": launcher, "identity": identity});
+        write_global(&k, json!({"accounts": {"work": work}}).to_string());
+    };
+    // Claude can't name who a token signs in.
+    let token = json!(["/usr/bin/env", "CLAUDE_CODE_OAUTH_TOKEN=secret-token"]);
+    account(token.clone(), "sam 1");
+    k.open();
+    k.call(&["hire", "eng", "--account", "work"]);
+    let hired = k.wait(|s| agent(s, "eng")["ready"] == true);
+    let execution = agent(&hired, "eng")["execution"].clone();
+    suspend(&k);
+    assert!(!saved_state(&k).to_string().contains("secret-token"));
+
+    let other = json!(["/usr/bin/env", "CLAUDE_CODE_OAUTH_TOKEN=other"]);
+    for (launcher, identity, code) in [
+        (other, "sam 1", "binding_mismatch"),
+        (token.clone(), "sam 2", "binding_unknown"),
+    ] {
+        account(launcher, identity);
+        let opened = k.call(&["open", "--detach", "--resume"]);
+        let warning = opened["warnings"][0].as_str().unwrap();
+        assert!(warning.contains(code), "{warning}");
+        let status = k.call(&["status", "--full"]);
+        assert_eq!(agent(&status, "eng")["execution"], execution, "{code}");
+        suspend(&k);
+    }
+    account(token, "sam 1");
+    k.call(&["open", "--detach", "--resume"]);
+    let back = k.wait(|s| agent(s, "eng")["ready"] == true);
+    assert_ne!(agent(&back, "eng")["execution"], execution);
+}
+
+#[test]
+fn a_moved_agent_belongs_to_the_login_it_moved_to() {
+    let k = Kitchen::new();
+    let work = fs::canonicalize(k.home.path()).unwrap().join("work");
+    fs::create_dir(&work).unwrap();
+    fs::write(work.join("signed-in-as"), "work@example.com").unwrap();
+    let account = json!({"launcher": ["/usr/bin/env"], "config_dir": work});
+    write_global(&k, json!({"accounts": {"work": account}}).to_string());
+    k.open();
+    k.call(&["hire", "eng"]);
+    let first = k.wait(|s| agent(s, "eng")["ready"] == true);
+    for name in ["eng", "sous"] {
+        fs::write(agent(&first, name)["transcript"].as_str().unwrap(), "{}\n").unwrap();
+    }
+    k.call(&["move", "eng", "--account", "work"]);
+    k.call(&["move", "--cutover", "--account", "work", "--", "sous"]);
+    k.wait(|s| {
+        ["eng", "sous"].iter().all(|name| {
+            let a = agent(s, name);
+            a["account"] == "work" && a["ready"] == true
+        })
+    });
+    suspend(&k);
+    let resume = || {
+        k.command()
+            .args(["open", "--detach", "--resume"])
+            .output()
+            .unwrap()
+    };
+    let launched = launches(&k);
+    fs::write(work.join("signed-in-as"), "other@example.com").unwrap();
+    let error = refusal(&resume());
+    assert!(error.contains("binding_mismatch"), "{error}");
+    assert_eq!(launches(&k), launched, "nothing was started");
+    // The sous goes on with that login; its cook still belongs to the first one.
+    k.call(&["confirm-account", "sous"]);
+    let opened = k.call(&["open", "--detach", "--resume"]);
+    let warning = opened["warnings"][0].as_str().unwrap();
+    assert!(
+        warning.contains("eng") && warning.contains("binding_mismatch"),
+        "{warning}"
+    );
+    fs::write(work.join("signed-in-as"), "work@example.com").unwrap();
+    assert!(resume().status.success());
+    k.wait(|s| ["eng", "sous"].iter().all(|n| agent(s, n)["ready"] == true));
+}
+
+#[test]
+fn a_refused_sous_leaves_its_cooks_stopped() {
+    let k = Kitchen::new();
+    let work = k.home.path().join("work");
+    fs::create_dir(&work).unwrap();
+    let account = json!({"launcher": ["/usr/bin/env"], "config_dir": work});
+    write_global(&k, json!({"accounts": {"work": account}}).to_string());
+    k.open();
+    k.call(&["hire", "eng", "--account", "work"]);
+    k.wait(|s| agent(s, "eng")["ready"] == true);
+    suspend(&k);
+    let (before, launched) = (saved_state(&k), launches(&k));
+    let own = k.home.path().join(".claude");
+    fs::create_dir_all(&own).unwrap();
+    fs::write(own.join("signed-in-as"), "other@example.com").unwrap();
+    let mut open = k.command();
+    let error = refusal(
+        &open
+            .args(["open", "--detach", "--resume"])
+            .output()
+            .unwrap(),
+    );
+    assert!(error.contains("binding_mismatch"), "{error}");
+    let status = k.call(&["status", "--full"]);
+    assert_eq!(launches(&k), launched);
+    let eng = agent(&status, "eng");
+    assert_eq!(eng["execution"], before["agents"]["eng"]["execution"]);
+    let rows = status["agents"].as_array().unwrap();
+    assert!(rows.iter().all(|row| row["alive"] == false), "{status}");
+}
+
+#[test]
+fn an_endpoint_of_your_own_is_kept_and_does_not_hide_who_is_signed_in() {
+    let k = Kitchen::new();
+    let open = |resume: &[&str]| {
+        let mut open = k.command();
+        open.env("ANTHROPIC_BASE_URL", "https://gateway.example.com");
+        let out = open.args(["open", "--detach"]).args(resume).output();
+        assert!(out.as_ref().unwrap().status.success(), "{out:?}");
+        let status = k.wait(|s| agent(s, "sous")["ready"] == true);
+        assert_eq!(status["agents"][0]["login_confirmed"], true);
+        let env = launch_env(&k, agent(&status, "sous"));
+        assert_eq!(env["ANTHROPIC_BASE_URL"], "https://gateway.example.com");
+    };
+    open(&[]);
+    suspend(&k);
+    open(&["--resume"]);
+    suspend(&k);
+    let folder = k.home.path().join(".claude");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("signed-in-as"), "other@example.com").unwrap();
+    let mut plain = k.command();
+    let error = refusal(
+        &plain
+            .args(["open", "--detach", "--resume"])
+            .output()
+            .unwrap(),
+    );
+    assert!(error.contains("binding_mismatch"), "{error}");
 }

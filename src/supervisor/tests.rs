@@ -2953,6 +2953,8 @@ fn a_restart_cut_short_by_a_new_supervisor_is_finished_or_reported() {
         drop(s);
         let none = std::process::Command::new("true").spawn().unwrap();
         let mut s = Supervisor::new(home.path().into(), Box::new(SlowExit(none, false))).unwrap();
+        // The check before the stop went with the old supervisor, so this one makes its own.
+        s.login = || Ok(());
         s.open_mailboxes().unwrap();
         // Without kitchen's launch files the new Claude can't start.
         if resumable {
@@ -3580,7 +3582,6 @@ fn a_move_clears_the_pause_however_the_cook_is_started_again() {
         platform::kill(pid);
         let started = std::time::Instant::now();
         if by_hand {
-            s.claude.login_checked = true;
             s.resume_agent("eng", None).unwrap();
         }
         while s.state.agents["eng"].restarting && started.elapsed() < Duration::from_secs(20) {

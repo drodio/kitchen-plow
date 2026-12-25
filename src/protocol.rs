@@ -35,7 +35,9 @@ pub const VERSION: u64 = 8;
 /// Version 10 saves pending lead account cutovers, which must survive a supervisor restart.
 /// Version 11 permits a Codex account; version 10 would resume it on the default daemon.
 /// Version 12 retains roster lifecycle history; a version 11 binary would drop it on save.
-pub const STATE_VERSION: u64 = 12;
+/// Version 13 saves the login each agent was hired on; a version 12 binary would drop it on save
+/// and start the agent on whichever login its shell had.
+pub const STATE_VERSION: u64 = 13;
 /// The newest request and state formats a build reads, which are also the ones it writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Formats {
@@ -100,6 +102,10 @@ pub enum Request {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<String>,
+    },
+    /// Save the login signed in now as the one an agent belongs to.
+    ConfirmAccount {
+        name: String,
     },
     Ticket {
         name: String,
@@ -542,7 +548,7 @@ mod tests {
             Some("claude-work")
         );
         let saved = stamp_state(&state).unwrap();
-        assert_eq!(saved["version"], json!(12));
+        assert_eq!(saved["version"], json!(13));
         assert_eq!(saved["agents"]["worker"]["account"], "claude-work");
     }
 
@@ -554,7 +560,7 @@ mod tests {
         ));
         let state = read_state(serde_json::from_str(input).unwrap(), "state file").unwrap();
         let saved = stamp_state(&state).unwrap();
-        assert_eq!(saved["version"], json!(12));
+        assert_eq!(saved["version"], json!(13));
         let worker = &saved["agents"]["worker"];
         assert_eq!(worker["account"], "claude-work");
         assert_eq!(

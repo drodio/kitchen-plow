@@ -66,6 +66,7 @@ You rarely need these. Each prints indented JSON (`--pretty` is still accepted a
 | `kitchen hire reviewer --backend codex` | Adds a Codex cook. |
 | `kitchen hire eng --account work` | Adds a Claude cook that runs under the account `work` from `kitchen.json`'s `accounts` (see [Accounts](#accounts)). |
 | `kitchen move eng --account work` | Moves a Claude cook to another account, keeping its conversation; without `--account`, back to your own login (see [Accounts](#accounts)). |
+| `kitchen confirm-account eng` | Saves the Claude login signed in for `eng` now as its own (see [Accounts](#accounts)). |
 | `kitchen hire gem --backend agy` | Adds an `agy` (Google Antigravity) cook. Needs `agy` installed and signed in; pass `--model` to pick from `agy models`. |
 | `kitchen hire hal --backend hermes` | Adds a Hermes cook. Needs `hermes` installed and a model provider set up with `hermes setup`; it runs that provider's model, so it takes no `--model`. Its pane shows a transcript of its turns. |
 | `kitchen ticket eng "Write hello.txt"` | Gives eng a task; it waits until eng is free. |
@@ -326,8 +327,8 @@ The account name stays on the cook across resume and supervisor restart; keep a 
 folder rather than retargeting it to a different account. A cook without `--account` keeps the normal Codex login.
 
 Accounts support Claude and Codex cooks; agy and Hermes cooks refuse `--account`. Only the private global `kitchen.json` may
-name accounts. This build writes state format 12 so an older build cannot resume a named Codex cook on its default
-daemon. Keep a full state backup before upgrading; reverting only the binary is insufficient.
+name accounts. This build writes state format 13, which an older build refuses, since it would start agents on whichever
+login its shell had. Keep a full state backup before upgrading; reverting only the binary is insufficient.
 
 `kitchen move eng --account work` moves a running Claude cook to another account, for example when its account reaches
 a plan limit. Once its current turn ends, before any waiting ticket starts, kitchen stops the cook, copies its conversation into the new account's
@@ -347,6 +348,29 @@ once Claude checks in on the saved conversation. If the cutover fails before sto
 working on its current login. If a replacement cannot resume, Kitchen keeps the conversation and queue, stops
 the failed replacement, and shows the startup error in status. Run `kitchen open --resume` after it exits to restore
 the previous login, or use `kitchen move --cutover` to retry the change or select another login.
+
+Kitchen saves the login each Claude or Codex agent is hired on or moved to, and starts it on that one again whichever
+shell runs `kitchen open`. Your own login for a kitchen is the one its sous was opened on: another `CLAUDE_CONFIG_DIR` or
+`CODEX_HOME` in the shell that starts the supervisor later has no effect, and when Claude keeps your login in its folder,
+neither do login variables such as `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`. Other variables still reach agents. A kitchen opened
+with an endpoint set (`ANTHROPIC_BASE_URL` or `ANTHROPIC_CUSTOM_HEADERS`) takes it from the shell that starts it each time.
+
+Before it starts a saved Claude agent, Kitchen asks `claude auth status` who is signed in, and refuses if that has changed:
+
+| Code | Meaning |
+| --- | --- |
+| `binding_mismatch` | Someone else is signed in to the same folder, or the account's `launcher` or `config_dir` in `kitchen.json` changed. |
+| `binding_unknown` | Claude doesn't say who is signed in, or the account's `identity` changed. |
+| `not_signed_in` | Claude is signed out there. |
+
+Nothing is started then, and the agent keeps its conversation and tickets. Sign in to the right account and open again,
+or run `kitchen confirm-account NAME` to continue on the login that is there now. Kitchen keeps only a keyed hash of who
+was signed in, and never opens a credentials file. Claude can't name who a token or API key signs in, so Kitchen can't
+notice a change of those, unless a launcher's account has an `identity` in `kitchen.json`: any text that you change
+whenever the login behind the launcher changes. For Codex, Kitchen checks the folder, not who is signed in there.
+
+An agent saved by an older Kitchen has no saved login. It starts as before, `login_confirmed` in `kitchen status --full` is
+`false` for it, and `kitchen confirm-account` saves one.
 
 ## Roster history
 
