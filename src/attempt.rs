@@ -42,6 +42,8 @@ pub enum Outcome {
     Prepared,
     /// The runtime proved it never took it.
     NotSubmitted,
+    /// Kitchen took it back before the runtime did.
+    Withdrawn,
     /// Its turn started.
     Accepted,
     Completed,
@@ -62,7 +64,10 @@ impl Outcome {
         }
     }
     fn may_have_run(self) -> bool {
-        !matches!(self, Self::Queued | Self::NotSubmitted | Self::Dropped)
+        !matches!(
+            self,
+            Self::Queued | Self::NotSubmitted | Self::Withdrawn | Self::Dropped
+        )
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,7 +138,7 @@ impl Ticket {
     }
     /// Records a report's outcome, unless more is known of the attempt already.
     pub fn reported(&mut self, outcome: &str) {
-        let known = [Outcome::NotSubmitted, Outcome::Unknown];
+        let known = [Outcome::NotSubmitted, Outcome::Withdrawn, Outcome::Unknown];
         let known = self.sent().is_some_and(|a| known.contains(&a.outcome));
         if !(known && outcome != "completed") {
             self.settle(Outcome::reported(outcome));
@@ -150,10 +155,10 @@ impl Ticket {
             }
         }
     }
-    /// The runtime proved it never took the latest attempt, so the ticket waits in its old place,
-    /// unless an earlier attempt has answered it.
-    pub fn wait_again(&mut self) {
-        self.settle(Outcome::NotSubmitted);
+    /// The latest attempt is proved never to have been taken, as `outcome` says, so the ticket waits
+    /// in its old place, unless an earlier attempt has answered it.
+    pub fn wait_again(&mut self, outcome: Outcome) {
+        self.settle(outcome);
         if self.finished(self.cook == "sous") {
             self.status = "completed".into();
             self.finished_at = Some(crate::pause::now());
@@ -161,7 +166,7 @@ impl Ticket {
             self.status = "queued".into();
         }
     }
-    /// Whether the attempt before the latest was not submitted either.
+    /// Whether the runtime didn't submit the attempt before the latest either.
     pub fn not_submitted_before(&self) -> bool {
         let mut sent = (self.attempts.iter().rev()).filter(|a| a.execution.is_some());
         sent.nth(1)
@@ -170,16 +175,25 @@ impl Ticket {
     /// What an agent is told ahead of a ticket that an earlier attempt may have run, else nothing.
     /// `prompted` reads the attempt's number back from the prompt.
     pub fn sent_again_note(&self) -> String {
-        let mut attempts = self.attempts.iter().rev();
-        let Some(latest) = attempts.next() else {
+        let Some((latest, earlier)) = self.attempts.split_last() else {
             return String::new();
         };
-        if !attempts.any(|a| a.outcome.may_have_run()) {
+        let Some(ran) = earlier.iter().find(|a| a.outcome.may_have_run()) else {
             return String::new();
-        }
-        let first = (self.queued_at)
+        };
+        // A ticket from before attempts were recorded says only when it was queued.
+        let (did, at) = match ran.prepared_at {
+            Some(at) => ("sent", Some(at)),
+            None => ("queued", self.queued_at),
+        };
+        let first = at
             .and_then(|at| chrono::DateTime::from_timestamp(at as i64, 0))
-            .map(|at| format!(" It was first sent on {}.", at.format("%Y-%m-%d %H:%M UTC")))
+            .map(|at| {
+                format!(
+                    " It was first {did} on {}.",
+                    at.format("%Y-%m-%d %H:%M UTC")
+                )
+            })
             .unwrap_or_default();
         format!(
             "{SENT_AGAIN}{}): an earlier attempt may have run in full or in part.{first} Check what was already done before repeating any of it.\n",

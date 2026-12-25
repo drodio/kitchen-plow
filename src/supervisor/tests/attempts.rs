@@ -106,7 +106,7 @@ fn a_supervisor_killed_at_each_point_leaves_the_ticket_as_its_record_proves() {
     s.tick().unwrap();
     let s = killed(s, true);
     assert_eq!(standing(&s), Standing::Waiting);
-    assert_eq!(outcomes(&s), [Outcome::NotSubmitted]);
+    assert_eq!(outcomes(&s), [Outcome::Withdrawn]);
 
     // Taken, and killed before that was saved.
     let (_home, mut s, mailbox) = waiting();
@@ -171,6 +171,53 @@ fn an_error_after_the_runtime_took_a_ticket_leaves_it_uncertain() {
 }
 
 #[test]
+fn an_agy_answer_after_a_send_that_failed_is_kept_with_its_ticket() {
+    let (_home, mut s, _) = waiting();
+    let a = s.state.agents.get_mut("eng").unwrap();
+    (a.backend, a.session) = (Backend::Agy, Some("conversation".into()));
+    // No agy server answers here, so the send fails.
+    s.tick().unwrap();
+    assert_eq!(standing(&s), Standing::Uncertain);
+    // agy had taken it, and names the turn by the delivery.
+    s.event("eng", Lifecycle::TurnStarted("t1".into()));
+    s.event(
+        "eng",
+        Lifecycle::TurnFinished {
+            id: "t1".into(),
+            outcome: "completed".into(),
+            text: "done".into(),
+            silent: false,
+        },
+    );
+    assert_eq!(standing(&s), Standing::Finished);
+    assert_eq!(answers(&s), [(Some(1), "done")]);
+    assert!(resend(&mut s).is_err());
+}
+
+#[test]
+fn a_ticket_kitchen_took_back_is_not_one_claude_refused() {
+    let (_home, mut s, mailbox) = waiting();
+    s.tick().unwrap();
+    let a = s.state.agents.get_mut("eng").unwrap();
+    assert!(requeue_unclaimed(&s.home, a, &mut s.state.tickets));
+    s.state.agents.get_mut("eng").unwrap().busy = false;
+    s.tick().unwrap();
+    let refuse = |s: &mut Supervisor, key: &str| {
+        let post = mailbox.join(format!("{key}.json"));
+        fs::rename(post, mailbox.join(format!("{key}.claimed"))).unwrap();
+        fs::write(mailbox.join(format!("{key}.not_submitted")), "dropped").unwrap();
+        s.tick().unwrap();
+    };
+    refuse(&mut s, "t1-2");
+    assert_eq!(posts(&mailbox), ["t1-3.json"]);
+    refuse(&mut s, "t1-3");
+    assert!(posts(&mailbox).is_empty());
+    assert_eq!(standing(&s), Standing::Failed);
+    let refused = &s.state.reports.last().unwrap().text;
+    assert!(refused.starts_with("Claude refused the ticket twice"));
+}
+
+#[test]
 fn a_withdrawal_that_fails_is_no_proof() {
     use std::os::unix::fs::PermissionsExt;
     let (_home, mut s, mailbox) = waiting();
@@ -201,6 +248,8 @@ fn a_ticket_sent_again_runs_once_more_and_its_answer_is_kept() {
     hook(&mut s, "Interrupt", "p2", "");
     assert_eq!(standing(&s), Standing::Uncertain);
 
+    // It had waited in the queue before it was sent.
+    s.state.tickets[0].attempts[0].prepared_at = Some(1_798_003_600);
     // Two presses, one more attempt, ahead of the ticket that was queued after it.
     for _ in 0..2 {
         assert_eq!(resend(&mut s).unwrap()["attempt"], 2);
@@ -211,7 +260,7 @@ fn a_ticket_sent_again_runs_once_more_and_its_answer_is_kept() {
     assert_eq!(posts(&mailbox), ["t1-2.json"]);
     let again = take(&mut s, &mailbox, "t1-2", "p3");
     assert!(
-        again.starts_with("Kitchen ticket t1\nFrom: sous\nSent again (attempt 2): an earlier attempt may have run in full or in part. It was first sent on 2026-12-23 04:26 UTC."),
+        again.starts_with("Kitchen ticket t1\nFrom: sous\nSent again (attempt 2): an earlier attempt may have run in full or in part. It was first sent on 2026-12-23 05:26 UTC."),
         "{again}"
     );
     assert!(again.ends_with("\nwork"), "{again}");

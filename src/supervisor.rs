@@ -51,7 +51,11 @@ fn requeue_unclaimed(home: &Path, a: &mut Agent, tickets: &mut [Ticket]) -> bool
     if !refused && !claude::withdraw(home, a, &key) {
         return false;
     }
-    t.wait_again();
+    t.wait_again(if refused {
+        Outcome::NotSubmitted
+    } else {
+        Outcome::Withdrawn
+    });
     a.active = None;
     if a.is_stalled() {
         a.blocked = None;
@@ -1848,7 +1852,7 @@ impl Supervisor {
                     .into_iter()
                     .find(|t| given_up.as_ref() == Some(&t.id))
                 {
-                    t.settle(Outcome::NotSubmitted);
+                    t.settle(Outcome::Withdrawn);
                 }
                 let still = "; Claude had already taken the ticket, so its turn may still run and its reply would come back as a late report for the ticket";
                 let reason = format!("released by the sous{}", if taken { still } else { "" });
@@ -2588,7 +2592,9 @@ impl Supervisor {
                         (a.active, a.ticket_prompt) = (None, None);
                         match taken {
                             // Once more, in case it was only this try; then someone should know.
-                            Taken::NotSubmitted(_) if !t.not_submitted_before() => t.wait_again(),
+                            Taken::NotSubmitted(_) if !t.not_submitted_before() => {
+                                t.wait_again(Outcome::NotSubmitted)
+                            }
                             Taken::NotSubmitted(why) => {
                                 t.settle(Outcome::NotSubmitted);
                                 let why = format!("Claude refused the ticket twice: {why}");
@@ -3243,6 +3249,11 @@ impl Supervisor {
             }
             let ticket = &mut self.state.tickets[index];
             ticket.prepare(&a.execution, crate::pause::now());
+            if a.backend == Backend::Agy {
+                // agy names a turn by its delivery, so its answer is matched even if the send fails.
+                let turn = Some(ticket.delivery_key());
+                ticket.attempts.last_mut().unwrap().turn = turn;
+            }
             ticket.status = "delivering".into();
             let t = ticket.clone();
             self.state.agents.get_mut(&name).unwrap().active = Some(t.id.clone());
