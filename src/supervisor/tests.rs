@@ -2953,6 +2953,8 @@ fn a_restart_cut_short_by_a_new_supervisor_is_finished_or_reported() {
         drop(s);
         let none = std::process::Command::new("true").spawn().unwrap();
         let mut s = Supervisor::new(home.path().into(), Box::new(SlowExit(none, false))).unwrap();
+        // The check before the stop went with the old supervisor, so this one makes its own.
+        s.login = || Ok(());
         s.open_mailboxes().unwrap();
         // Without kitchen's launch files the new Claude can't start.
         if resumable {
