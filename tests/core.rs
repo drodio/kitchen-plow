@@ -8617,12 +8617,77 @@ fn a_moved_agent_belongs_to_the_login_it_moved_to() {
     fs::write(work.join("signed-in-as"), "other@example.com").unwrap();
     let error = refusal(&resume());
     assert!(error.contains("binding_mismatch"), "{error}");
-    let status = k.call(&["status", "--full"]);
-    let warned = status["reports"].as_array().unwrap().iter();
-    let warned = warned.filter(|r| r["text"].as_str().unwrap().contains("binding_mismatch"));
-    assert_eq!(warned.count(), 1, "eng");
     assert_eq!(launches(&k), launched, "nothing was started");
+    // The sous goes on with that login; its cook still belongs to the first one.
+    k.call(&["confirm-account", "sous"]);
+    let opened = k.call(&["open", "--detach", "--resume"]);
+    let warning = opened["warnings"][0].as_str().unwrap();
+    assert!(
+        warning.contains("eng") && warning.contains("binding_mismatch"),
+        "{warning}"
+    );
     fs::write(work.join("signed-in-as"), "work@example.com").unwrap();
     assert!(resume().status.success());
     k.wait(|s| ["eng", "sous"].iter().all(|n| agent(s, n)["ready"] == true));
+}
+
+#[test]
+fn a_refused_sous_leaves_its_cooks_stopped() {
+    let k = Kitchen::new();
+    let work = k.home.path().join("work");
+    fs::create_dir(&work).unwrap();
+    let account = json!({"launcher": ["/usr/bin/env"], "config_dir": work});
+    write_global(&k, json!({"accounts": {"work": account}}).to_string());
+    k.open();
+    k.call(&["hire", "eng", "--account", "work"]);
+    k.wait(|s| agent(s, "eng")["ready"] == true);
+    suspend(&k);
+    let (before, launched) = (saved_state(&k), launches(&k));
+    let own = k.home.path().join(".claude");
+    fs::create_dir_all(&own).unwrap();
+    fs::write(own.join("signed-in-as"), "other@example.com").unwrap();
+    let mut open = k.command();
+    let error = refusal(
+        &open
+            .args(["open", "--detach", "--resume"])
+            .output()
+            .unwrap(),
+    );
+    assert!(error.contains("binding_mismatch"), "{error}");
+    let status = k.call(&["status", "--full"]);
+    assert_eq!(launches(&k), launched);
+    let eng = agent(&status, "eng");
+    assert_eq!(eng["execution"], before["agents"]["eng"]["execution"]);
+    let rows = status["agents"].as_array().unwrap();
+    assert!(rows.iter().all(|row| row["alive"] == false), "{status}");
+}
+
+#[test]
+fn an_endpoint_of_your_own_is_kept_and_does_not_hide_who_is_signed_in() {
+    let k = Kitchen::new();
+    let open = |resume: &[&str]| {
+        let mut open = k.command();
+        open.env("ANTHROPIC_BASE_URL", "https://gateway.example.com");
+        let out = open.args(["open", "--detach"]).args(resume).output();
+        assert!(out.as_ref().unwrap().status.success(), "{out:?}");
+        let status = k.wait(|s| agent(s, "sous")["ready"] == true);
+        assert_eq!(status["agents"][0]["login_confirmed"], true);
+        let env = launch_env(&k, agent(&status, "sous"));
+        assert_eq!(env["ANTHROPIC_BASE_URL"], "https://gateway.example.com");
+    };
+    open(&[]);
+    suspend(&k);
+    open(&["--resume"]);
+    suspend(&k);
+    let folder = k.home.path().join(".claude");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("signed-in-as"), "other@example.com").unwrap();
+    let mut plain = k.command();
+    let error = refusal(
+        &plain
+            .args(["open", "--detach", "--resume"])
+            .output()
+            .unwrap(),
+    );
+    assert!(error.contains("binding_mismatch"), "{error}");
 }

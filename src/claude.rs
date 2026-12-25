@@ -601,6 +601,9 @@ fn on_own_login(launch: &mut Launch, binding: &Binding) {
     }
     if binding.who.is_some() {
         (launch.unset).extend(binding::LOGIN_VARS.iter().map(|v| v.to_string()));
+        if !binding.endpoint {
+            (launch.unset).extend(binding::ENDPOINT_VARS.iter().map(|v| v.to_string()));
+        }
     }
 }
 /// Starts `launch` through `account`'s launcher, which chooses the login, then execs the command
@@ -1172,8 +1175,10 @@ pub fn own_config_dir() -> PathBuf {
 struct SignIn {
     /// `CLAUDE_CONFIG_DIR` as Claude was given it.
     folder: Option<PathBuf>,
-    /// Whether a variable, rather than the folder, may sign it in or send its login elsewhere.
+    /// Whether a variable, rather than the folder, may sign it in.
     in_environment: bool,
+    /// Whether a variable chose where it sends its login.
+    endpoint: bool,
     /// None when Claude gave no answer.
     logged_in: Option<bool>,
     /// The email and organization, which Claude gives for a login kept in a folder.
@@ -1199,9 +1204,12 @@ fn ask_sign_in(
     let script = format!(
         r#"printf '\n%s\n' "$1"
 if [ -n "${{CLAUDE_CONFIG_DIR+x}}" ]; then printf 'set %s\n' "$CLAUDE_CONFIG_DIR"; else echo unset; fi
-login=folder; for v in $(compgen -e); do case $v in {}) login=environment;; esac; done; echo $login
+login=folder; endpoint=none
+for v in $(compgen -e); do case $v in {}) login=environment;; {}) endpoint=set;; esac; done
+echo $login; echo $endpoint
 exec "$0" auth status --json"#,
-        binding::LOGIN_VARS.join("|")
+        binding::LOGIN_VARS.join("|"),
+        binding::ENDPOINT_VARS.join("|")
     );
     let mut ask = Launch {
         program: "bash".into(),
@@ -1230,14 +1238,16 @@ exec "$0" auth status --json"#,
     let Some((_, answer)) = stdout.rsplit_once(&format!("\n{MARK}\n")) else {
         return Ok(None);
     };
-    let mut lines = answer.splitn(3, '\n');
+    let mut lines = answer.splitn(4, '\n');
     let folder = lines.next().and_then(|l| l.strip_prefix("set "));
     let in_environment = lines.next() == Some("environment");
+    let endpoint = lines.next() == Some("set");
     let status: Value = serde_json::from_str(lines.next().unwrap_or("")).unwrap_or_default();
     let text = |key: &str| status[key].as_str().filter(|v| !v.is_empty());
     Ok(Some(SignIn {
         folder: folder.map(PathBuf::from),
         in_environment,
+        endpoint,
         logged_in: status["loggedIn"].as_bool(),
         who: text("email").map(|email| [email.into(), text("orgId").unwrap_or("").into()]),
     }))
@@ -1292,6 +1302,7 @@ pub fn bind(
             folder,
             launcher: Some(launcher),
             who,
+            endpoint: false,
         });
     }
     if signed_out {
@@ -1302,6 +1313,7 @@ pub fn bind(
     if who.is_none() {
         own_login()?;
     }
+    let endpoint = found.as_ref().is_some_and(|f| f.endpoint);
     let set = match found {
         Some(found) => found.folder,
         None => env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from),
@@ -1311,6 +1323,7 @@ pub fn bind(
         folder: own_folder(set),
         launcher: None,
         who,
+        endpoint,
     })
 }
 /// Refuses `agent` when its saved login is no longer the one it would start on.
@@ -1419,6 +1432,7 @@ mod tests {
                 folder: own_folder(set.map(PathBuf::from)),
                 launcher: None,
                 who,
+                endpoint: false,
             };
             on_own_login(&mut launch, &binding);
             let mut command = launch.command();

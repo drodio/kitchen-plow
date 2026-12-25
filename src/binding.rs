@@ -23,6 +23,9 @@ pub struct Binding {
     /// Who was signed in; absent when neither the runtime nor kitchen.json could say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub who: Option<Who>,
+    /// Whether it was hired with an endpoint of the user's own (`ENDPOINT_VARS`), which it keeps.
+    #[serde(default)]
+    pub endpoint: bool,
 }
 
 /// A runtime's configuration folder. Claude looks for its login elsewhere when
@@ -59,6 +62,9 @@ pub struct OwnLogin {
     pub claude: Folder,
     /// Whether the login is kept in that folder rather than passed in the environment.
     pub in_folder: bool,
+    /// Whether the user's own shell set an endpoint.
+    #[serde(default)]
+    pub endpoint: bool,
     pub codex_home: PathBuf,
 }
 
@@ -89,16 +95,16 @@ impl std::fmt::Display for Refusal {
 }
 impl std::error::Error for Refusal {}
 
-/// The variables that sign Claude in, or send its login somewhere, without its folder. An agent
-/// whose login is in its folder is started without them.
+/// The variables that sign Claude in without its folder. An agent whose login is in its folder is
+/// started without them.
 pub const LOGIN_VARS: &[&str] = &[
     "CLAUDE_CODE_OAUTH_*",
     "CLAUDE_CODE_USE_*",
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_CUSTOM_HEADERS",
 ];
+/// The variables that choose where Claude sends its login, whichever one that is.
+pub const ENDPOINT_VARS: &[&str] = &["ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS"];
 
 /// Hashes `parts` with this kitchen's own random key. Only a hash that is about to be saved may
 /// `create` the key: without it, nothing saved can be compared.
@@ -149,15 +155,17 @@ pub unsafe fn restore_environment(home: &Path) {
         env::set_var("CODEX_HOME", &own.codex_home);
         if own.in_folder {
             for (name, _) in env::vars_os() {
-                if name.to_str().is_some_and(signs_in) {
+                let foreign =
+                    |n| listed(LOGIN_VARS, n) || !own.endpoint && listed(ENDPOINT_VARS, n);
+                if name.to_str().is_some_and(foreign) {
                     env::remove_var(name);
                 }
             }
         }
     }
 }
-fn signs_in(name: &str) -> bool {
-    LOGIN_VARS.iter().any(|v| match v.strip_suffix('*') {
+fn listed(vars: &[&str], name: &str) -> bool {
+    vars.iter().any(|v| match v.strip_suffix('*') {
         Some(prefix) => name.starts_with(prefix),
         None => name == *v,
     })
@@ -190,19 +198,19 @@ mod tests {
     fn only_variables_that_sign_claude_in_are_dropped() {
         for name in [
             "ANTHROPIC_API_KEY",
-            "ANTHROPIC_BASE_URL",
             "CLAUDE_CODE_OAUTH_TOKEN",
             "CLAUDE_CODE_USE_BEDROCK",
         ] {
-            assert!(signs_in(name), "{name}");
+            assert!(listed(LOGIN_VARS, name), "{name}");
         }
         for name in [
+            "ANTHROPIC_BASE_URL",
             "ANTHROPIC_MODEL",
             "AWS_PROFILE",
             "CLAUDE_CONFIG_DIR",
             "PATH",
         ] {
-            assert!(!signs_in(name), "{name}");
+            assert!(!listed(LOGIN_VARS, name), "{name}");
         }
     }
 }

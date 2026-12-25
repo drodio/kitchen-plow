@@ -1128,6 +1128,7 @@ impl Supervisor {
             self.state.own_login = Some(crate::binding::OwnLogin {
                 claude: login.folder.clone(),
                 in_folder: login.who.is_some(),
+                endpoint: login.endpoint,
                 codex_home,
             });
         }
@@ -1233,6 +1234,44 @@ impl Supervisor {
         }
         self.state.agents.get_mut(name).unwrap().transcript = Some(copy);
         Ok(())
+    }
+    /// Whether opening again puts the sous back on the login it had before a failed cutover.
+    fn restoring_lead(&self) -> bool {
+        let plan = self
+            .state
+            .agents
+            .get("sous")
+            .and_then(|a| a.cutover.as_ref());
+        plan.is_some_and(|p| p.phase == CutoverPhase::Failed)
+    }
+    fn lead_restored<T>(&mut self, restoring: bool, result: Result<T>) -> Result<T> {
+        if let Err(error) = &result
+            && restoring
+        {
+            self.fail_lead_cutover(format!(
+                "Kitchen could not restore the sous's previous login: {error:#}."
+            ));
+            self.save()?;
+        }
+        result
+    }
+    /// Checks the login of a sous about to be resumed, so that one that is refused leaves its
+    /// cooks stopped too. None when there is no sous to resume.
+    fn check_lead(&mut self) -> Result<Option<claude::Checked>> {
+        self.drain_events()?;
+        let restoring = self.restoring_lead();
+        let Some(lead) = self.state.agents.get_mut("sous") else {
+            return Ok(None);
+        };
+        if lead.session.is_none() || lead.handle.alive(&mut *self.host) {
+            return Ok(None);
+        }
+        if let Some(plan) = lead.cutover.as_mut().filter(|_| restoring) {
+            plan.account.clone_from(&lead.account);
+        }
+        let checked =
+            claude::check_binding(&self.home, lead, target(lead), moved(lead), self.login);
+        self.lead_restored(restoring, checked).map(Some)
     }
     fn resume_agent(&mut self, name: &str, terminal: Option<u32>) -> Result<Value> {
         self.resume_checked(name, terminal, None)
@@ -1494,6 +1533,7 @@ impl Supervisor {
                     self.host = host_for(&self.home, &self.state)?;
                 }
                 let mut warnings = Vec::new();
+                let lead = if *resume { self.check_lead()? } else { None };
                 if *resume {
                     self.apply_permissions_to_stopped(permissions);
                     let names: Vec<_> = self
@@ -1553,25 +1593,14 @@ impl Supervisor {
                         .get("sous")
                         .is_some_and(|a| a.session.is_some())
                 {
-                    let lead = self.state.agents.get_mut("sous").unwrap();
-                    let failed = lead
-                        .cutover
-                        .as_mut()
-                        .filter(|p| p.phase == CutoverPhase::Failed);
-                    let restoring = failed.is_some();
-                    if let Some(plan) = failed {
-                        plan.account.clone_from(&lead.account);
-                    }
-                    let result = self.resume_agent("sous", *terminal_pid);
-                    if let Err(error) = &result
-                        && restoring
-                    {
-                        self.fail_lead_cutover(format!(
-                            "Kitchen could not restore the sous's previous login: {error:#}."
-                        ));
-                        self.save()?;
-                    }
-                    let mut result = result?;
+                    // A sous that was still running above has exited since.
+                    let lead = match lead {
+                        None => self.check_lead()?,
+                        checked => checked,
+                    };
+                    let restoring = self.restoring_lead();
+                    let result = self.resume_checked("sous", *terminal_pid, lead);
+                    let mut result = self.lead_restored(restoring, result)?;
                     result["warnings"] = json!(warnings);
                     return self.opened(result);
                 }

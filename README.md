@@ -337,7 +337,8 @@ the previous login, or use `kitchen move --cutover` to retry the change or selec
 Kitchen saves the login each Claude or Codex agent is hired on or moved to, and starts it on that one again whichever
 shell runs `kitchen open`. Your own login for a kitchen is the one its sous was opened on: another `CLAUDE_CONFIG_DIR` or
 `CODEX_HOME` in the shell that starts the supervisor later has no effect, and when Claude keeps your login in its folder,
-neither do login variables such as `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`. Other variables still reach agents.
+neither do login variables such as `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`. Other variables still reach agents. A kitchen opened
+with an endpoint set (`ANTHROPIC_BASE_URL` or `ANTHROPIC_CUSTOM_HEADERS`) takes it from the shell that starts it each time.
 
 Before it starts a saved Claude agent, Kitchen asks `claude auth status` who is signed in, and refuses if that has changed:
 

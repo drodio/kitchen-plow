@@ -687,6 +687,7 @@ impl Adapter for Runtime {
             folder: crate::binding::Folder::named(directory.clone()),
             launcher: None,
             who: None,
+            endpoint: false,
         });
         let group = self.group(state, &directory);
         self.accounts
