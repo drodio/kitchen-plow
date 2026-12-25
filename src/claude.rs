@@ -402,8 +402,8 @@ fn login_status(mut command: Command, timeout: std::time::Duration) -> Result<()
     }
     Ok(())
 }
-/// Runs `command` for its exit status and output, or kills it and returns None if it hasn't
-/// finished within `timeout`.
+/// Runs `command` for its exit status and output, or kills it with what it started and returns
+/// None if it hasn't finished within `timeout`.
 fn output_within(
     command: &mut Command,
     timeout: std::time::Duration,
@@ -412,14 +412,14 @@ fn output_within(
     let deadline = std::time::Instant::now() + timeout;
     // A file, not a pipe: a descendant that keeps its output open can't hold up the read.
     let mut output = tempfile::tempfile()?;
-    let mut child = command.stdout(output.try_clone()?).spawn()?;
+    use std::os::unix::process::CommandExt;
+    let mut child = (command.stdout(output.try_clone()?).process_group(0)).spawn()?;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            child.wait()?;
+            platform::kill_group(&mut child)?;
             return Ok(None);
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -433,12 +433,14 @@ fn output_within(
 /// the conversation to. Only the launcher knows which folder it sets, so it is run as for Claude,
 /// with a command that prints that folder in Claude's place.
 pub fn check_account_config(home: &Path, agent: &crate::state::Agent, account: &str) -> Result<()> {
+    const FOLDER: &str = "kitchen reads config folder ";
     let file = crate::kitchen_json::read(home)?;
     let mut probe = Launch {
         program: "/bin/sh".into(),
         args: vec![
             "-c".into(),
-            r#"printf '\n%s\n' "${CLAUDE_CONFIG_DIR-$HOME/.claude}""#.into(),
+            r#"printf '\n%s%s\n' "$0" "${CLAUDE_CONFIG_DIR-$HOME/.claude}""#.into(),
+            FOLDER.into(),
         ],
         env: crate::session::environment(home, &agent.name, &agent.execution)?,
         unset: Vec::new(),
@@ -446,20 +448,21 @@ pub fn check_account_config(home: &Path, agent: &crate::state::Agent, account: &
     };
     let copied_to = through_account(&mut probe, &file, home, account)?;
     let mut command = probe.command();
-    // A launcher handles credentials, so nothing it says reaches the supervisor's log.
+    // A launcher handles credentials, so nothing it says is logged or reported.
     (command.stdin(std::process::Stdio::null())).stderr(std::process::Stdio::null());
     let run = output_within(&mut command, std::time::Duration::from_secs(30))?;
     let Some((status, stdout)) = run else {
         bail!("the launcher of account {account} in kitchen.json didn't start a command in time");
     };
-    // What the launcher itself prints comes first.
     let stdout = String::from_utf8_lossy(&stdout);
-    let read = stdout.lines().next_back().unwrap_or_default();
-    if !status.success() || read.is_empty() {
+    let read = (stdout.lines().next_back())
+        .and_then(|line| line.strip_prefix(FOLDER))
+        .filter(|read| status.success() && !read.is_empty());
+    let Some(read) = read else {
         bail!(
-            "the launcher of account {account} in kitchen.json could not start a command ({status})"
+            "the launcher of account {account} in kitchen.json didn't run the command it was given with a config folder set ({status})"
         );
-    }
+    };
     let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     if real(Path::new(read)) != real(&copied_to) {
         bail!(
@@ -1208,6 +1211,15 @@ mod tests {
             !run("exec sleep 60", "didn't finish"),
             "claude auth status still runs"
         );
+        run("sleep 60 & echo $! > \"$0.child\"; wait", "didn't finish");
+        let child = fs::read_to_string(dir.path().join("claude.child")).unwrap();
+        let child = child.trim().parse().unwrap();
+        // Orphaned, it still counts as alive until init reaps it.
+        let killed = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            !platform::alive(child)
+        });
+        assert!(killed, "what it started still runs");
     }
 
     #[test]
