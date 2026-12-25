@@ -735,6 +735,7 @@ fn a_restarted_cook_has_no_released_turn_left() {
     fs::write(s.home.join("project.json"), project.to_string()).unwrap();
     claude::install(&s.home, &std::env::current_exe().unwrap()).unwrap();
     s.host = Box::new(Restarts);
+    s.login = || Ok(());
     s.resume_agent("eng", None).unwrap();
     let a = s.state.agents.get_mut("eng").unwrap();
     assert_eq!(a.session.as_deref(), Some("saved"));
