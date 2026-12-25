@@ -6710,12 +6710,12 @@ fn ls_says_unknown_for_state_that_does_not_say_and_state_it_cannot_read() {
     let state = home.join("state.json");
     let old = include_str!("fixtures/v0/state.json");
     fs::write(&state, old).unwrap();
-    assert_eq!(shown(), [json!("unknown"), json!(true), json!(0)]);
+    assert_eq!(shown(), [json!("unknown"), json!(false), json!(0)]);
     // The newest state from before the lifecycle was recorded.
     let mut value: Value = serde_json::from_str(old).unwrap();
     value["version"] = json!(12);
     fs::write(&state, value.to_string()).unwrap();
-    assert_eq!(shown(), [json!("unknown"), json!(true), json!(12)]);
+    assert_eq!(shown(), [json!("unknown"), json!(false), json!(12)]);
     // A newer build may mean something else by the same names.
     let newer =
         json!({"version": 99, "run_state": "running", "agents": {}, "tickets": [], "reports": []});

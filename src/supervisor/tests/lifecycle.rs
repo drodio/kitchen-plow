@@ -228,8 +228,13 @@ fn a_suspend_or_close_cut_off_partway_is_not_listed_as_running() {
 #[test]
 fn only_a_sous_with_a_saved_conversation_is_listed_as_resumable() {
     let (home, mut s, _mock) = fixture();
-    s.state.agents.get_mut("sous").unwrap().session = Some("saved".into());
+    let transcript = home.root.path().join("sous.jsonl");
+    let sous = s.state.agents.get_mut("sous").unwrap();
+    sous.session = Some("saved".into());
+    sous.transcript = Some(transcript.clone());
     s.save().unwrap();
+    assert_eq!(listed(&home)["resumable"], false, "its file is missing");
+    std::fs::write(&transcript, "{}\n").unwrap();
     assert_eq!(listed(&home)["resumable"], true);
     s.state.agents.get_mut("sous").unwrap().session = None;
     s.save().unwrap();

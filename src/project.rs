@@ -810,7 +810,7 @@ pub fn list(root: &Path) -> Result<serde_json::Value> {
             "running": running,
             "attach_command": attach,
             "lifecycle": lifecycle,
-            "resumable": state.map(|s| s.resumable()),
+            "resumable": state.map(|s| s.agents.get("sous").is_some_and(crate::claude::can_resume)),
             "state_format": format,
             "supervisor": supervisor,
         }));

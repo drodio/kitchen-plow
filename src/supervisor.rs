@@ -1443,7 +1443,13 @@ impl Supervisor {
                     }
                     bail!("kitchen already open; use kitchen attach sous");
                 }
-                if *resume && self.state.resumable() {
+                if *resume
+                    && self
+                        .state
+                        .agents
+                        .get("sous")
+                        .is_some_and(|a| a.session.is_some())
+                {
                     let lead = self.state.agents.get_mut("sous").unwrap();
                     let failed = lead
                         .cutover

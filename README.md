@@ -99,7 +99,8 @@ For each kitchen, from its saved state, starting nothing and changing nothing:
   or was killed.
 - `supervisor`: the last one that served the kitchen: an `id` made at each start, its `pid`, `started` and `boot`
   (compare these, don't read them as times), its `build` and `formats`, and whether that same process is `alive`.
-- `resumable`: whether a sous conversation is saved for `kitchen open --resume`; `null` when the state can't be read.
+- `resumable`: whether `kitchen open --resume` has a sous conversation to bring back, its transcript file included; `null`
+  when the state can't be read.
 - `state_format`: the format the saved state is stamped with (0 if from before stamps); `null` with no readable state.
 
 For the build you run: `formats`, the newest `request` and `state` formats it reads, and `operations`, its commands.

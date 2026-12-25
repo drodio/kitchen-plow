@@ -308,10 +308,6 @@ pub struct State {
     pub schedules: Vec<crate::schedule::Schedule>,
 }
 impl State {
-    /// Whether `kitchen open --resume` has a sous conversation to bring back.
-    pub fn resumable(&self) -> bool {
-        self.agents.get("sous").is_some_and(|a| a.session.is_some())
-    }
     pub fn record_lifecycle(&mut self, agent: &Agent, kind: LifecycleKind, reason: &str) {
         self.lifecycle.push(LifecycleRecord {
             id: uuid::Uuid::new_v4().to_string(),
