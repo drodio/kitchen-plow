@@ -350,12 +350,18 @@ impl Adapter for Agy {
     }
     fn deliver(&mut self, home: &Path, agent: &Agent, t: &Ticket) -> Result<Option<String>> {
         let server = Server::find(&dir(home, agent))?.context("agy server has no port yet")?;
-        let text = format!("Kitchen ticket {}\n{}", crate::state::short(&t.id), t.text);
+        let text = format!(
+            "Kitchen ticket {}\n{}{}",
+            crate::state::short(&t.id),
+            t.sent_again_note(),
+            t.text
+        );
+        let key = t.delivery_key();
         // A ticket that races a person's prompt waits for that turn instead of steering it.
-        let body = json!({"cascadeId": agent.session, "items": [{"text": text}], "clientMessageId": t.id,
+        let body = json!({"cascadeId": agent.session, "items": [{"text": text}], "clientMessageId": key,
             "deliveryStrategy": "MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE"});
         server.call(LS, "SendUserCascadeMessage", body)?;
-        Ok(Some(t.id.clone()))
+        Ok(Some(key))
     }
     fn poll(&mut self, home: &Path, state: &State) -> Result<Events<'static>> {
         if self.last_poll.is_some_and(|at| at.elapsed() < POLL_EVERY) {

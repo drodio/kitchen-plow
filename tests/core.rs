@@ -472,8 +472,10 @@ fn hook_ignores_state_from_a_newer_kitchen() {
         (9, true),
         (10, true),
         (11, true),
+        (12, true),
         (13, true),
-        (14, false),
+        (14, true),
+        (15, false),
         (0, false),
     ] {
         let home = k.home.path().join(format!("kitchens/v{version}"));
@@ -1924,7 +1926,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     assert_eq!(k.call(&["status"])["version"], 8);
     let state_path = k.instance().join("state.json");
     let state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(state["version"], 13);
+    assert_eq!(state["version"], 14);
     let send = |line: &str| {
         let mut stream =
             UnixStream::connect(runtime::socket_path(&k.instance(), "control.sock").unwrap())
@@ -2006,7 +2008,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     let saved = fs::read(&state_path).unwrap();
     close_keeping_record(&k);
     let mut state: Value = serde_json::from_slice(&saved).unwrap();
-    state["version"] = json!(14);
+    state["version"] = json!(15);
     state["supervisor"]["build"] = json!("9.1.0 (77)");
     let newer = serde_json::to_vec(&state).unwrap();
     fs::write(&state_path, &newer).unwrap();
@@ -2017,7 +2019,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
         for part in [
             "the kitchen was not opened or changed",
             "UNSUPPORTED: state file",
-            "uses kitchen format version 14",
+            "uses kitchen format version 15",
             "kitchen 9.1.0 (77)",
             "kitchen 0.1.0 (local)",
         ] {
@@ -2245,6 +2247,32 @@ fn a_plain_open_cut_off_before_the_check_in_leaves_one_sous_after_the_next() {
         agent(&status, "sous")["execution"]
     );
     assert_eq!(c.sous_running(), 1);
+}
+
+#[test]
+fn a_hold_is_taken_while_a_plain_open_waits_for_its_sous() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+    let running = k.call(&["ticket", "worker", "sleep=60 in progress"]);
+    let before = k.wait(|s| agent(s, "worker")["prompt"].is_string());
+    k.call(&["ticket", "worker", "still queued"]);
+    kill_hard(before["supervisor_pid"].as_i64().unwrap());
+    kill_hard(hosted(agent(&before, "sous")));
+    let state = fs::read(k.instance().join("state.json")).unwrap();
+    let first_run = k.home.path().join("first-run");
+    fs::write(&first_run, "").unwrap();
+    k.call(&["open", "--detach", "--no-wait"]);
+    let held = k.call(&["hold", "stop-1"]);
+    let out = held["handed_over"].as_array().unwrap();
+    assert_eq!(out.len(), 1, "{held}");
+    assert_eq!(out[0]["ticket"], running["ticket"], "{held}");
+    assert!(fs::read(k.instance().join("state.json")).unwrap() == state);
+    fs::remove_file(&first_run).unwrap();
+    let after = k.wait(|s| agent(s, "sous")["ready"] == true);
+    assert_eq!(after["delivery"]["delivering"], false);
+    assert_eq!(after["delivery"]["holds"][0]["id"], "stop-1");
 }
 
 #[test]
@@ -2802,6 +2830,11 @@ fn peer_acceptance_completes_without_report_and_reply_is_a_ticket() {
     });
     assert_eq!(state["reports"], json!([]));
     assert_eq!(state["tickets"][0]["reply_to"], id);
+    // The kitchen that answered knows its answer arrived.
+    let answered = k.call(&["status", "--full", "--kitchen", "peer"]);
+    let answered = &answered["tickets"][0];
+    assert_eq!(answered["attempts"][0]["reply"], "taken", "{answered}");
+    assert_eq!(answered["standing"], "finished");
     let received = fs::read_to_string(
         Path::new(state["notes"].as_str().unwrap())
             .parent()
@@ -6940,8 +6973,8 @@ fn ls_tells_a_crashed_kitchen_from_a_suspended_one() {
         version.trim(),
         format!("kitchen {}", supervisor["build"].as_str().unwrap())
     );
-    assert_eq!(supervisor["formats"], json!({"request": 8, "state": 13}));
-    assert_eq!(running["state_format"], 13);
+    assert_eq!(supervisor["formats"], json!({"request": 8, "state": 14}));
+    assert_eq!(running["state_format"], 14);
 
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     wait_for_exit(pid);
@@ -7034,9 +7067,17 @@ fn ls_lists_this_builds_formats_and_commands_even_without_a_kitchen() {
     let k = Kitchen::new();
     let listed = k.call(&["ls"]);
     assert_eq!(listed["kitchens"], json!([]));
-    assert_eq!(listed["formats"], json!({"request": 8, "state": 13}));
+    assert_eq!(listed["formats"], json!({"request": 8, "state": 14}));
     let operations = listed["operations"].as_array().unwrap();
-    for name in ["open", "suspend", "clock-out", "ls"] {
+    for name in [
+        "open",
+        "suspend",
+        "clock-out",
+        "ls",
+        "hold",
+        "lift-hold",
+        "start-delivery",
+    ] {
         assert!(operations.contains(&json!(name)), "{name}: {operations:?}");
     }
     for name in ["hook", "supervisor", "resume-only"] {
@@ -7269,7 +7310,7 @@ fn older_state_resumes_its_claude_accounts_and_codex_cooks(version: u64) {
     assert!(agent(&resumed, "coder")["account"].is_null());
     assert_eq!(resumed["lifecycle"], json!([]));
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved["version"], 13);
+    assert_eq!(saved["version"], 14);
 }
 
 #[test]
@@ -7322,7 +7363,7 @@ fn release_state_from_version_1_resumes_its_agents_as_auto() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 13);
+    assert_eq!(saved["version"], 14);
 }
 
 fn wait_for_exit(pid: i64) {
@@ -7477,7 +7518,7 @@ fn release_state_from_version_2_resumes_its_agents() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 13);
+    assert_eq!(saved["version"], 14);
 }
 
 #[test]
@@ -9139,4 +9180,318 @@ fn an_endpoint_of_your_own_is_kept_and_does_not_hide_who_is_signed_in() {
             .unwrap(),
     );
     assert!(error.contains("binding_mismatch"), "{error}");
+}
+
+/// Every ticket prompt the kitchen's agents were given, by any of their sessions.
+fn prompts(k: &Kitchen) -> Vec<String> {
+    let agents = fs::read_dir(k.instance().join("agents")).unwrap().flatten();
+    let received = agents.map(|a| fs::read_to_string(a.path().join("received.jsonl")));
+    let received = received.map(Result::unwrap_or_default).collect::<String>();
+    let frames = received
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap());
+    let texts = frames.map(|f| f["text"].as_str().unwrap().to_owned());
+    texts.filter(|t| t.starts_with("Kitchen ticket ")).collect()
+}
+fn ticket<'a>(s: &'a Value, id: &str) -> &'a Value {
+    let mut tickets = s["tickets"].as_array().unwrap().iter();
+    tickets.find(|t| t["full_id"] == id).unwrap()
+}
+
+#[test]
+fn a_ticket_cut_off_by_a_crash_runs_again_only_when_asked_and_then_once() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    let state = k.wait(|s| agent(s, "worker")["ready"] == true);
+    let id = k.call(&["ticket", "worker", "sleep=60 DEPLOY"])["ticket"].clone();
+    let id = id.as_str().unwrap();
+    let waiting = k.call(&["ticket", "worker", "AFTERWARDS"])["ticket"].clone();
+    k.wait(|s| ticket(s, id)["status"] == "delivered");
+    let pid: i32 = agent(&state, "worker")["handle"]["Hosted"]
+        .as_str()
+        .unwrap()
+        .split(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    kill_supervisor(&k);
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    wait_for_exit(pid.into());
+
+    k.call(&["open", "--resume", "--detach"]);
+    let state = k.wait(|s| ticket(s, waiting.as_str().unwrap())["status"] == "completed");
+    assert_eq!(ticket(&state, id)["standing"], "uncertain", "{state}");
+    let runs = || prompts(&k).iter().filter(|p| p.contains("DEPLOY")).count();
+    assert_eq!(runs(), 1);
+
+    // Its instructions would hold the test up again, so shorten them as only a test can.
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    let path = k.instance().join("state.json");
+    let saved = fs::read_to_string(&path).unwrap();
+    fs::write(&path, saved.replace("sleep=60 DEPLOY", "DEPLOY")).unwrap();
+    k.call(&["open", "--resume", "--detach"]);
+    let first = k.call(&["resend", id]);
+    assert_eq!(
+        (&first["ticket"], &first["attempt"]),
+        (&json!(id), &json!(2))
+    );
+    let state = k.wait(|s| ticket(s, id)["standing"] == "finished");
+    assert_eq!(runs(), 2);
+    let reports = state["reports"].as_array().unwrap().iter();
+    let about: Vec<_> = reports
+        .filter(|r| r["ticket"] == id)
+        .map(|r| (r["attempt"].clone(), r["outcome"].clone()))
+        .collect();
+    assert_eq!(
+        about,
+        [
+            (json!(1), json!("interrupted")),
+            (json!(2), json!("completed"))
+        ]
+    );
+    let again = k.command().args(["resend", id]).output().unwrap();
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("has finished"));
+    assert_eq!(runs(), 2);
+}
+
+#[test]
+fn state_from_version_12_sends_only_the_ticket_that_never_went_out() {
+    let k = Kitchen::new();
+    k.open();
+    close_keeping_record(&k);
+    let old = include_str!("fixtures/v12/state.json");
+    let mut state: Value = serde_json::from_str(old).unwrap();
+    assert_eq!(state["version"], 12);
+    let mut exited = Command::new("true").spawn().unwrap();
+    exited.wait().unwrap();
+    for (_, a) in state["agents"].as_object_mut().unwrap() {
+        a["cwd"] = json!(k.cwd);
+        a["handle"] = json!({"Hosted": exited.id().to_string()});
+        let session = a["session"].as_str().unwrap();
+        let transcript = k.home.path().join(format!("{session}.jsonl"));
+        fs::write(&transcript, "").unwrap();
+        a["transcript"] = json!(transcript);
+    }
+    let path = k.instance().join("state.json");
+    fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    k.call(&["open", "--resume", "--detach"]);
+    let state = k.wait(|s| ticket(s, "7363ef91")["standing"] == "finished");
+    assert_eq!(ticket(&state, "81fe0790")["standing"], "finished");
+    assert_eq!(ticket(&state, "51d40821")["standing"], "uncertain");
+    let sent = prompts(&k);
+    let sent = |text| sent.iter().filter(|p| p.contains(text)).count();
+    assert_eq!(
+        [sent("first task"), sent("second task"), sent("third task")],
+        [0, 0, 1]
+    );
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["version"], 14);
+}
+
+/// What the agent's delivery mod was handed, over its whole life.
+fn received(k: &Kitchen, state: &Value, name: &str) -> String {
+    let execution = agent(state, name)["execution"].as_str().unwrap();
+    let file = k.instance().join("agents").join(execution);
+    fs::read_to_string(file.join("received.jsonl")).unwrap_or_default()
+}
+fn ticket_status(state: &Value, id: &Value) -> Value {
+    let tickets = state["tickets"].as_array().unwrap();
+    tickets.iter().find(|t| t["id"] == *id).unwrap()["status"].clone()
+}
+/// Kills the supervisor and marks its state as a recovery that `attempt` committed, with nothing
+/// released yet.
+fn commit_recovery(k: &Kitchen, attempt: &str) {
+    kill_supervisor(k);
+    let path = k.instance().join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["recovery"] = json!({"attempt": attempt});
+    fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+}
+/// Long enough for many supervisor ticks, each of which delivers whatever it may.
+const MANY_TICKS: Duration = Duration::from_millis(1500);
+
+#[test]
+fn a_hold_before_the_delivery_keeps_it_from_happening_until_that_hold_is_lifted() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+
+    let held = k.call(&["hold", "stop-1"]);
+    assert_eq!(held["held"], "stop-1");
+    assert_eq!(held["handed_over"], json!([]));
+    let ticket = k.call(&["ticket", "worker", "after the stop"])["ticket"].clone();
+    thread::sleep(MANY_TICKS);
+    let state = k.call(&["status", "--full"]);
+    assert_eq!(ticket_status(&state, &ticket), "queued");
+    assert!(!received(&k, &state, "worker").contains("after the stop"));
+    assert_eq!(k.call(&["status"])["delivery"]["delivering"], false);
+
+    // A second stop's hold outlives the first one's, and an unknown one lifts nothing.
+    k.call(&["hold", "stop-2"]);
+    assert_eq!(k.call(&["lift-hold", "stop-1"])["lifted"], true);
+    assert_eq!(k.call(&["lift-hold", "nobody"])["lifted"], false);
+    thread::sleep(MANY_TICKS);
+    let state = k.call(&["status", "--full"]);
+    assert_eq!(ticket_status(&state, &ticket), "queued");
+
+    k.call(&["lift-hold", "stop-2"]);
+    k.wait(|s| ticket_status(s, &ticket) == "completed");
+}
+
+#[test]
+fn a_hold_after_the_delivery_names_the_ticket_that_was_handed_over() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+    let first = k.call(&["ticket", "worker", "sleep=5 already going"])["ticket"].clone();
+    k.wait(|s| ticket_status(s, &first) == "delivered");
+    let second = k.call(&["ticket", "worker", "still waiting"])["ticket"].clone();
+
+    let named = |answer: Value| {
+        let tickets = answer["handed_over"].as_array().unwrap().iter();
+        tickets.map(|t| t["ticket"].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        named(k.call(&["hold", "stop"])),
+        std::slice::from_ref(&first)
+    );
+    // The answer was lost, so the same stop asks again.
+    assert_eq!(
+        named(k.call(&["hold", "stop"])),
+        std::slice::from_ref(&first)
+    );
+    let state = k.wait(|s| ticket_status(s, &first) == "completed");
+    assert_eq!(ticket_status(&state, &second), "queued");
+    thread::sleep(MANY_TICKS);
+    let state = k.call(&["status", "--full"]);
+    assert_eq!(ticket_status(&state, &second), "queued");
+    let listed = k.call(&["ls"])["kitchens"][0]["delivery"].clone();
+    assert_eq!(listed["delivering"], false);
+    assert_eq!(listed["holds"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["holds"][0]["id"], "stop");
+}
+
+#[test]
+fn a_hold_racing_deliveries_names_exactly_the_tickets_that_go_out() {
+    let k = Kitchen::new();
+    k.open();
+    let cooks = ["a1", "a2", "a3", "a4", "a5", "a6"];
+    for cook in cooks {
+        k.call(&["hire", cook]);
+    }
+    k.wait(|s| cooks.iter().all(|c| agent(s, c)["ready"] == true));
+    let held = thread::scope(|scope| {
+        let mut held = None;
+        for (i, cook) in cooks.into_iter().enumerate() {
+            // Made on this thread, which owns the test's runtime folder.
+            let mut ticket = k.command();
+            ticket.args(["ticket", cook, "sleep=8 raced"]);
+            scope.spawn(move || assert!(ticket.output().unwrap().status.success()));
+            if i == 3 {
+                let mut hold = k.command();
+                hold.args(["hold", "stop"]);
+                held = Some(scope.spawn(move || hold.output().unwrap().stdout));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        serde_json::from_slice::<Value>(&held.unwrap().join().unwrap()).unwrap()
+    });
+    thread::sleep(MANY_TICKS);
+    let state = k.call(&["status", "--full"]);
+    let went_out: Vec<_> = cooks
+        .into_iter()
+        .filter(|c| received(&k, &state, c).contains("raced"))
+        .collect();
+    let mut named: Vec<_> = held["handed_over"].as_array().unwrap().iter().collect();
+    named.sort_by_key(|t| t["cook"].as_str().unwrap().to_owned());
+    let named: Vec<_> = named.iter().map(|t| t["cook"].as_str().unwrap()).collect();
+    assert_eq!(went_out, named);
+}
+
+#[test]
+fn a_hold_without_a_supervisor_is_saved_and_outlives_the_next_start() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+    let going = k.call(&["ticket", "worker", "sleep=5 already going"])["ticket"].clone();
+    k.wait(|s| ticket_status(s, &going) == "delivered");
+    let waiting = k.call(&["ticket", "worker", "still waiting"])["ticket"].clone();
+    kill_supervisor(&k);
+    let saved = fs::read(k.instance().join("state.json")).unwrap();
+
+    let held = k.call(&["hold", "stop"]);
+    assert_eq!(held["handed_over"].as_array().unwrap().len(), 1, "{held}");
+    assert_eq!(held["handed_over"][0]["ticket"], going);
+    assert_eq!(
+        fs::read(k.instance().join("state.json")).unwrap(),
+        saved,
+        "a hold changes no saved agent or ticket"
+    );
+
+    k.call(&["open", "--resume", "--detach"]);
+    k.wait(|s| ticket_status(s, &going) != "delivered");
+    thread::sleep(MANY_TICKS);
+    let state = k.call(&["status", "--full"]);
+    assert_eq!(ticket_status(&state, &waiting), "queued");
+
+    // Lifting works without a supervisor too.
+    kill_supervisor(&k);
+    assert_eq!(k.call(&["lift-hold", "stop"])["lifted"], true);
+    k.call(&["open", "--resume", "--detach"]);
+    k.wait(|s| ticket_status(s, &waiting) == "completed");
+}
+
+#[test]
+fn a_recovered_kitchen_delivers_only_after_its_own_release_and_a_late_one_does_nothing() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+
+    commit_recovery(&k, "attempt-1");
+    k.call(&["open", "--resume", "--detach"]);
+    let ticket = k.call(&["ticket", "worker", "needs the release"])["ticket"].clone();
+    thread::sleep(MANY_TICKS);
+    let state = k.wait(|s| agent(s, "worker")["ready"] == true);
+    assert_eq!(ticket_status(&state, &ticket), "queued");
+    let delivery = &k.call(&["ls"])["kitchens"][0]["delivery"];
+    assert_eq!(delivery["awaiting_release"], "attempt-1");
+
+    // The stop wins over a release that arrives after it, and stays.
+    k.call(&["hold", "stop"]);
+    let late = k.call(&["start-delivery", "attempt-1"]);
+    assert_eq!(late["released"], false);
+    assert_eq!(late["code"], "stopped");
+    thread::sleep(MANY_TICKS);
+    let state = k.call(&["status", "--full"]);
+    assert_eq!(ticket_status(&state, &ticket), "queued");
+    assert_eq!(state["delivery"]["holds"][0]["id"], "stop");
+
+    // The refused release was not kept for later.
+    k.call(&["lift-hold", "stop"]);
+    thread::sleep(MANY_TICKS);
+    let state = k.call(&["status", "--full"]);
+    assert_eq!(ticket_status(&state, &ticket), "queued");
+    // Neither is another attempt's.
+    let other = k.call(&["start-delivery", "attempt-0"]);
+    assert_eq!(other["code"], "unknown_attempt");
+    assert_eq!(k.call(&["start-delivery", "attempt-1"])["released"], true);
+    k.wait(|s| ticket_status(s, &ticket) == "completed");
+    // Sent again because its answer was lost.
+    assert_eq!(k.call(&["start-delivery", "attempt-1"])["released"], true);
+
+    // The next recovery needs a release of its own.
+    commit_recovery(&k, "attempt-2");
+    k.call(&["open", "--resume", "--detach"]);
+    assert_eq!(
+        k.call(&["start-delivery", "attempt-1"])["code"],
+        "unknown_attempt"
+    );
 }

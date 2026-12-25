@@ -37,7 +37,9 @@ pub const VERSION: u64 = 8;
 /// Version 12 retains roster lifecycle history; a version 11 binary would drop it on save.
 /// Version 13 saves the login each agent was hired on; a version 12 binary would drop it on save
 /// and start the agent on whichever login its shell had.
-pub const STATE_VERSION: u64 = 13;
+/// Version 14 saves each ticket's permanent identity and delivery attempts; a version 13 binary
+/// would drop them on save, and with them that a ticket may already have run.
+pub const STATE_VERSION: u64 = 14;
 /// The newest request and state formats a build reads, which are also the ones it writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Formats {
@@ -73,6 +75,17 @@ pub enum Request {
     },
     Close,
     Suspend,
+    /// Hand out no more work until this hold is lifted.
+    Hold {
+        id: String,
+    },
+    LiftHold {
+        id: String,
+    },
+    /// Hand out the work that waited for the recovery `attempt`.
+    StartDelivery {
+        attempt: String,
+    },
     Hire {
         #[serde(default)]
         backend: Backend,
@@ -131,6 +144,19 @@ pub enum Request {
     Statusline,
     Release {
         name: String,
+    },
+    /// Queue a ticket again whose earlier attempt may not have finished. A supervisor that predates
+    /// it refuses it as an unknown op.
+    Resend {
+        ticket: String,
+    },
+    /// This kitchen's sous is answering `ticket`, from the kitchen whose home is `to`: sent just
+    /// before the answer goes, and once more with `taken` when it has arrived.
+    Replying {
+        ticket: String,
+        to: PathBuf,
+        #[serde(default)]
+        taken: bool,
     },
     Status {
         #[serde(default)]
@@ -427,6 +453,11 @@ mod tests {
         );
         for request in [
             Request::Wake,
+            Request::Hold { id: "stop".into() },
+            Request::LiftHold { id: "stop".into() },
+            Request::StartDelivery {
+                attempt: "a1".into(),
+            },
             Request::Open {
                 resume: true,
                 attach: false,
@@ -606,7 +637,7 @@ mod tests {
             Some("claude-work")
         );
         let saved = stamp_state(&state).unwrap();
-        assert_eq!(saved["version"], json!(13));
+        assert_eq!(saved["version"], json!(14));
         assert_eq!(saved["agents"]["worker"]["account"], "claude-work");
     }
 
@@ -618,7 +649,7 @@ mod tests {
         ));
         let state = read_state(serde_json::from_str(input).unwrap(), "state file").unwrap();
         let saved = stamp_state(&state).unwrap();
-        assert_eq!(saved["version"], json!(13));
+        assert_eq!(saved["version"], json!(14));
         let worker = &saved["agents"]["worker"];
         assert_eq!(worker["account"], "claude-work");
         assert_eq!(

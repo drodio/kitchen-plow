@@ -1,10 +1,12 @@
 mod acp;
 mod agy;
+mod attempt;
 mod binding;
 mod claude;
 mod codex;
 mod context;
 mod hermes;
+mod hold;
 mod host;
 mod kitchen_json;
 mod pause;
@@ -83,6 +85,23 @@ enum Action {
     Close,
     /// Stop the kitchen and save its agents’ conversations, queued tickets, and notes for `kitchen open --resume`.
     Suspend,
+    /// Hand out no more tickets, reports or scheduled runs until `kitchen lift-hold` names this ID.
+    ///
+    /// Agents keep running, new tickets queue, and the hold outlives a restart. Works on a stopped kitchen too. The answer lists the unfinished tickets that had already been handed over; if it is lost, run the same command again.
+    Hold {
+        /// An ID you choose, one for each stop.
+        id: String,
+    },
+    /// Remove one hold. Work goes out again once no hold is left.
+    LiftHold {
+        /// The ID given to `kitchen hold`.
+        id: String,
+    },
+    /// Hand out the work that waited for a recovery's release. Refused, with a code, while the kitchen is held or if another recovery came since.
+    StartDelivery {
+        /// The recovery's attempt ID, `awaiting_release` in `kitchen ls`.
+        attempt: String,
+    },
     /// Launch a cook; use kitchen roles to list roles.
     Hire {
         /// Agent runtime; the sous uses Claude Code.
@@ -180,6 +199,13 @@ enum Action {
     /// Free a cook that is idle on screen but still holds a ticket, is paused or is blocked:
     /// its open ticket is reported interrupted and its queue moves on.
     Release { name: String },
+    /// Send a ticket again that may not have finished. It keeps its ID and place in the queue, and
+    /// its agent is told an earlier attempt may have run. Refused while that attempt still runs, or
+    /// once the ticket has finished.
+    Resend {
+        /// The ticket's ID, as `kitchen status --full` shows it.
+        ticket: String,
+    },
     /// Show an agent in the session host. Omit NAME to show the kitchen's session. In tmux, press Ctrl-b, then d, to leave.
     Attach { name: Option<String> },
     /// Show agent state and screen lines as JSON.
@@ -255,6 +281,15 @@ fn home() -> Result<PathBuf> {
         .unwrap_or(PathBuf::from(env::var_os("HOME").context("HOME is not set")?).join(".kitchen"));
     fs::create_dir_all(&p)?;
     Ok(fs::canonicalize(p)?)
+}
+/// The locks that keep any supervisor of kitchen `home` from starting, or None while one runs.
+fn lock_stopped(
+    home: &std::path::Path,
+) -> Result<Option<(platform::KitchenLock, platform::KitchenLock)>> {
+    let Some(lifecycle) = project::lock_for_open(home)? else {
+        return Ok(None);
+    };
+    Ok(platform::lock_supervisor(home)?.map(|own| (lifecycle, own)))
 }
 /// Starts kitchen `home`'s supervisor if none answers, and says whether it did. One started for a
 /// plain open (`opening`) saves nothing until that open has succeeded.
@@ -445,13 +480,20 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             // With no supervisor running, close holds the lifecycle lock and the lock older
             // supervisors take, from before the on-close hook through deletion, so no open or
             // supervisor of any build starts in between.
-            if let Some(lifecycle) = project::lock_for_open(&home)? {
-                stopped = platform::lock_supervisor(&home)?.map(|own| (lifecycle, own));
-            }
+            stopped = lock_stopped(&home)?;
             warnings.extend(project::script(&home, "on-close"));
             Request::Close
         }
         Action::Suspend => Request::Suspend,
+        Action::Hold { id } => {
+            stopped = lock_stopped(&home)?;
+            Request::Hold { id }
+        }
+        Action::LiftHold { id } => {
+            stopped = lock_stopped(&home)?;
+            Request::LiftHold { id }
+        }
+        Action::StartDelivery { attempt } => Request::StartDelivery { attempt },
         Action::Hire {
             backend,
             name,
@@ -588,6 +630,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             tickets: tickets.unwrap_or_default(),
         },
         Action::Release { name } => Request::Release { name },
+        Action::Resend { ticket } => Request::Resend { ticket },
         Action::Peek { name, full } => Request::Peek { name, full },
         Action::Transcript { name, since } => {
             transcript_since = since;
@@ -614,8 +657,25 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             | Request::ScheduleLs
             | Request::ScheduleResume { .. }
     );
+    // An answer to another kitchen is saved over there, so this kitchen notes on the ticket that one
+    // is about to go, and then that it arrived. A supervisor too old to note it doesn't stop it.
+    let answering = match &request {
+        Request::Ticket {
+            origin: Some(own),
+            reply_to: Some(ticket),
+            ..
+        } => Some((own.clone(), ticket.clone(), fs::canonicalize(&home)?)),
+        _ => None,
+    };
+    let note = |taken| {
+        if let Some((own, ticket, to)) = answering.clone() {
+            let _ = platform::request(&own, &Request::Replying { ticket, to, taken });
+        }
+    };
+    note(false);
     let mut response = match stopped {
-        Some(_locks) => supervisor::close_stopped(&home)?,
+        Some(_locks) if request == Request::Close => supervisor::close_stopped(&home)?,
+        Some(_locks) => supervisor::hold_stopped(&home, &request)?,
         // A supervisor from before the status filters or schedules refuses their op by name.
         None => platform::request_timeout(&home, &request, answer_within(&request)).map_err(|e| {
             if started && matches!(request, Request::Open { resume: false, .. }) {
@@ -637,6 +697,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             }
         })?,
     };
+    note(true);
     if matches!(request, Request::Transcript { .. }) {
         let source = serde_json::from_value(response)?;
         return output(&transcript::read(&source, transcript_since.as_deref())?);

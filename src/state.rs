@@ -1,4 +1,7 @@
-use crate::session::Handle;
+use crate::{
+    attempt::{Outcome, Standing},
+    session::Handle,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -34,7 +37,7 @@ pub struct Agent {
     pub session: Option<String>,
     #[serde(default)]
     pub last_observed_turn: Option<String>,
-    /// The turn running when the sous released the cook; its reply becomes an untracked report.
+    /// The turn running when the sous released the cook; its reply is reported on its own.
     #[serde(default)]
     pub released: Option<String>,
     #[serde(default)]
@@ -214,6 +217,13 @@ pub struct Ticket {
     /// When the ticket stopped being pending, unix seconds; a prune ages a finished ticket from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<u64>,
+    /// The ticket's permanent identity, never used again; `id` is only its label. Absent on tickets
+    /// saved before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
+    /// Each time it was sent, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<crate::attempt::Attempt>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Report {
@@ -222,6 +232,12 @@ pub struct Report {
     #[serde(default)]
     pub execution: Option<String>,
     pub ticket: Option<String>,
+    /// The ticket's permanent identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_uid: Option<String>,
+    /// The number of the ticket's attempt it is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
     #[serde(default)]
     pub prompt: Option<String>,
     #[serde(default)]
@@ -291,6 +307,14 @@ impl SupervisorIdentity {
     }
 }
 
+/// A recovery that brought the agents back. Nothing is delivered until it is released.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Recovery {
+    pub attempt: String,
+    #[serde(default)]
+    pub released: bool,
+}
+
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct State {
     /// Also false after a close and in state saved before it existed; `run_state` tells them apart.
@@ -303,6 +327,11 @@ pub struct State {
     /// Absent under the same conditions as `run_state`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor: Option<SupervisorIdentity>,
+    /// The recovery that last brought the agents back; absent when none did. A build that drops it
+    /// would deliver without the release, so state holding one must be stamped with a version that
+    /// such a build refuses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Recovery>,
     /// Where the kitchen runs its agents, saved by its first open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<crate::settings::Host>,
@@ -421,9 +450,16 @@ impl State {
         let released = a.end_released(prompt);
         let tracked =
             !released && a.ticket_prompt.is_some() && a.ticket_prompt.as_deref() == prompt;
-        if !tracked && !released && a.prompt.as_deref() != prompt {
+        let running = a.prompt.as_deref() == prompt;
+        let late =
+            !tracked && prompt.is_some_and(|turn| self.turn_ended(name, turn, &text, outcome));
+        if !tracked && !released && !running {
+            if late {
+                self.reports[count].quiet(silent);
+            }
             return false;
         }
+        let a = self.agents.get_mut(name).unwrap();
         if !released && a.prompt.as_deref() == prompt {
             a.busy = false;
             a.prompt = None;
@@ -439,11 +475,11 @@ impl State {
             if let Some(ticket) = a.active.take() {
                 self.report(&ticket, text, outcome);
             }
-        } else if name != "sous" && !matches!(a.handle, Handle::Starting) {
+        } else if !late && name != "sous" && !matches!(a.handle, Handle::Starting) {
             self.untracked(name, report_key, text, outcome);
         }
         if let Some(report) = self.reports.get_mut(count) {
-            report.acknowledged = silent;
+            report.quiet(silent);
         }
         true
     }
@@ -460,6 +496,8 @@ impl State {
             cook: cook.into(),
             execution: self.agents.get(cook).map(|a| a.execution.clone()),
             ticket: None,
+            ticket_uid: None,
+            attempt: None,
             prompt: Some(prompt),
             context: self.agents.get(cook).and_then(|a| a.context.clone()),
             text,
@@ -469,37 +507,74 @@ impl State {
             received_at: Some(crate::pause::now()),
         });
     }
+    /// Ends the ticket's latest attempt with `outcome` and reports it, once for each attempt.
     pub fn report(&mut self, ticket: &str, text: String, outcome: &str) {
-        if self
-            .reports
-            .iter()
-            .any(|r| r.ticket.as_deref() == Some(ticket))
-        {
+        let Some(t) = self.tickets.iter_mut().find(|t| t.id == ticket) else {
+            return;
+        };
+        // One still waiting to go out again ends without being sent.
+        let waiting = (t.attempts.last_mut()).filter(|a| a.outcome == Outcome::Queued);
+        let unsent = waiting.map(|a| a.outcome = Outcome::Dropped).is_some();
+        let attempt = t.sent().filter(|_| !unsent).map(|a| a.number);
+        let told = |r: &Report| r.ticket.as_deref() == Some(ticket) && r.attempt == attempt;
+        if !unsent && self.reports.iter().any(told) {
             return;
         }
-        if let Some(t) = self.tickets.iter_mut().find(|t| t.id == ticket) {
-            t.status = outcome.into();
-            t.finished_at = Some(crate::pause::now());
-            self.reports.push(Report {
-                id: uuid::Uuid::new_v4().simple().to_string(),
-                cook: t.cook.clone(),
-                execution: self.agents.get(&t.cook).map(|a| a.execution.clone()),
-                ticket: Some(t.id.clone()),
-                prompt: None,
-                context: self.agents.get(&t.cook).and_then(|a| a.context.clone()),
-                text,
-                outcome: outcome.into(),
-                acknowledged: false,
-                sent_to: None,
-                received_at: Some(crate::pause::now()),
-            });
+        if !unsent {
+            t.reported(outcome);
         }
+        t.status = outcome.into();
+        t.finished_at = Some(crate::pause::now());
+        self.push_report(ticket, attempt, text, outcome);
+    }
+    /// Files `attempt`'s report, saying so when another attempt had finished too.
+    pub fn push_report(
+        &mut self,
+        ticket: &str,
+        attempt: Option<u32>,
+        mut text: String,
+        outcome: &str,
+    ) {
+        let Some(t) = self.tickets.iter().find(|t| t.id == ticket) else {
+            return;
+        };
+        let mut others = (t.attempts.iter()).filter(|a| Some(a.number) != attempt);
+        if outcome == "completed" && others.any(|a| a.outcome == Outcome::Completed) {
+            text.push_str(RAN_TWICE);
+        }
+        let agent = self.agents.get(&t.cook);
+        self.reports.push(Report {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            cook: t.cook.clone(),
+            execution: agent.map(|a| a.execution.clone()),
+            ticket: Some(t.id.clone()),
+            ticket_uid: t.uid.clone(),
+            attempt,
+            prompt: None,
+            context: agent.and_then(|a| a.context.clone()),
+            text,
+            outcome: outcome.into(),
+            acknowledged: false,
+            sent_to: None,
+            received_at: Some(crate::pause::now()),
+        });
+    }
+}
+
+const RAN_TWICE: &str =
+    "\n\nAnother attempt of this ticket also finished, so its work may have been done twice.";
+impl Report {
+    /// Counts a silent turn's report as read, unless it says the work may have been done twice.
+    fn quiet(&mut self, silent: bool) {
+        self.acknowledged = silent && !self.text.ends_with(RAN_TWICE);
     }
 }
 
 /// How long a finished ticket and a read report stay in the saved state. The supervisor rewrites
 /// the whole state on every change, so everything kept is written again many times a minute.
 pub const RETENTION_SECS: u64 = 6 * 3600;
+/// How long a ticket that may not have finished stays, for someone to decide on.
+pub const UNCERTAIN_SECS: u64 = 7 * 24 * 3600;
 /// What `State::prune` took out, and which of the tickets and reports before it each kept.
 #[derive(Debug, Default)]
 pub struct Pruned {
@@ -517,7 +592,8 @@ impl State {
     /// when it was queued if it finished before that was recorded; one saved before either was
     /// recorded counts as old.
     pub fn prunable(&self, now: u64) -> Pruned {
-        let old = |at: Option<u64>| at.is_none_or(|at| now.saturating_sub(at) > RETENTION_SECS);
+        let past = |at: Option<u64>, keep| at.is_none_or(|at| now.saturating_sub(at) > keep);
+        let old = |at: Option<u64>| past(at, RETENTION_SECS);
         let mut kept_reports: Vec<bool> = self
             .reports
             .iter()
@@ -546,7 +622,13 @@ impl State {
                 || reported.contains(id)
         };
         let kept_tickets = (self.tickets.iter())
-            .map(|t| t.is_pending() || !old(t.finished_at.or(t.queued_at)) || held(&t.id))
+            .map(|t| {
+                let at = t.finished_at.or(t.queued_at);
+                t.is_pending()
+                    || !old(at)
+                    || held(&t.id)
+                    || (!past(at, UNCERTAIN_SECS) && self.standing(t) == Standing::Uncertain)
+            })
             .collect();
         Pruned {
             kept_tickets,
