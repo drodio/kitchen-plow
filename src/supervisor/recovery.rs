@@ -16,6 +16,8 @@ const FILE: &str = "attempt.json";
 const WAIT: u64 = 60;
 /// How long what is left of an agent has to go before it counts as one nobody knows.
 const LEAVING: Duration = Duration::from_secs(3);
+/// How many times an agent that is stopped can be found running again before kitchen gives up.
+const STOPS: usize = 5;
 
 /// A process started for an agent and not saved as that agent yet. It holds no agent settings,
 /// which can be secret.
@@ -67,6 +69,23 @@ pub fn coded(code: &str, text: impl Into<String>) -> Value {
 }
 fn refuse(code: &'static str, text: impl Into<String>) -> anyhow::Error {
     Refusal::error(code, text.into())
+}
+/// Why agent `a` can't come back while a change of its account or model, or a restart, is under way.
+fn unfinished(a: &Agent) -> anyhow::Error {
+    if a.cutover.is_none() && !moved(a) {
+        let text = format!(
+            "Kitchen was restarting {}, and its old Claude is still running. kitchen open --resume finishes the restart.",
+            a.name
+        );
+        return refuse("still_exiting", text);
+    }
+    let (name, what) = (
+        &a.name,
+        a.cutover.as_ref().map_or("account", |c| c.changes()),
+    );
+    let text =
+        format!("{name}'s change of {what} wasn't finished. kitchen open --resume finishes it.");
+    refuse("binding_unknown", text)
 }
 /// The answer to a caller whose resume failed with `e`.
 fn refusal(e: &anyhow::Error) -> Value {
@@ -239,6 +258,12 @@ impl Supervisor {
             }
         }
     }
+    /// Whether the next tick restarts the sous, so the process it has now is not to stay.
+    fn restart_waits(&mut self, lead: &Agent) -> bool {
+        // A move of one that has exited waits for an open --resume instead.
+        let changes = lead.cutover.is_some() || lead.moving && lead.handle.alive(&mut *self.host);
+        lead.restarting || changes && self.awaits_relaunch(lead)
+    }
     fn resuming(&self) -> Value {
         let mut said = coded(
             "starting",
@@ -252,6 +277,13 @@ impl Supervisor {
         let Some(lead) = self.state.agents.get("sous").cloned() else {
             return Ok(None);
         };
+        // While kitchen restarts it, what runs may be the old process, on its way out.
+        let relaunching = self.relaunch.as_ref().is_some_and(|r| r.name == "sous");
+        if relaunching || self.restart_waits(&lead) {
+            let mut said = coded("starting", "Kitchen is restarting the sous.");
+            said["attempt"] = Value::Null;
+            return Ok(Some(said));
+        }
         if !lead.handle.alive(&mut *self.host) {
             return Ok(None);
         }
@@ -318,6 +350,9 @@ impl Supervisor {
             return Ok(());
         }
         let survives = lead.handle.alive(&mut *self.host);
+        if survives && self.restart_waits(&lead) {
+            return Err(unfinished(&lead));
+        }
         if !survives {
             self.can_go_back(&lead)?;
         }
@@ -379,9 +414,7 @@ impl Supervisor {
         let unknown = |text: String| refuse("binding_unknown", text);
         let name = &a.name;
         if moved(a) || a.cutover.is_some() {
-            return Err(unknown(format!(
-                "{name}'s move to another account wasn't finished. kitchen open --resume finishes it."
-            )));
+            return Err(unfinished(a));
         }
         if !login_confirmed(a) {
             return Err(unknown(format!(
@@ -572,7 +605,11 @@ impl Supervisor {
             }
             None => ("already_running", uuid::Uuid::new_v4().to_string(), None),
         };
-        let lead = &self.state.agents["sous"];
+        let lead = self.state.agents["sous"].clone();
+        if old.is_none() && self.restart_waits(&lead) {
+            // The end of the turn it was waiting for was among the events.
+            return Err(unfinished(&lead));
+        }
         if !lead.ready || !lead.handle.alive(&mut *self.host) {
             let text = "The sous was ready, but has stopped since.";
             return Err(refuse("start_timed_out", text));
@@ -655,25 +692,36 @@ impl Supervisor {
         };
         // Claude can run as a copy that the recorded process started, and outlive it. Every command
         // that starts an agent names it, so one cut off before it was recorded is found as well.
-        let mut processes: Vec<_> = attempt.process.iter().cloned().collect();
-        let found = if processes.is_empty() {
-            platform::naming(&attempt.execution)
-        } else {
-            platform::running_as(&self.home, &attempt.execution)
+        let list = || {
+            let found = match attempt.process {
+                None => platform::naming(&attempt.execution),
+                Some(_) => platform::running_as(&self.home, &attempt.execution),
+            };
+            found.map_err(|e| still(format!("{e:#}")))
         };
-        processes.extend(found.map_err(|e| still(format!("{e:#}")))?);
+        let mut processes: Vec<_> = attempt.process.iter().cloned().collect();
+        processes.extend(list()?);
         let stopped = attempt.handle.stop(&mut *self.host);
-        processes.iter().for_each(platform::Process::stop);
-        let processes: Vec<_> = processes.into_iter().map(|p| (name.clone(), p)).collect();
-        let mut running = wait_for_exit(&processes);
-        if !running.is_empty() && !unkillable(&self.home) {
-            // It holds no work yet, and a suspend or a close shouldn't fail because it is slow.
-            let left = processes.iter().filter(|(_, p)| p.alive());
-            left.for_each(|(_, p)| platform::kill(p.pid));
-            running = wait_for_exit(&processes);
-        }
-        if !running.is_empty() {
-            return Err(still(running.join("; ")));
+        let mut stops = 0;
+        while !processes.is_empty() {
+            if stops == STOPS {
+                return Err(still("it keeps starting again".into()));
+            }
+            stops += 1;
+            processes.iter().for_each(platform::Process::stop);
+            let stopping: Vec<_> = processes.into_iter().map(|p| (name.clone(), p)).collect();
+            let mut running = wait_for_exit(&stopping);
+            if !running.is_empty() && !unkillable(&self.home) {
+                // It holds no work yet, and a suspend or a close shouldn't fail because it is slow.
+                let left = stopping.iter().filter(|(_, p)| p.alive());
+                left.for_each(|(_, p)| platform::kill(p.pid));
+                running = wait_for_exit(&stopping);
+            }
+            if !running.is_empty() {
+                return Err(still(running.join("; ")));
+            }
+            // One can have started a copy after it was listed, and before it exited.
+            processes = list()?;
         }
         if let Err(e) = stopped
             && attempt.handle.alive(&mut *self.host)

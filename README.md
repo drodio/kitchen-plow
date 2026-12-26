@@ -148,18 +148,18 @@ cook that is still coming back wait for it.
 
 | `code` | Meaning |
 |---|---|
-| `resumed`, `already_running` | The sous is back, or never stopped. `cooks` lists the stopped cooks that now follow, one at a time. |
-| `starting` | The sous is starting already. If another call is bringing it back, `attempt` names that one. Ask again to learn how it went. |
+| `resumed`, `already_running` | The sous is back, or never stopped. `cooks` lists the stopped cooks that now follow, one at a time. With `already_running`, `attempt` is `null` when the kitchen isn't waiting for a release: work is going out already, and those cooks get their tickets as soon as they are back. |
+| `starting` | The sous is starting already, or Kitchen is restarting it. If another call is bringing it back, `attempt` names that one. Ask again to learn how it went. |
 | `busy` | A `kitchen open`, or something that gives no answer, is using the kitchen. |
 | `stopped`, `suspended`, `closed` | A `kitchen hold` is in place (cooks still to follow wait until it is lifted), or the kitchen was suspended or closed meanwhile. A suspended kitchen itself can be resumed. |
 | `nothing_saved` | There is no saved sous. |
 | `folder_missing`, `runtime_missing` | Its folder can't be opened, or Claude Code isn't found. |
 | `conversation_missing`, `conversation_unreadable` | The saved conversation isn't there, can't be read, or Claude opened another one. |
-| `not_signed_in`, `binding_mismatch`, `binding_unknown` | Its login is signed out, is someone else's now, or can't be compared with the one it ran on. |
+| `not_signed_in`, `binding_mismatch`, `binding_unknown` | Its login is signed out, is someone else's now, or can't be compared with the one it ran on. Or a change of its account or model wasn't finished. |
 | `version_unsupported` | The saved kitchen, or its running supervisor, is from another build that this one can't work with. |
 | `survivor_unknown` | A Claude of this kitchen still runs, and Kitchen can't match it to a saved agent. |
 | `start_timed_out` | Claude exited, or didn't check in in time. |
-| `still_exiting` | A process Kitchen started can't be confirmed gone yet. Nothing else starts until it is. |
+| `still_exiting` | A process Kitchen started can't be confirmed gone yet. Nothing else starts until it is. If Kitchen was restarting the sous when its supervisor died, `text` says that `kitchen open --resume` finishes it. |
 
 - Any other failure is an ordinary error, and also leaves the saved kitchen as it was.
 - A cook that can't come back keeps its record and tickets, and the sous gets a report saying why. Another
