@@ -653,13 +653,16 @@ impl Supervisor {
             let text = format!("{name}'s last start hasn't ended yet: {why}.");
             refuse("still_exiting", text)
         };
-        let stopped = attempt.handle.stop(&mut *self.host);
+        // Claude can run as a copy that the recorded process started, and outlive it. Every command
+        // that starts an agent names it, so one cut off before it was recorded is found as well.
         let mut processes: Vec<_> = attempt.process.iter().cloned().collect();
-        if processes.is_empty() {
-            // Cut off before its process was known, but every command that starts it names it.
-            let named = platform::naming(&attempt.execution);
-            processes = named.map_err(|e| still(format!("{e:#}")))?;
-        }
+        let found = if processes.is_empty() {
+            platform::naming(&attempt.execution)
+        } else {
+            platform::running_as(&self.home, &attempt.execution)
+        };
+        processes.extend(found.map_err(|e| still(format!("{e:#}")))?);
+        let stopped = attempt.handle.stop(&mut *self.host);
         processes.iter().for_each(platform::Process::stop);
         let processes: Vec<_> = processes.into_iter().map(|p| (name.clone(), p)).collect();
         let mut running = wait_for_exit(&processes);
@@ -740,7 +743,7 @@ impl Supervisor {
                 None => format!("{e:#}"),
             };
             let text = format!(
-                "Kitchen could not bring back cook {name}: {why} Its conversation and tickets are kept. Run kitchen resume-only to try again."
+                "Kitchen could not bring back cook {name}: {why} Its record and tickets are kept. Run kitchen resume-only to try again."
             );
             let key = format!("resume-only:{}", uuid::Uuid::new_v4());
             self.state.untracked(&name, key, text, "warning");

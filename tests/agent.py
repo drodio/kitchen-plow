@@ -25,6 +25,13 @@ if sys.argv[1:3] == ['auth', 'status']:
     print(json.dumps(status, indent=2))
     sys.exit(0 if status['loggedIn'] else 1)
 
+# A resumed Claude can run as a copy of itself, with the process it was started as waiting for it.
+if '--resume' in sys.argv and (Path(os.environ['KITCHEN_HOME']) / 'copies-itself').exists():
+    copy = os.fork()
+    if copy:
+        os.waitpid(copy, 0)
+        os._exit(0)
+
 home = Path(os.environ['KITCHEN_INSTANCE'])
 # The fixture owns these processes even if its supervisor dies before teardown.
 fixture = Path(os.environ['KITCHEN_HOME'])

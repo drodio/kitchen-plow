@@ -572,6 +572,14 @@ pub fn agents_of(home: &Path) -> Result<Vec<(u32, String)>> {
         .filter_map(agent)
         .collect())
 }
+/// The processes agent `execution` of kitchen `home` runs as.
+pub fn running_as(home: &Path, execution: &str) -> Result<Vec<Process>> {
+    let agents = agents_of(home)?.into_iter();
+    let own = agents.filter(|(_, named)| named == execution);
+    Ok(own
+        .filter_map(|(pid, _)| Process::capture(pid).ok())
+        .collect())
+}
 /// Every visible process as its pid, argv and environment text. ps joins argv with spaces, so
 /// only a command ending in ` supervisor` is split back out; its program path may hold spaces.
 #[cfg(not(target_os = "linux"))]

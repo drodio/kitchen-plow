@@ -2383,7 +2383,8 @@ impl Crashed {
     }
     /// Starts a supervisor for `kitchen resume-only` and asks it, but has it killed at `point`.
     fn cut_off(&self, point: &str) {
-        let home = self.k.instance();
+        // As the CLI names it to the supervisor it starts.
+        let home = fs::canonicalize(self.k.instance()).unwrap();
         let die_at = self.k.home.path().join("die-at");
         fs::write(&die_at, point).unwrap();
         let mut c = self.k.command();
@@ -2744,6 +2745,32 @@ fn a_suspend_or_a_close_goes_through_when_the_starting_sous_is_slow_to_exit() {
         assert_eq!(answer["code"], code, "{answer}");
         wait_until_gone(&pids);
     }
+}
+
+#[test]
+fn a_starting_sous_that_runs_as_a_copy_of_itself_is_stopped_with_it() {
+    let c = Crashed::new();
+    let copies = c.k.home.path().join("copies-itself");
+    fs::write(&copies, "").unwrap();
+    // It comes back as such a copy too.
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    c.assert_back("as a copy");
+
+    let c = Crashed::new();
+    let copies = c.k.home.path().join("copies-itself");
+    fs::write(&copies, "").unwrap();
+    c.cut_off("sous recorded");
+    c.wait_for_sous_that_is_up();
+    let first = running(&c.k, "sous");
+    let slow = c.k.instance().join("slow-exit");
+    fs::write(&slow, "until removed").unwrap();
+    c.k.call(&["open", "--resume", "--detach"]);
+    assert_eq!(
+        running(&c.k, "sous").iter().find(|p| first.contains(p)),
+        None
+    );
+    fs::remove_file(slow).unwrap();
+    c.assert_back("after a copy");
 }
 
 #[test]
