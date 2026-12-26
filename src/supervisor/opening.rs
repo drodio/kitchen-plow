@@ -365,8 +365,11 @@ impl Supervisor {
         };
         self.closing = opening.fresh;
         self.state = serde_json::from_value(opening.before)?;
-        if let Some(attempt) = self.attempt.take() {
-            return self.stop_attempt(attempt);
+        if opening.resumes {
+            return match self.attempt.take() {
+                Some(attempt) => self.stop_attempt(attempt),
+                None => Ok(()),
+            };
         }
         let Some(lead) = opening.lead else {
             return Ok(());

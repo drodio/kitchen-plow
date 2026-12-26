@@ -2696,8 +2696,11 @@ fn told(s: &Value, text: &str) -> bool {
 #[test]
 fn a_plain_open_leaves_the_cooks_that_are_coming_back_alone() {
     let c = while_the_cook_comes_back(|c| {
+        let pids = running(&c.k, "worker");
         let error = c.refused(&["open", "--detach"]);
         assert!(error.contains("already open"), "{error}");
+        thread::sleep(Duration::from_secs(1));
+        assert_eq!(running(&c.k, "worker"), pids, "it was stopped");
     });
     c.assert_back("after an open");
 }
@@ -2854,6 +2857,68 @@ fn a_ticket_nobody_took_still_waits_after_a_resume_that_was_cut_off() {
     assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
     let after = c.k.call(&["status", "--full"]);
     assert_eq!(after["tickets"][1]["standing"], "waiting", "{after}");
+}
+
+#[test]
+fn a_cook_whose_ticket_was_taken_back_before_a_crash_goes_on_working() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+    k.call(&["ticket", "worker", "sleep=5 in progress"]);
+    k.wait(|s| agent(s, "worker")["ticket_prompt"].is_string());
+    k.call(&["release", "worker"]);
+    k.call(&["ticket", "worker", "never taken"]);
+    let before = k.wait(|s| s["tickets"][1]["status"] == "delivering");
+    kill_hard(before["supervisor_pid"].as_i64().unwrap());
+    let id = before["tickets"][1]["full_id"].as_str().unwrap();
+    let execution = agent(&before, "worker")["execution"].as_str().unwrap();
+    let post = k.instance().join("agents").join(execution);
+    let post = post.join("mailbox").join(format!("{id}.json"));
+    fs::rename(&post, post.with_extension("withdrawn")).unwrap();
+    k.call(&["open", "--resume", "--detach"]);
+    k.wait_up_to(30, |s| s["tickets"][1]["status"] == "completed");
+    assert_eq!(times_given(&k, "never taken"), 1);
+}
+
+#[test]
+fn a_cook_in_a_restart_of_its_own_is_not_started_twice() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    let first = k.wait(|s| agent(s, "worker")["ready"] == true);
+    // Under a second supervisor the cook isn't its child, and takes a stop as a request.
+    kill_hard(first["supervisor_pid"].as_i64().unwrap());
+    k.call(&["open", "--resume", "--detach"]);
+    let s = k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "worker")["ready"] == true);
+    let slow = k.instance().join("slow-exit");
+    fs::write(&slow, "until removed").unwrap();
+    let execution = agent(&s, "worker")["execution"].as_str().unwrap();
+    // As a session from before the delivery mod is, it has no mailbox, so kitchen restarts it.
+    fs::remove_dir_all(k.instance().join("agents").join(execution).join("mailbox")).unwrap();
+    k.wait(|s| agent(s, "worker")["restarting"] == true);
+    // Each launch has a folder, also one stopped before its process has recorded itself.
+    let launches = || fs::read_dir(k.instance().join("agents")).unwrap().count();
+    let before = launches();
+    kill_hard(hosted(agent(&s, "sous")));
+    let held = k.home.path().join("first-run-sous");
+    fs::write(&held, "").unwrap();
+    let resuming = start_resume(&k, &[]);
+    let start = Instant::now();
+    while running(&k, "sous").is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(20), "no sous");
+        thread::sleep(Duration::from_millis(30));
+    }
+    fs::remove_file(slow).unwrap();
+    wait_until_gone(&[hosted(agent(&s, "worker")) as i32]);
+    fs::remove_file(held).unwrap();
+    assert_eq!(resume_answer(resuming)["code"], "resumed");
+    let after = k.wait_up_to(30, |s| agent(s, "worker")["ready"] == true);
+    let session = &agent(&s, "worker")["session"];
+    assert_eq!(&agent(&after, "worker")["session"], session);
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(launches(), before + 2, "one of the sous, one of the cook");
+    assert_eq!(running(&k, "worker").len(), 1);
 }
 
 /// A crashed kitchen with a Codex cook, stopped too.

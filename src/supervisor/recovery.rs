@@ -281,10 +281,11 @@ impl Supervisor {
         said
     }
     /// Lines up the stopped cooks. Until each is back it takes no tickets, and no relaunch that was
-    /// cut off starts it as well.
+    /// cut off starts it as well. One this supervisor is relaunching already is left to that.
     fn queue_cooks(&mut self) {
         for a in self.state.agents.values_mut() {
-            let waits = self.to_resume.contains(&a.name);
+            let relaunching = self.relaunch.as_ref().is_some_and(|r| r.name == a.name);
+            let waits = self.to_resume.contains(&a.name) || relaunching;
             if a.name != "sous" && !waits && !a.handle.alive(&mut *self.host) {
                 (a.ready, a.restarting) = (false, false);
                 self.to_resume.push_back(a.name.clone());

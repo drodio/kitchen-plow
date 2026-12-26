@@ -3419,7 +3419,8 @@ impl Supervisor {
         for a in self.state.agents.values_mut() {
             let posted = self.state.tickets.iter().find(|t| t.is_posted_to(a));
             if posted.is_some_and(|t| claude::withdrawn(&self.home, a, &t.delivery_key())) {
-                requeue_unclaimed(&self.home, a, &mut self.state.tickets);
+                let back = requeue_unclaimed(&self.home, a, &mut self.state.tickets);
+                a.busy &= !back || a.prompt.is_some();
             }
         }
         // Only a send without a confirmed prompt has an uncertain outcome. A Claude ticket still
