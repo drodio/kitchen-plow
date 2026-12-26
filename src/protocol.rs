@@ -39,7 +39,9 @@ pub const VERSION: u64 = 8;
 /// and start the agent on whichever login its shell had.
 /// Version 14 saves each ticket's permanent identity and delivery attempts; a version 13 binary
 /// would drop them on save, and with them that a ticket may already have run.
-pub const STATE_VERSION: u64 = 14;
+/// Version 15 saves a pending change of the lead's model; a version 14 binary taking over midway
+/// would drop it and leave the lead running on a model that its state doesn't name.
+pub const STATE_VERSION: u64 = 15;
 /// The newest request and state formats a build reads, which are also the ones it writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Formats {
@@ -641,7 +643,7 @@ mod tests {
             Some("claude-work")
         );
         let saved = stamp_state(&state).unwrap();
-        assert_eq!(saved["version"], json!(14));
+        assert_eq!(saved["version"], json!(STATE_VERSION));
         assert_eq!(saved["agents"]["worker"]["account"], "claude-work");
     }
 
@@ -653,7 +655,7 @@ mod tests {
         ));
         let state = read_state(serde_json::from_str(input).unwrap(), "state file").unwrap();
         let saved = stamp_state(&state).unwrap();
-        assert_eq!(saved["version"], json!(14));
+        assert_eq!(saved["version"], json!(STATE_VERSION));
         let worker = &saved["agents"]["worker"];
         assert_eq!(worker["account"], "claude-work");
         assert_eq!(
@@ -666,6 +668,21 @@ mod tests {
         );
         assert_eq!(saved["tickets"][0]["finished_at"], 1700000000);
         assert!(saved["agents"]["reviewer"].get("account").is_none());
+    }
+
+    #[test]
+    fn a_build_from_before_model_changes_refuses_the_state() {
+        let input = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v10/state.json"
+        ));
+        let mut input: Value = serde_json::from_str(input).unwrap();
+        input["agents"]["sous"]["cutover"] = json!({"account":null,"model":"opus",
+            "changes_model":true,"phase":"awaiting_mailbox","interrupted":false});
+        let state = read_state(input, "state file").unwrap();
+        let saved = stamp_state(&state).unwrap();
+        assert_eq!(saved["agents"]["sous"]["cutover"]["model"], "opus");
+        assert!(read_up_to::<crate::state::State>(saved, "state file", 14).is_err());
     }
 
     #[test]

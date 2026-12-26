@@ -91,8 +91,7 @@ pub struct RunsOn {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LeadCutover {
     pub account: Option<String>,
-    /// The model to change to; none keeps the sous's own. A supervisor from before this field drops
-    /// it and restarts the sous on the model it had.
+    /// The model to change to; none keeps the sous's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Whether the model is what was asked to change, for the words it is told in.

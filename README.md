@@ -376,7 +376,7 @@ The account name stays on the cook across resume and supervisor restart; keep a 
 folder rather than retargeting it to a different account. A cook without `--account` keeps the normal Codex login.
 
 Accounts support Claude and Codex cooks; agy and Hermes cooks refuse `--account`. Only the private global `kitchen.json` may
-name accounts. This build writes state format 13, which an older build refuses, since it would start agents on whichever
+name accounts. This build writes state format 15, which an older build refuses, since it would start agents on whichever
 login its shell had. Keep a full state backup before upgrading; reverting only the binary is insufficient.
 
 `kitchen move eng --account work` moves a running Claude cook to another account, for example when its account reaches
