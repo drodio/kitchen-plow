@@ -25,7 +25,7 @@ impl std::fmt::Display for Refusal {
     }
 }
 impl std::error::Error for Refusal {}
-/// Whether Codex answered a request with an error, so what was asked did not start.
+/// Whether Codex turned a request down, or was never asked, so what was wanted did not start.
 pub fn refused(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Refusal>().is_some()
 }
@@ -34,6 +34,8 @@ pub struct Client {
     home: PathBuf,
     socket: platform::CodexSocket,
     sequence: u64,
+    /// A request that timed out and is still unanswered. Codex may carry it out yet.
+    owed: Option<u64>,
     events: VecDeque<Value>,
     /// The cooks hired with a tier shorthand whose threads are on the tier's newest model, as
     /// looked up when the thread started, resumed or last took a ticket on this connection.
@@ -94,6 +96,7 @@ impl Client {
             home: home.to_path_buf(),
             socket: platform::codex_socket(path)?,
             sequence: 0,
+            owed: None,
             events: VecDeque::new(),
             current: HashSet::new(),
         };
@@ -118,6 +121,7 @@ impl Client {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 if Instant::now() >= deadline {
+                    self.owed = Some(id);
                     bail!("Codex {method} timed out; outcome is unknown");
                 }
                 let Some(value) = self.receive()? else {
@@ -143,7 +147,13 @@ impl Client {
     }
     fn receive(&mut self) -> Result<Option<Value>> {
         match self.socket.read() {
-            Ok(Message::Text(text)) => Ok(Some(serde_json::from_str(&text)?)),
+            Ok(Message::Text(text)) => {
+                let value: Value = serde_json::from_str(&text)?;
+                if self.owed.is_some_and(|id| value["id"] == id) && value.get("method").is_none() {
+                    self.owed = None;
+                }
+                Ok(Some(value))
+            }
             Ok(Message::Close(_)) => bail!("Codex control socket closed"),
             Ok(_) => Ok(None),
             Err(Error::Io(e))
@@ -225,7 +235,7 @@ impl Client {
             .max()
             .map(|(_, id)| id)
             .with_context(|| {
-                format!("Codex lists no {tier} model. To choose a model explicitly, pass its ID to kitchen hire --model.")
+                format!("Codex lists no {tier} model. To choose a model explicitly, pass its ID to kitchen hire --model, or for the sous to kitchen lead-model.")
             })
     }
     /// `writable` adds folders outside the agent's cwd that the sandbox lets it write.
@@ -235,7 +245,14 @@ impl Client {
         text: &str,
         writable: &[std::path::PathBuf],
     ) -> Result<String> {
-        self.follow_tier(agent)?;
+        // Nothing has been asked of the thread yet, so any failure here is one before the turn.
+        self.follow_tier(agent).map_err(|e| {
+            if refused(&e) {
+                e
+            } else {
+                Refusal(format!("{e:#}"), Value::Null).into()
+            }
+        })?;
         let mut params = json!({
             "threadId": agent.session,
             "input": [{"type": "text", "text": text}],
@@ -669,9 +686,10 @@ impl Runtime {
         }
         Ok(())
     }
-    /// Whether an agent's Codex can be asked for anything now.
-    pub fn connected(&mut self, agent: &Agent) -> bool {
-        self.existing(agent).is_ok_and(|r| r.client.is_some())
+    /// Whether an agent's Codex is connected and has answered everything asked of it.
+    pub fn answers(&mut self, agent: &Agent) -> bool {
+        let client = self.existing(agent).ok().and_then(|r| r.client.as_ref());
+        client.is_some_and(|c| c.owed.is_none())
     }
     /// Starts a turn with `text` that isn't a ticket, and returns its id.
     pub fn tell(&mut self, home: &Path, agent: &Agent, text: &str) -> Result<String> {

@@ -166,7 +166,7 @@ impl Ticket {
             self.status = "queued".into();
         }
     }
-    /// The attempt just prepared never went out, so the ticket waits with it.
+    /// The attempt just prepared never went out, so the ticket keeps waiting.
     pub fn not_sent(&mut self) {
         if let Some(a) = self.attempts.last_mut() {
             (a.outcome, a.execution, a.prepared_at) = (Outcome::Queued, None, None);

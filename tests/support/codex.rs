@@ -20,6 +20,9 @@ struct State {
     empty_completion_items: bool,
     rejected: Vec<String>,
     drop_answer: Option<String>,
+    reject_text: Option<String>,
+    stall: Option<(String, Duration)>,
+    no_models: bool,
     archived: Vec<String>,
     archived_error: Option<Value>,
     threads: HashMap<String, Vec<Value>>,
@@ -85,6 +88,18 @@ impl Server {
     /// Answers archiving an already archived thread with `error` instead of Codex's own.
     pub fn archived_error(&self, error: Value) {
         self.state.lock().unwrap().archived_error = Some(error);
+    }
+    /// Refuses every turn whose text contains `text`.
+    pub fn reject_text(&self, text: &str) {
+        self.state.lock().unwrap().reject_text = Some(text.into());
+    }
+    /// Answers nothing for a while from the next turn whose text contains `text`.
+    pub fn stall(&self, text: &str, time: Duration) {
+        self.state.lock().unwrap().stall = Some((text.into(), time));
+    }
+    /// Whether the model list comes back empty.
+    pub fn no_models(&self, none: bool) {
+        self.state.lock().unwrap().no_models = none;
     }
     /// Starts the next turn whose text contains `text`, then drops the connection unanswered.
     pub fn drop_answer(&self, text: &str) {
@@ -183,8 +198,24 @@ fn serve(stream: UnixStream, state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, di
         }
         let p = &request["params"];
         let method = request["method"].as_str().unwrap();
-        let mut state = state.lock().unwrap();
+        let shared = &state;
+        let mut state = shared.lock().unwrap();
         state.requests.push(request.clone());
+        let text = p["input"][0]["text"].as_str().unwrap_or_default();
+        let stalled = state.stall.take_if(|(t, _)| text.contains(t.as_str()));
+        if let Some((_, time)) = stalled {
+            drop(state);
+            let started = Instant::now();
+            while started.elapsed() < time && !stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(20));
+            }
+            state = shared.lock().unwrap();
+        }
+        if (state.reject_text.as_ref()).is_some_and(|t| text.contains(t.as_str())) {
+            let error = json!({"code":-32602,"message":"Input exceeds the maximum length"});
+            send(&mut ws, json!({"id":request["id"],"error":error}));
+            continue;
+        }
         if method == "turn/start" {
             state.saved_at_turn_start = fs::read(dir.join("state.json")).ok();
         }
@@ -285,6 +316,9 @@ fn serve(stream: UnixStream, state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, di
                         .iter()
                         .map(|id| json!({"id":id,"hidden":false})),
                 );
+                if state.no_models {
+                    data.clear();
+                }
                 if p["includeHidden"] == true {
                     data.push(json!({"id":"gpt-6.9-sol","hidden":true}));
                 }

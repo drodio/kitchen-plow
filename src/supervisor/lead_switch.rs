@@ -12,14 +12,11 @@ use std::{fmt::Write, time::Instant};
 
 /// How long a new sous has for its role turn, which Codex runs before its window opens.
 const ROLE_TURN: u64 = 180;
-/// The handoff's name in the kitchen's notes. Each switch writes it anew.
-const FILE: &str = "sous-handoff.md";
+/// The handoff's name in the kitchen's notes. The one before it is kept under its date.
+pub(super) const FILE: &str = "sous-handoff.md";
 /// How many of the old conversation's last messages the handoff quotes, and how much of each.
 const QUOTED: usize = 16;
 const QUOTED_CHARS: usize = 3000;
-
-/// How long to leave Codex alone after it refused the sous a turn.
-const RETRY: Duration = Duration::from_secs(10);
 
 /// What this supervisor knows of a sous on its way between backends, or on Codex, beyond the saved
 /// state.
@@ -32,8 +29,7 @@ pub(super) struct Progress {
     looked: Option<Instant>,
     /// The old sous is being resumed after the new one failed.
     pub(super) restoring: bool,
-    /// When Codex last refused the sous a turn.
-    pub(super) refused: Option<Instant>,
+    pub(super) mail: codex_mail::Mail,
 }
 /// The old sous was told to stop, and its process hadn't exited yet.
 struct Stop {
@@ -160,6 +156,7 @@ impl Supervisor {
             other: Box::new(new),
             interrupted: false,
             unstopped: false,
+            process: None,
         });
         // A kitchen whose resume failed is still marked suspended, and does nothing until it isn't.
         let was = (self.state.suspended, self.state.run_state);
@@ -187,6 +184,7 @@ impl Supervisor {
     fn stop_old_lead(&mut self) -> Result<()> {
         let Some(stop) = &self.lead.stop else {
             let old = self.state.agents["sous"].clone();
+            let saved = self.state.lead_switch.as_ref().unwrap().process.clone();
             let interrupted = old.prompt.is_some()
                 || old.released.is_some()
                 || (old.busy && old.active.is_none());
@@ -200,7 +198,11 @@ impl Supervisor {
                 self.state.lead_switch.as_mut().unwrap().unstopped = true;
                 self.save()?;
             }
-            let process = old.handle.process(&*self.host);
+            // Saved, so a supervisor cut off here still knows what has to be gone before the next
+            // sous starts.
+            let process = old.handle.process(&*self.host).or(saved);
+            self.state.lead_switch.as_mut().unwrap().process = process.clone();
+            self.save()?;
             if let Err(error) = old.handle.stop(&mut *self.host)
                 && old.handle.alive(&mut *self.host)
             {
@@ -253,8 +255,11 @@ impl Supervisor {
             self.free("sous", reason);
             self.state.session_ended("sous");
         }
-        let handoff = self.lead_handoff();
-        platform::atomic(&self.home.join("notes").join(FILE), handoff.as_bytes())?;
+        self.write_handoff()?;
+        // What the last move still had to say was for the sous that has now stopped.
+        (self.state.tickets).retain(|t| {
+            !(t.cook == "sous" && t.status == "queued" && t.sent().is_none() && is_continuation(t))
+        });
         let switch = self.state.lead_switch.as_mut().context("no switch")?;
         let old = self.state.agents.get_mut("sous").unwrap();
         (old.ready, old.startup_deadline, old.blocked) = (false, None, None);
@@ -341,7 +346,9 @@ impl Supervisor {
         self.lead.problem = None;
         let new = self.state.agents["sous"].clone();
         let process = new.handle.process(&*self.host);
-        let _ = self.codex.retire(&new);
+        for warning in self.codex.retire(&new) {
+            eprintln!("stopping the new sous: {warning}");
+        }
         let stopped = new.handle.stop(&mut *self.host);
         if let Some(process) = process {
             let one = [("sous".to_owned(), process.clone())];
@@ -441,10 +448,6 @@ impl Supervisor {
             effort: old.effort,
         });
     }
-    /// Whether a Codex sous can't be handed anything now: it isn't connected, or it just refused.
-    pub(super) fn codex_lead_waits(&mut self, sous: &Agent) -> bool {
-        self.lead.refused.is_some_and(|t| t.elapsed() < RETRY) || !self.codex.connected(sous)
-    }
     /// Queues a message from kitchen that the sous gets ahead of its other tickets.
     pub(super) fn tell_lead(&mut self, text: String) {
         let ticket = Ticket {
@@ -463,8 +466,24 @@ impl Supervisor {
         };
         self.state.tickets.push(ticket);
     }
+    fn write_handoff(&self) -> Result<()> {
+        let notes = self.home.join("notes");
+        fs::create_dir_all(&notes)?;
+        let path = notes.join(FILE);
+        // The sous it was for may never have acted on it, so the new one points to it.
+        let earlier = match fs::metadata(&path).and_then(|m| m.modified()) {
+            Ok(written) => {
+                let written = chrono::DateTime::<chrono::Utc>::from(written);
+                let kept = format!("sous-handoff-{}.md", written.format("%Y%m%d-%H%M%S"));
+                fs::copy(&path, notes.join(&kept))?;
+                Some(notes.join(kept))
+            }
+            Err(_) => None,
+        };
+        platform::atomic(&path, self.lead_handoff(earlier).as_bytes())
+    }
     /// What the new sous needs to know, from kitchen's own records and the old conversation.
-    fn lead_handoff(&self) -> String {
+    fn lead_handoff(&self, earlier: Option<PathBuf>) -> String {
         let old = &self.state.agents["sous"];
         let switch = self.state.lead_switch.as_ref().unwrap();
         let mut out = format!(
@@ -485,6 +504,13 @@ impl Supervisor {
             let _ = writeln!(
                 out,
                 "\nCodex didn't confirm that it stopped that turn, so it may have gone on for a while."
+            );
+        }
+        if let Some(earlier) = earlier {
+            let _ = writeln!(
+                out,
+                "\nThe old sous had itself taken over from another. What it was handed is in {}: read that too, since it may not have got to all of it.",
+                earlier.display()
             );
         }
         let own = self.home.join("notes/handoff.md");

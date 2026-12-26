@@ -51,6 +51,7 @@ impl Kitchen {
             .env("HOME", self.home.path())
             .env("KITCHEN_RUNTIME_DIR", runtime::test_runtime())
             .env("KITCHEN_HOME", self.home.path())
+            .env("KITCHEN_TEST_CODEX_RETRY_MS", "300")
             .env(
                 "KITCHEN_TEST_AGENT",
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/agent.py"),
@@ -1866,7 +1867,7 @@ fn what_codex_refuses_or_loses_still_reaches_the_sous() {
     // Codex takes this one and hangs up, so it isn't sent again: the sous is pointed to it.
     mock.drop_answer("LOST_WORK");
     k.call(&["ticket", "eng", "LOST_WORK"]);
-    k.wait(|_| turns("Kitchen lost its connection while handing you report") == 1);
+    k.wait(|_| turns("Kitchen can't tell whether you got report") == 1);
     thread::sleep(MANY_TICKS);
     assert_eq!(turns("LOST_WORK"), 1);
 }
@@ -1937,6 +1938,166 @@ fn a_codex_turn_that_could_not_be_stopped_is_stopped_later_or_reported() {
         "{handoff}"
     );
     assert_ne!(lead["session"], Value::Null);
+}
+
+/// How many turns of `thread` were asked for with `text` in them.
+fn turns_with(mock: &codex_mock::Server, thread: &Value, text: &str) -> usize {
+    let turns = codex_turns(mock, thread);
+    turns.iter().filter(|t| turn_text(t).contains(text)).count()
+}
+
+#[test]
+fn one_message_codex_refuses_holds_nothing_else_up() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let lead = open_on_codex(&k);
+    k.call(&["hire", "eng"]);
+    mock.reject_text("TOO_LONG");
+    let long = k.call(&["ticket", "sous", "TOO_LONG"])["ticket"].clone();
+    let refused = k.wait(|s| agent(s, "sous")["blocked"]["id"] == "codex-refuses");
+    let why = agent(&refused, "sous")["blocked"]["reason"].as_str();
+    assert!(why.unwrap().contains("maximum length"), "{refused}");
+    let brief = k.call(&["status"]);
+    let rows = brief["agents"].as_array().unwrap();
+    let row = rows.iter().find(|a| a["name"] == "sous").unwrap();
+    assert_eq!(
+        (&row["state"], &row["blocked"]["id"]),
+        (&json!("blocked"), &json!("codex-refuses"))
+    );
+    let short = k.call(&["ticket", "sous", "SHORT"])["ticket"].clone();
+    let s =
+        k.wait(|s| ticket_status(s, &short) == "completed" && ticket_status(s, &long) != "queued");
+    assert_eq!(ticket_status(&s, &long), "interrupted");
+    k.wait(|_| {
+        turns_with(
+            &mock,
+            &lead["session"],
+            "Codex refused this ticket and took others",
+        ) == 1
+    });
+
+    // The same for a report, which stays in kitchen reports.
+    k.call(&["ticket", "eng", "TOO_LONG"]);
+    k.call(&["ticket", "eng", "NEXT_ONE"]);
+    let s = k.wait(|s| {
+        turns_with(&mock, &lead["session"], "Codex refused to hand you report") == 1
+            && turns_with(&mock, &lead["session"], "NEXT_ONE") == 1
+            && agent(s, "sous")["blocked"].is_null()
+    });
+    let reports = s["reports"].as_array().unwrap();
+    let refused = |r: &&Value| {
+        let sent = r["sent_to"].as_str().unwrap_or_default();
+        sent.starts_with("refused by Codex")
+    };
+    assert_eq!(reports.iter().filter(refused).count(), 1, "{reports:?}");
+}
+
+#[test]
+fn a_model_tier_codex_stops_listing_loses_nothing() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    k.call(&["open", "--backend", "codex", "--model", "sol", "--detach"]);
+    let lead = agent(&k.wait(|s| leads_on(s, "codex")), "sous").clone();
+    mock.no_models(true);
+    // The connection drops, so the tier is looked up again.
+    mock.drop_answer("GOES_OUT");
+    k.call(&["ticket", "sous", "GOES_OUT"]);
+    k.wait(|_| turns_with(&mock, &lead["session"], "GOES_OUT") == 1);
+    let waits = k.call(&["ticket", "sous", "WAITS"])["ticket"].clone();
+    let s = k.wait(|s| {
+        agent(s, "sous")["blocked"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("lists no sol model"))
+    });
+    assert_eq!(ticket_status(&s, &waits), "queued");
+    mock.no_models(false);
+    k.wait(|s| ticket_status(s, &waits) == "completed" && agent(s, "sous")["blocked"].is_null());
+}
+
+#[test]
+fn a_slow_codex_is_left_to_catch_up() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    k.open();
+    mock.stall("You have just taken over", Duration::from_secs(16));
+    k.call(&["lead-model", "--backend", "codex"]);
+    let s = k.wait(|s| s["lead_switch"].is_null() && agent(s, "sous")["backend"] == "codex");
+    let thread = agent(&s, "sous")["session"].clone();
+    let s = k.wait_up_to(20, |s| agent(s, "sous")["blocked"]["id"] == "codex-refuses");
+    // Nothing more is asked of it meanwhile, so kitchen still answers.
+    let asked = Instant::now();
+    k.call(&["status"]);
+    assert!(asked.elapsed() < Duration::from_secs(3), "{s}");
+    k.wait_up_to(20, |s| {
+        agent(s, "sous")["blocked"].is_null() && s["reports"][0]["sent_to"] == thread
+    });
+    // Once as itself, and once quoted in the report that it may not have arrived.
+    assert_eq!(turns_with(&mock, &thread, "You have just taken over"), 2);
+}
+
+#[test]
+fn a_supervisor_killed_while_it_hands_over_a_message_sends_no_report_twice() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let lead = open_on_codex(&k);
+    k.call(&["hire", "eng"]);
+    mock.stall("CUT_OFF", Duration::from_secs(3));
+    k.call(&["ticket", "eng", "CUT_OFF"]);
+    let started = Instant::now();
+    let handing = || saved_state(&k)["reports"][0]["sent_to"] == "being handed over";
+    while !handing() {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(5));
+    }
+    kill_hard(saved_state(&k)["supervisor"]["pid"].as_i64().unwrap());
+    k.call(&["open", "--resume", "--detach"]);
+    k.wait_up_to(20, |_| {
+        turns_with(
+            &mock,
+            &lead["session"],
+            "Kitchen can't tell whether you got report",
+        ) == 1
+    });
+    thread::sleep(MANY_TICKS);
+    assert_eq!(turns_with(&mock, &lead["session"], "CUT_OFF"), 1);
+}
+
+#[test]
+fn a_second_move_keeps_what_the_first_handed_over() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let lead = open_on_work_account(&k);
+    let said = json!({"type":"user","timestamp":"2026-01-01T00:00:00Z","message":{"content":"SHIP_THE_BLUE_BUTTON"}});
+    fs::write(lead["transcript"].as_str().unwrap(), format!("{said}\n")).unwrap();
+    // It checks in, and then Codex takes no turn from it.
+    mock.reject_text("You have just taken over");
+    k.call(&["lead-model", "--backend", "codex"]);
+    k.wait(|s| leads_on(s, "codex") && !agent(s, "sous")["blocked"].is_null());
+    k.call(&["lead-model", "--backend", "claude"]);
+    let s = k.wait(|s| {
+        leads_on(s, "claude") && received_by_sous(&k, s).contains("You have just taken over")
+    });
+    let received = received_by_sous(&k, &s);
+    assert!(
+        !received.contains("Until now the sous ran on Claude"),
+        "{received}"
+    );
+    let notes = k.instance().join("notes");
+    let handoff = fs::read_to_string(notes.join("sous-handoff.md")).unwrap();
+    let earlier = fs::read_dir(&notes).unwrap().map(|e| e.unwrap().path());
+    let earlier = earlier
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("sous-handoff-")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(earlier.len(), 1);
+    assert!(handoff.contains(earlier[0].to_str().unwrap()), "{handoff}");
+    let first = fs::read_to_string(&earlier[0]).unwrap();
+    assert!(first.contains("SHIP_THE_BLUE_BUTTON"), "{first}");
 }
 
 #[test]

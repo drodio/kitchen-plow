@@ -138,6 +138,9 @@ pub struct LeadSwitch {
     /// Codex didn't confirm that it stopped that turn.
     #[serde(default)]
     pub unstopped: bool,
+    /// The old sous's process, once it was told to stop.
+    #[serde(default)]
+    pub process: Option<crate::platform::Process>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

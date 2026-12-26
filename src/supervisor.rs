@@ -21,6 +21,7 @@ use std::{
     time::Duration,
 };
 
+mod codex_mail;
 mod lead_switch;
 pub mod opening;
 pub mod recovery;
@@ -264,12 +265,6 @@ pub fn load(home: &Path) -> Result<State> {
 fn is_continuation(t: &Ticket) -> bool {
     t.notice && t.from.as_deref() == Some(CUTOVER_NOTICE_SENDER)
 }
-/// Puts a message back that may have arrived. Reading it twice does no harm, and missing it does.
-fn send_again(t: &mut Ticket) {
-    t.settle(Outcome::Unknown);
-    t.add_attempt();
-    t.status = "queued".into();
-}
 /// A new agent that hasn't started, in a conversation of its own.
 fn new_agent(name: &str, role: &str, cwd: PathBuf, profile: Profile) -> Result<Agent> {
     let Profile {
@@ -473,7 +468,18 @@ impl Supervisor {
             .collect();
         // A cook's saved overlay can hold secrets from .kitchen.json. Of its login, only whether
         // kitchen knows whose it is leaves the state.
-        let agents:Vec<_>=self.state.agents.values().map(|a|json!({"agent":public_agent(a),"login_confirmed":login_confirmed(a),"alive":a.handle.alive_in(living.as_ref(), &mut *self.host),"view":a.handle.view(&*self.host),"delivering_seconds":delivering_seconds(&self.home, &self.state, a)})).collect();
+        let agents: Vec<_> = (self.state.agents.values())
+            .map(|a| {
+                let a = &*self.lead.mail.shown(a);
+                json!({
+                    "agent": public_agent(a),
+                    "login_confirmed": login_confirmed(a),
+                    "alive": a.handle.alive_in(living.as_ref(), &mut *self.host),
+                    "view": a.handle.view(&*self.host),
+                    "delivering_seconds": delivering_seconds(&self.home, &self.state, a),
+                })
+            })
+            .collect();
         let mut status = json!({"kitchen":crate::project::read(&self.home).ok(),"kitchen_id":self.home.file_name().map(|s|s.to_string_lossy()),"attach_command":attach,"wiki":crate::project::wiki(&self.home)?.0,"notes":self.home.join("notes"),"supervisor_pid":std::process::id(),"agents":agents,"tickets":tickets,"reports":reports,"lifecycle":lifecycle,"schedules":self.schedules(),"delivery":hold::describe(&self.home, &self.state)});
         if self.switching_lead() {
             status["lead_switch"] = self.lead_switch_status();
@@ -2006,7 +2012,13 @@ impl Supervisor {
                     json!({"kitchen":crate::project::read(&self.home)?,"agents":agents,"reports":unread}),
                 )
             }
+            Request::Release { name } if name == "sous" && self.switching_lead() => {
+                bail!("the sous is still moving to another backend; try again in a minute")
+            }
             Request::Release { name } => {
+                if name == "sous" {
+                    self.lead.mail = codex_mail::Mail::default();
+                }
                 let error = self.unknown_agent(name);
                 let a = self.state.agents.get(name);
                 // A stalled ticket goes back to the head of the queue; one just posted is given up.
@@ -2058,6 +2070,7 @@ impl Supervisor {
                     let attach = self.attach_command();
                     let living = self.living();
                     let agents:Vec<_>=self.state.agents.values().map(|a| {
+                        let a = &*self.lead.mail.shown(a);
                         let alive=a.handle.alive_in(living.as_ref(), &mut *self.host);
                         let mut row = json!({"name":a.name,"role":a.role,"backend":a.backend,"model":a.model,"effort":a.effort,"state":state_of(a, alive, &self.to_resume),"active":a.active.as_deref().map(crate::state::short),"queued":self.state.tickets.iter().filter(|t|t.cook==a.name && t.status=="queued").count(),"unread":self.state.reports.iter().filter(|r|r.cook==a.name && !r.acknowledged).count(),"ctx_percent":a.context.as_ref().and_then(|c|c.percent),"blocked":a.blocked,"ready":a.ready});
                         let active = self.state.tickets.iter().find(|t| a.active.as_ref() == Some(&t.id));
@@ -3433,7 +3446,8 @@ impl Supervisor {
                 continue;
             }
             let codex_lead = name == "sous" && a.backend == Backend::Codex;
-            if codex_lead && self.codex_lead_waits(&a) {
+            let next = codex_lead.then(|| self.next_for_codex_lead(&a));
+            if codex_lead && !matches!(next, Some(Some(codex_mail::Item::Ticket(_)))) {
                 continue;
             }
             if !adapter(
@@ -3459,7 +3473,9 @@ impl Supervisor {
             };
             // Resume the interrupted lead turn before opening another ticket. The history stays
             // append-only so status cursors continue to name the same records.
-            let index = if name == "sous" && !is_continuation(ticket) {
+            let index = if let Some(Some(codex_mail::Item::Ticket(index))) = next {
+                index
+            } else if name == "sous" && !is_continuation(ticket) {
                 pending
                     .find(|(_, t)| is_continuation(t))
                     .map_or(first, |(i, _)| i)
@@ -3509,6 +3525,7 @@ impl Supervisor {
                         let ticket = &mut self.state.tickets[index];
                         // A ticket to the sous ends once it has it; nothing reports on it.
                         if name == "sous" {
+                            self.lead.mail.took(&t.id);
                             ticket.status = "completed".into();
                             ticket.finished_at = Some(crate::pause::now());
                             let a = self.state.agents.get_mut(&name).unwrap();
@@ -3521,13 +3538,8 @@ impl Supervisor {
                 // The runtime may have taken it before the error.
                 Err(e) => {
                     let ticket = &mut self.state.tickets[index];
-                    if codex_lead && codex::refused(&e) {
-                        // Nobody else would hear that it didn't arrive.
-                        eprintln!("handing the sous a ticket: {e:#}");
-                        ticket.not_sent();
-                        self.lead.refused = Some(std::time::Instant::now());
-                    } else if codex_lead && is_continuation(ticket) {
-                        send_again(ticket);
+                    if codex_lead {
+                        self.lead_ticket_failed(index, &e);
                     } else {
                         ticket.settle(Outcome::Unknown);
                         let text = format!("delivery interrupted: {e}");
@@ -3617,51 +3629,6 @@ impl Supervisor {
             shown
         )
     }
-    /// Hands the next unread report to a Codex sous that is idle. Its tickets go first.
-    fn report_to_codex_lead(&mut self, sous: &Agent) -> Result<()> {
-        let session = sous.session.clone().unwrap_or(sous.execution.clone());
-        let next = self.state.reports.iter().position(|r| {
-            let sent = r.sent_to.as_deref();
-            !r.acknowledged && sent != Some(&session)
-        });
-        let Some(index) = next else {
-            return Ok(());
-        };
-        if sous.busy
-            || sous.active.is_some()
-            || sous.paused.is_some()
-            || !hold::delivering(&self.home, &self.state)
-            || self.codex_lead_waits(sous)
-        {
-            return Ok(());
-        }
-        let text = self.report_text(index);
-        match self.codex.tell(&self.home, sous, &text) {
-            Ok(turn) => {
-                self.state.reports[index].sent_to = Some(session);
-                let a = self.state.agents.get_mut("sous").unwrap();
-                (a.busy, a.prompt) = (true, Some(turn.clone()));
-                a.last_observed_turn = Some(turn);
-            }
-            Err(error) if codex::refused(&error) => {
-                eprintln!("handing the sous a report: {error:#}");
-                self.lead.refused = Some(std::time::Instant::now());
-                return Ok(());
-            }
-            // Codex may have started the turn, and acting on a report twice can do harm. It stays
-            // unread, so the sous is pointed to it instead.
-            Err(error) => {
-                eprintln!("handing the sous a report: {error:#}");
-                let id = crate::state::shown_ids(&self.state.reports)[index];
-                let text = format!(
-                    "Kitchen lost its connection while handing you report {id}, so it may not have arrived. If you haven't seen it, it is in kitchen reports."
-                );
-                self.state.reports[index].sent_to = Some(session);
-                self.tell_lead(text);
-            }
-        }
-        self.save()
-    }
     /// Takes over the saved kitchen: what happened while no supervisor ran is settled and saved.
     fn start_up(&mut self) -> Result<()> {
         self.state.supervisor = Some(SupervisorIdentity::current()?);
@@ -3716,21 +3683,11 @@ impl Supervisor {
             if claude.is_some_and(kept) {
                 continue;
             }
-            let lead = self.state.agents.get("sous");
-            if lead.is_some_and(|a| {
-                a.backend == Backend::Codex && a.active.as_deref() == Some(id.as_str())
-            }) && let Some(t) = self.state.tickets.iter_mut().find(|t| t.id == id)
-                && is_continuation(t)
-            {
-                send_again(t);
-                let a = self.state.agents.get_mut("sous").unwrap();
-                (a.active, a.busy) = (None, a.prompt.is_some());
-                continue;
-            }
-            let text = format!(
+            let mut text = format!(
                 "After restarting, Kitchen could not confirm delivery of ticket {}. Kitchen did not resend it. Check the agent's conversation before sending it again.",
                 crate::state::short(&id)
             );
+            text.push_str(&codex_mail::said(&self.state, &id));
             self.state.report(&id, text, "interrupted");
             for a in self.state.agents.values_mut() {
                 if a.active.as_deref() == Some(&id) {
@@ -3741,6 +3698,7 @@ impl Supervisor {
                 }
             }
         }
+        self.settle_lost_report();
         for (id, why) in self.state.check_archive(&self.home.join("archive.jsonl")) {
             let text = format!(
                 "Kitchen did not send ticket {}: {why}. To send it, run `kitchen resend {}`.",
