@@ -184,11 +184,6 @@ const LOAD_MOD: &str = "Once kitchen peek shows no dialog open in it, run /reloa
 fn login_name(account: &Option<String>) -> &str {
     account.as_deref().unwrap_or("your own login")
 }
-/// The model to name when putting an agent back on its own: resumed without `--model`, Claude would
-/// stay on the one the conversation last ran on.
-fn model_or_default(model: &Option<String>) -> String {
-    model.clone().unwrap_or_else(|| "default".into())
-}
 /// The account an agent's next launch uses.
 fn target(a: &Agent) -> &Option<String> {
     a.cutover.as_ref().map_or(&a.account, |p| &p.account)
@@ -996,7 +991,7 @@ impl Supervisor {
             );
         }
         if a.cutover.is_some() {
-            bail!("the sous already has an account cutover");
+            bail!("the sous already has a change of account or model pending");
         }
         // A failed move whose copy is still owed left an account named that the cook never ran on: one
         // that failed after the stop, or in an older build, which didn't record where the session is.
@@ -1068,7 +1063,7 @@ impl Supervisor {
     fn replace_lead(
         &mut self,
         account: Option<Option<String>>,
-        mut model: Option<String>,
+        model: Option<String>,
     ) -> Result<Value> {
         let name = "sous";
         self.drain_events()?;
@@ -1128,9 +1123,6 @@ impl Supervisor {
             None => (&a.account, &account),
         };
         (told["from"], told["to"]) = (json!(from), json!(to));
-        if model.is_none() && failed.is_some_and(|p| p.model.is_some()) {
-            model = Some(model_or_default(&a.model));
-        }
         let interrupted = failed.is_some_and(|p| p.interrupted);
         let failed_replacement = failed.is_some_and(|p| p.failed_replacement);
         let previous = self
@@ -1141,6 +1133,7 @@ impl Supervisor {
             .cutover
             .replace(LeadCutover {
                 account,
+                changes_model: model.is_some(),
                 model,
                 phase: CutoverPhase::Requested,
                 interrupted,
@@ -1250,7 +1243,7 @@ impl Supervisor {
             }
         }
         plan.phase = CutoverPhase::Failed;
-        reason.push_str(if plan.model.is_some() {
+        reason.push_str(if plan.changes_model {
             " After the old process exits, run kitchen open --resume to restore the previous model, or kitchen lead-model MODEL to choose another."
         } else {
             " After the old process exits, run kitchen open --resume to restore the previous login. Run kitchen move --cutover --account NAME -- sous to choose a named login, or kitchen move --cutover -- sous to use your own login."
@@ -1335,9 +1328,8 @@ impl Supervisor {
         }
         if let Some(plan) = lead.cutover.as_mut().filter(|_| restoring) {
             plan.account.clone_from(&lead.account);
-            if plan.model.is_some() {
-                plan.model = Some(model_or_default(&lead.model));
-            }
+            // The replacement never ran a turn, so the conversation is still on its own model.
+            plan.model = None;
         }
         let checked =
             claude::check_binding(&self.home, lead, target(lead), moved(lead), self.login);

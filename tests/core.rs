@@ -1469,7 +1469,8 @@ fn a_model_change_that_loses_the_conversation_is_undone_by_open_resume() {
     });
     let sous = agent(&resumed, "sous");
     assert!(sous["cutover"].is_null(), "{sous}");
-    assert_eq!(lead_model_flag(&k, &resumed).as_deref(), Some("default"));
+    assert!(sous["model"].is_null());
+    assert_eq!(lead_model_flag(&k, &resumed), None);
     let received = k.instance().join(format!(
         "agents/{}/received.jsonl",
         sous["execution"].as_str().unwrap()
@@ -1480,6 +1481,29 @@ fn a_model_change_that_loses_the_conversation_is_undone_by_open_resume() {
         (&sous["account"], &sous["session"]),
         (&json!("work"), &lead["session"])
     );
+}
+
+#[test]
+fn an_account_change_after_a_failed_model_change_drops_the_model_and_is_told_as_one() {
+    let k = Kitchen::new();
+    open_on_work_account(&k);
+    fs::write(k.home.path().join("hold-sous-turn"), "").unwrap();
+    k.call(&["ticket", "sous", "HOLD_SOUS_TURN"]);
+    k.wait(|s| agent(s, "sous")["busy"] == true);
+    fs::write(k.home.path().join("sentinel"), "wrong-session").unwrap();
+    k.call(&["lead-model", "opus"]);
+    k.wait(|s| agent(s, "sous")["cutover"]["phase"] == "failed");
+
+    k.call(&["move", "--cutover", "--", "sous"]);
+    let after =
+        k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "sous")["account"].is_null());
+    assert!(agent(&after, "sous")["model"].is_null());
+    assert_eq!(lead_model_flag(&k, &after), None);
+    let received = k.instance().join(format!(
+        "agents/{}/received.jsonl",
+        agent(&after, "sous")["execution"].as_str().unwrap()
+    ));
+    k.wait(|_| fs::read_to_string(&received).is_ok_and(|r| r.contains("Your account changed")));
 }
 
 #[test]

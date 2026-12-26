@@ -95,6 +95,9 @@ pub struct LeadCutover {
     /// it and restarts the sous on the model it had.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Whether the model is what was asked to change, for the words it is told in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changes_model: bool,
     pub phase: CutoverPhase,
     pub interrupted: bool,
     /// This execution belongs to a rejected replacement, even while an explicit retry stops it.
@@ -108,7 +111,7 @@ pub struct LeadCutover {
 impl LeadCutover {
     /// What it changes, as people read it.
     pub fn changes(&self) -> &'static str {
-        if self.model.is_some() {
+        if self.changes_model {
             "model"
         } else {
             "account"
