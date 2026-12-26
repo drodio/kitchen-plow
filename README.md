@@ -148,8 +148,8 @@ cook that is still coming back wait for it.
 
 | `code` | Meaning |
 |---|---|
-| `resumed`, `already_running` | The sous is back, or never stopped. `cooks` lists the stopped cooks that now follow, one at a time. |
-| `starting` | The sous is starting already. If another call is bringing it back, `attempt` names that one. Ask again to learn how it went. |
+| `resumed`, `already_running` | The sous is back, or never stopped. `cooks` lists the stopped cooks that now follow, one at a time. With `already_running`, `attempt` is `null` when the kitchen isn't waiting for a release: work is going out already, and those cooks get their tickets as soon as they are back. |
+| `starting` | The sous is starting already, or Kitchen is restarting it. If another call is bringing it back, `attempt` names that one. Ask again to learn how it went. |
 | `busy` | A `kitchen open`, or something that gives no answer, is using the kitchen. |
 | `stopped`, `suspended`, `closed` | A `kitchen hold` is in place (cooks still to follow wait until it is lifted), or the kitchen was suspended or closed meanwhile. A suspended kitchen itself can be resumed. |
 | `nothing_saved` | There is no saved sous. |

@@ -2197,7 +2197,9 @@ struct Crashed {
 }
 impl Crashed {
     fn new() -> Self {
-        let k = Kitchen::new();
+        Self::of(Kitchen::new())
+    }
+    fn of(k: Kitchen) -> Self {
         k.open();
         k.call(&["hire", "worker"]);
         k.wait(|s| agent(s, "worker")["ready"] == true);
@@ -2715,6 +2717,20 @@ fn a_resume_only_that_cannot_start_the_sous_says_why_and_changes_nothing() {
         fs::write(home.join("state.json"), &c.state).unwrap();
         refused(&c, code, &[]);
     }
+    for (changes_model, says) in [
+        (true, "change of model wasn't finished"),
+        (false, "change of account wasn't finished"),
+    ] {
+        let mut state = saved.clone();
+        state["agents"]["sous"]["cutover"] = json!({"account": null, "model": "opus",
+            "changes_model": changes_model, "phase": "failed", "interrupted": false});
+        c.state = state.to_string().into_bytes();
+        fs::write(home.join("state.json"), &c.state).unwrap();
+        let answer = resume_only(&c.k, &[]);
+        assert_eq!(answer["code"], "binding_unknown", "{answer}");
+        assert!(answer["text"].as_str().unwrap().contains(says), "{answer}");
+        c.assert_still_saved(says);
+    }
     c.state = serde_json::to_vec(&saved).unwrap();
     fs::write(home.join("state.json"), &c.state).unwrap();
     assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
@@ -2912,7 +2928,11 @@ fn a_starting_sous_that_runs_as_a_copy_of_itself_is_stopped_with_it() {
     assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
     c.assert_back("as a copy");
 
-    let c = Crashed::new();
+    // ps escapes such a name, and tests run without a locale, as a program started from the Dock.
+    let base = tempfile::tempdir().unwrap();
+    let base = base.path().join("Zoë 🧑‍🍳");
+    fs::create_dir(&base).unwrap();
+    let c = Crashed::of(Kitchen::new_in(&base));
     let copies = c.k.home.path().join("copies-itself");
     fs::write(&copies, "").unwrap();
     c.cut_off("sous recorded");
@@ -2927,6 +2947,47 @@ fn a_starting_sous_that_runs_as_a_copy_of_itself_is_stopped_with_it() {
     );
     fs::remove_file(slow).unwrap();
     c.assert_back("after a copy");
+}
+
+#[test]
+fn a_copy_that_a_starting_sous_leaves_as_it_is_stopped_is_stopped_too() {
+    let c = Crashed::new();
+    let fixture = |name: &str| c.k.home.path().join(name);
+    fs::write(fixture("copies-itself"), "").unwrap();
+    fs::write(fixture("copies-late"), "").unwrap();
+    fs::write(fixture("first-run"), "").unwrap();
+    c.cut_off("sous recorded");
+    c.wait_for_sous_that_is_up();
+    let first = running(&c.k, "sous");
+    c.k.call(&["hold", "a-stop"]);
+    // The hold refuses the resume, which stops the sous that was starting.
+    assert_eq!(resume_only(&c.k, &[])["code"], "stopped");
+    wait_until_gone(&first);
+    c.assert_still_saved("a late copy");
+}
+
+#[test]
+fn resume_only_says_starting_while_kitchen_restarts_the_sous_itself() {
+    let k = Kitchen::new();
+    k.open();
+    let before = k.call(&["status", "--full"]);
+    // Under a second supervisor it isn't that one's child, and takes a stop as a request.
+    kill_hard(before["supervisor_pid"].as_i64().unwrap());
+    let back = resume_only(&k, &[]);
+    assert_eq!(back["code"], "already_running", "{back}");
+    k.call(&["start-delivery", back["attempt"].as_str().unwrap()]);
+    let slow = k.instance().join("slow-exit");
+    fs::write(&slow, "until removed").unwrap();
+    k.call(&["lead-model", "opus"]);
+    k.wait(|s| agent(s, "sous")["cutover"]["phase"] == "stopping");
+    let answer = resume_only(&k, &[]);
+    assert_eq!(answer["code"], "starting", "{answer}");
+    assert_eq!(answer["attempt"], Value::Null, "{answer}");
+    fs::remove_file(slow).unwrap();
+    k.wait_up_to(30, |s| {
+        agent(s, "sous")["model"] == "opus" && agent(s, "sous")["ready"] == true
+    });
+    assert_eq!(resume_only(&k, &[])["code"], "already_running");
 }
 
 #[test]

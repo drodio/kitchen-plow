@@ -16,6 +16,8 @@ const FILE: &str = "attempt.json";
 const WAIT: u64 = 60;
 /// How long what is left of an agent has to go before it counts as one nobody knows.
 const LEAVING: Duration = Duration::from_secs(3);
+/// How many times an agent that is stopped can be found running again before kitchen gives up.
+const STOPS: usize = 5;
 
 /// A process started for an agent and not saved as that agent yet. It holds no agent settings,
 /// which can be secret.
@@ -252,6 +254,15 @@ impl Supervisor {
         let Some(lead) = self.state.agents.get("sous").cloned() else {
             return Ok(None);
         };
+        // While kitchen restarts it, what runs may be the old process, on its way out.
+        let restarting = lead.restarting
+            || self.relaunch.as_ref().is_some_and(|r| r.name == "sous")
+            || lead.cutover.is_some() && self.awaits_relaunch(&lead);
+        if restarting {
+            let mut said = coded("starting", "Kitchen is restarting the sous.");
+            said["attempt"] = Value::Null;
+            return Ok(Some(said));
+        }
         if !lead.handle.alive(&mut *self.host) {
             return Ok(None);
         }
@@ -379,8 +390,9 @@ impl Supervisor {
         let unknown = |text: String| refuse("binding_unknown", text);
         let name = &a.name;
         if moved(a) || a.cutover.is_some() {
+            let what = a.cutover.as_ref().map_or("account", |c| c.changes());
             return Err(unknown(format!(
-                "{name}'s move to another account wasn't finished. kitchen open --resume finishes it."
+                "{name}'s change of {what} wasn't finished. kitchen open --resume finishes it."
             )));
         }
         if !login_confirmed(a) {
@@ -655,25 +667,36 @@ impl Supervisor {
         };
         // Claude can run as a copy that the recorded process started, and outlive it. Every command
         // that starts an agent names it, so one cut off before it was recorded is found as well.
-        let mut processes: Vec<_> = attempt.process.iter().cloned().collect();
-        let found = if processes.is_empty() {
-            platform::naming(&attempt.execution)
-        } else {
-            platform::running_as(&self.home, &attempt.execution)
+        let list = || {
+            let found = match attempt.process {
+                None => platform::naming(&attempt.execution),
+                Some(_) => platform::running_as(&self.home, &attempt.execution),
+            };
+            found.map_err(|e| still(format!("{e:#}")))
         };
-        processes.extend(found.map_err(|e| still(format!("{e:#}")))?);
+        let mut processes: Vec<_> = attempt.process.iter().cloned().collect();
+        processes.extend(list()?);
         let stopped = attempt.handle.stop(&mut *self.host);
-        processes.iter().for_each(platform::Process::stop);
-        let processes: Vec<_> = processes.into_iter().map(|p| (name.clone(), p)).collect();
-        let mut running = wait_for_exit(&processes);
-        if !running.is_empty() && !unkillable(&self.home) {
-            // It holds no work yet, and a suspend or a close shouldn't fail because it is slow.
-            let left = processes.iter().filter(|(_, p)| p.alive());
-            left.for_each(|(_, p)| platform::kill(p.pid));
-            running = wait_for_exit(&processes);
-        }
-        if !running.is_empty() {
-            return Err(still(running.join("; ")));
+        let mut stops = 0;
+        while !processes.is_empty() {
+            if stops == STOPS {
+                return Err(still("it keeps starting again".into()));
+            }
+            stops += 1;
+            processes.iter().for_each(platform::Process::stop);
+            let stopping: Vec<_> = processes.into_iter().map(|p| (name.clone(), p)).collect();
+            let mut running = wait_for_exit(&stopping);
+            if !running.is_empty() && !unkillable(&self.home) {
+                // It holds no work yet, and a suspend or a close shouldn't fail because it is slow.
+                let left = stopping.iter().filter(|(_, p)| p.alive());
+                left.for_each(|(_, p)| platform::kill(p.pid));
+                running = wait_for_exit(&stopping);
+            }
+            if !running.is_empty() {
+                return Err(still(running.join("; ")));
+            }
+            // One can have started a copy after it was listed, and before it exited.
+            processes = list()?;
         }
         if let Err(e) = stopped
             && attempt.handle.alive(&mut *self.host)

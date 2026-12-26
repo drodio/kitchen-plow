@@ -557,14 +557,23 @@ pub fn naming(execution: &str) -> Result<Vec<Process>> {
 }
 /// The running agents of kitchen `home` whose command line names their execution, by pid.
 pub fn agents_of(home: &Path) -> Result<Vec<(u32, String)>> {
+    const FILE: &str = "/settings.json";
     let settings = format!("--settings {}/agents/", home.display());
     let agent = |(pid, line): (u32, String)| {
+        if !line.contains(FILE) {
+            return None;
+        }
+        // ps escapes the letters its locale doesn't have, so the folder is compared as it was given.
+        let line = match process_args(pid) {
+            Some(args) => args.join(" ".as_ref()).to_string_lossy().into_owned(),
+            None => line,
+        };
         // What starts an agent carries its whole launch script, and a host can outlive the agent.
         if line.contains("KITCHEN_EXECUTION=") {
             return None;
         }
         let (_, rest) = line.split_once(&settings)?;
-        let (execution, _) = rest.split_once("/settings.json")?;
+        let (execution, _) = rest.split_once(FILE)?;
         Some((pid, execution.to_owned()))
     };
     Ok(command_lines(false)?
@@ -1166,6 +1175,25 @@ mod tests {
         sleeper.kill().unwrap();
         sleeper.wait().unwrap();
         assert_eq!(args, Some(vec!["sleep".into(), "30".into(), " 0".into()]));
+    }
+    #[test]
+    fn finds_an_agent_whose_kitchen_folder_ps_escapes() {
+        // ps escapes the emoji in every locale, and the letter where there is no UTF-8 one.
+        let home = Path::new("/no/such/Zoë 🧑‍🍳/kitchens/one");
+        let mut agent = Command::new("sh")
+            .args(["-c", "sleep 30; :", "claude", "--settings"])
+            .arg(home.join("agents/an-execution/settings.json"))
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        // It names its arguments once its exec has finished.
+        let found = (0..50).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            Some(agents_of(home).unwrap()).filter(|found| !found.is_empty())
+        });
+        let _ = kill_group(&mut agent);
+        assert_eq!(found, Some(vec![(agent.id(), "an-execution".to_owned())]));
+        assert_eq!(agents_of(Path::new("/no/such")).unwrap(), vec![]);
     }
     #[test]
     fn pids_that_name_a_group_or_every_process_are_never_signalled() {
