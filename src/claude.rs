@@ -402,6 +402,19 @@ pub fn check_login() -> Result<()> {
     }
     login_status(Command::new("claude"), std::time::Duration::from_secs(30))
 }
+/// Whether the shell that starts agents finds Claude Code.
+pub fn installed() -> Result<()> {
+    let program = String::from("claude");
+    #[cfg(feature = "test-host")]
+    let program = env::var("KITCHEN_TEST_AGENT").unwrap_or(program);
+    let mut look = Command::new("bash");
+    look.args(["-lc", r#"command -v -- "$0""#, &program]);
+    match output_within(&mut look, std::time::Duration::from_secs(30))? {
+        Some((status, _)) if status.success() => Ok(()),
+        Some(_) => bail!("Claude Code isn't installed, or isn't on PATH."),
+        None => bail!("The login shell didn't say in time whether Claude Code is installed."),
+    }
+}
 /// Runs `claude auth status`, killing it if it hasn't finished within `timeout`.
 fn login_status(mut command: Command, timeout: std::time::Duration) -> Result<()> {
     let run = output_within(command.args(["auth", "status"]), timeout).with_context(|| {
@@ -749,7 +762,10 @@ fn grantable(tree: &Path, protected: &[PathBuf]) -> bool {
 /// The folder where kitchen's delivery mod (`plugin/hooks/delivery.ts`) in one Claude execution
 /// picks up its deliveries and leaves its readiness, claims and refusals.
 pub fn mailbox(home: &Path, agent: &Agent) -> PathBuf {
-    home.join("agents").join(&agent.execution).join("mailbox")
+    mailbox_of(home, &agent.execution)
+}
+fn mailbox_of(home: &Path, execution: &str) -> PathBuf {
+    home.join("agents").join(execution).join("mailbox")
 }
 
 /// Leaves `text` for the agent's delivery mod to submit as a prompt of its own.
@@ -848,7 +864,11 @@ pub const UNCONFIRMED: std::time::Duration = std::time::Duration::from_secs(120)
 
 /// Whether the delivery mod has loaded in the agent's Claude.
 pub fn mod_ready(home: &Path, agent: &Agent) -> bool {
-    mailbox(home, agent).join("ready").exists()
+    ready_in(home, &agent.execution)
+}
+/// The same for an execution that isn't an agent's yet.
+pub fn ready_in(home: &Path, execution: &str) -> bool {
+    mailbox_of(home, execution).join("ready").exists()
 }
 
 /// What the delivery mod last recorded about its once-a-second check, and how long ago; None for a
@@ -863,16 +883,29 @@ pub fn last_check(home: &Path, agent: &Agent) -> Option<String> {
 
 /// Takes back a delivery the mod has not claimed yet; true only if that proves it never will. The
 /// mod claims by renaming the same file, so only one of the two renames can succeed. A file that
-/// is gone, a claim beside it, or any other failure proves nothing.
+/// is gone, a claim beside it, or any other failure proves nothing. One already taken back, by a
+/// supervisor that ended before it saved that, still counts.
 pub fn withdraw(home: &Path, agent: &Agent, key: &str) -> bool {
     let file = |end: &str| mailbox(home, agent).join(format!("{key}.{end}"));
     let untouched = || pickup(home, agent, key) == Pickup::Waiting;
-    untouched() && fs::rename(file("json"), file("withdrawn")).is_ok() && untouched()
+    untouched()
+        && (fs::rename(file("json"), file("withdrawn")).is_ok() || withdrawn(home, agent, key))
+        && untouched()
+}
+/// Whether kitchen took the delivery for `key` back and hasn't posted it again.
+pub fn withdrawn(home: &Path, agent: &Agent, key: &str) -> bool {
+    mailbox(home, agent)
+        .join(format!("{key}.withdrawn"))
+        .exists()
+        && !posted(home, agent, key)
 }
 
 /// Removes the mailbox of an execution that has stopped or been replaced.
 pub fn retire(home: &Path, agent: &Agent) {
-    let _ = fs::remove_dir_all(mailbox(home, agent));
+    retire_execution(home, &agent.execution);
+}
+pub fn retire_execution(home: &Path, execution: &str) {
+    let _ = fs::remove_dir_all(mailbox_of(home, execution));
 }
 
 /// Why a Claude session never confirmed that kitchen's delivery mod loaded.
@@ -919,7 +952,20 @@ pub fn hook() -> Result<()> {
             }
             Err(_) => None,
         };
-        // A sous that kitchen open just started isn't in the saved state until it checks in.
+        // One that kitchen resume-only just started isn't in the saved state until it checks in.
+        if let Some(state) = &state
+            && let Some(handle) = crate::supervisor::recovery::starting(&home, &execution)
+        {
+            // Its handle is written down a moment after it starts.
+            if !matches!(handle, crate::session::Handle::Starting) {
+                let host = crate::supervisor::host_for(&home, state)?;
+                if !handle.owns_hook(&*host, platform::parent_pid()) {
+                    return Ok(());
+                }
+                break;
+            }
+        }
+        // Nor is a sous that kitchen open just started.
         let starting = crate::supervisor::opening::starting(&home);
         let states = state.iter().chain(&starting);
         if let Some((state, agent)) = states

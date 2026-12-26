@@ -80,13 +80,19 @@ impl Kitchen {
         response
     }
     fn wait(&self, check: impl Fn(&Value) -> bool) -> Value {
+        self.wait_up_to(10, check)
+    }
+    fn wait_up_to(&self, seconds: u64, check: impl Fn(&Value) -> bool) -> Value {
         let start = Instant::now();
         loop {
             let v = self.call(&["status", "--full"]);
             if check(&v) {
                 return v;
             }
-            assert!(start.elapsed() < Duration::from_secs(10), "timed out: {v}");
+            assert!(
+                start.elapsed() < Duration::from_secs(seconds),
+                "timed out: {v}"
+            );
             thread::sleep(Duration::from_millis(30));
         }
     }
@@ -2226,19 +2232,31 @@ impl Crashed {
             0
         );
     }
-    /// How many sous of this kitchen run, by the pid each one records.
-    fn sous_running(&self) -> usize {
+    /// The folder of each sous of this kitchen that runs, by the pid each one records.
+    fn sous_dirs(&self) -> impl Iterator<Item = PathBuf> {
         let started = fs::read_dir(self.k.instance().join("agents")).unwrap();
-        let pids =
-            started.filter_map(|a| fs::read_to_string(a.unwrap().path().join("sous-pid")).ok());
-        pids.filter(|pid| unsafe { libc::kill(pid.parse().unwrap(), 0) } == 0)
-            .count()
+        started.map(|a| a.unwrap().path()).filter(|dir| {
+            fs::read_to_string(dir.join("sous-pid"))
+                .is_ok_and(|pid| unsafe { libc::kill(pid.parse().unwrap(), 0) } == 0)
+        })
+    }
+    fn sous_running(&self) -> usize {
+        self.sous_dirs().count()
     }
     /// A sous records its pid a moment after it is started.
     fn wait_for_running_sous(&self) {
         let start = Instant::now();
         while self.sous_running() == 0 {
             assert!(start.elapsed() < Duration::from_secs(20), "no sous started");
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
+    /// It takes a stop as Claude does only once it is up, which is when it opens its transcript.
+    fn wait_for_sous_that_is_up(&self) {
+        let start = Instant::now();
+        let up = |d: PathBuf| d.join("saved-transcript.jsonl").exists();
+        while !self.sous_dirs().any(up) {
+            assert!(start.elapsed() < Duration::from_secs(20), "not up");
             thread::sleep(Duration::from_millis(30));
         }
     }
@@ -2368,6 +2386,7 @@ fn a_plain_open_whose_sous_never_checks_in_leaves_the_saved_kitchen_as_it_was() 
     assert_eq!(agent(&status, "sous")["ready"], false);
     let error = c.refused(&["ticket", "worker", "new"]);
     assert!(error.contains("still starting"), "{error}");
+    assert_eq!(resume_only(&c.k, &[])["code"], "busy");
     assert!(fs::read(c.k.instance().join("state.json")).unwrap() == c.state);
     let out = opening.wait_with_output().unwrap();
     let error = String::from_utf8_lossy(&out.stderr);
@@ -2464,6 +2483,1013 @@ fn a_plain_open_restarts_the_supervisor_of_a_running_sous() {
         agent(&after, "sous")["execution"],
         agent(&before, "sous")["execution"]
     );
+}
+
+/// `kitchen resume-only` in this test's kitchen, started from outside its folder.
+fn start_resume(k: &Kitchen, vars: &[(&str, &str)]) -> std::process::Child {
+    let mut c = k.command();
+    c.args([
+        "--kitchen-id",
+        k.instance().file_name().unwrap().to_str().unwrap(),
+    ]);
+    c.arg("resume-only").current_dir(k.home.path());
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    c.envs(vars.iter().copied()).spawn().unwrap()
+}
+fn resume_answer(resume: std::process::Child) -> Value {
+    let out = resume.wait_with_output().unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{error}");
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!answer["text"].as_str().unwrap().is_empty(), "{answer}");
+    answer
+}
+fn resume_only(k: &Kitchen, vars: &[(&str, &str)]) -> Value {
+    resume_answer(start_resume(k, vars))
+}
+impl Crashed {
+    fn started(&self) -> usize {
+        started(&self.k)
+    }
+    fn assert_still_saved(&self, when: &str) {
+        self.assert_unchanged(when);
+        assert!(!self.k.instance().join("attempt.json").exists(), "{when}");
+    }
+    /// The kitchen has the one sous it had, with its conversation.
+    fn assert_back(&self, when: &str) -> Value {
+        let ready = |s: &Value, name| agent(s, name)["ready"] == true;
+        let after = self
+            .k
+            .wait_up_to(60, |s| ready(s, "sous") && ready(s, "worker"));
+        assert_eq!(self.sous_running(), 1, "{when}");
+        assert!(!self.k.home.path().join("two-sous").exists(), "{when}");
+        assert!(!self.k.instance().join("attempt.json").exists(), "{when}");
+        for name in ["sous", "worker"] {
+            let session = &agent(&self.before, name)["session"];
+            assert_eq!(&agent(&after, name)["session"], session, "{when}: {name}");
+        }
+        after
+    }
+    /// Starts a supervisor for `kitchen resume-only` and asks it, but has it killed at `point`.
+    fn cut_off(&self, point: &str) {
+        // As the CLI names it to the supervisor it starts.
+        let home = fs::canonicalize(self.k.instance()).unwrap();
+        let die_at = self.k.home.path().join("die-at");
+        fs::write(&die_at, point).unwrap();
+        let mut c = self.k.command();
+        c.arg("supervisor").env("KITCHEN_INSTANCE", &home);
+        c.env("KITCHEN_OPENING", "resume-only");
+        let mut supervisor = c
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let socket = runtime::socket_path(&home, "control.sock").unwrap();
+        let start = Instant::now();
+        let mut stream = loop {
+            match std::os::unix::net::UnixStream::connect(&socket) {
+                Ok(stream) => break stream,
+                Err(e) => assert!(start.elapsed() < Duration::from_secs(20), "{e}"),
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        writeln!(stream, "{}", json!({"op":"resume-only","version":8})).unwrap();
+        while supervisor.try_wait().unwrap().is_none() {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "{point}: never reached"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!die_at.exists(), "{point}");
+    }
+}
+/// How many times the sous was given the ticket with `text`, whichever of its processes got it.
+fn times_given(k: &Kitchen, text: &str) -> usize {
+    let agents = fs::read_dir(k.instance().join("agents")).unwrap();
+    let received =
+        agents.filter_map(|a| fs::read_to_string(a.unwrap().path().join("received.jsonl")).ok());
+    received.map(|r| r.matches(text).count()).sum()
+}
+
+#[test]
+fn resume_only_brings_the_same_conversation_back_and_waits_for_the_release() {
+    let c = Crashed::new();
+    let answer = resume_only(&c.k, &[]);
+    assert_eq!(answer["code"], "resumed", "{answer}");
+    let attempt = answer["attempt"].as_str().unwrap();
+    let after = c.assert_back("resumed");
+    let execution = |s: &Value, name: &str| agent(s, name)["execution"].clone();
+    assert_ne!(execution(&after, "sous"), execution(&c.before, "sous"));
+    // The cook that was still running is the same process.
+    assert_eq!(execution(&after, "worker"), execution(&c.before, "worker"));
+    assert!(!c.k.instance().join("events/1-waiting.json").exists());
+    // The ticket it was on isn't sent again, and the one behind it waits.
+    let standing = |s: &Value, text: &str| {
+        let tickets = s["tickets"].as_array().unwrap().iter();
+        let mut found = tickets.filter(|t| t["text"] == text);
+        found.next().unwrap()["standing"].clone()
+    };
+    assert_eq!(standing(&after, "sleep=60 in progress"), "uncertain");
+    assert_eq!(standing(&after, "still queued"), "waiting");
+    assert_eq!(after["delivery"]["awaiting_release"], attempt);
+    // Asking again, also after a lost answer, names the same release.
+    let again = resume_only(&c.k, &[]);
+    assert_eq!(again["code"], "already_running", "{again}");
+    assert_eq!(again["attempt"], attempt);
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(times_given(&c.k, "still queued"), 0);
+    let released = c.k.call(&["start-delivery", attempt]);
+    assert_eq!(released["code"], "released");
+    c.k.wait(|s| standing(s, "still queued") == "finished");
+    assert_eq!(times_given(&c.k, "still queued"), 1);
+    assert_eq!(times_given(&c.k, "in progress"), 1);
+    assert_eq!(resume_only(&c.k, &[])["attempt"], Value::Null);
+}
+
+#[test]
+fn a_resume_only_that_cannot_start_the_sous_says_why_and_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut c = Crashed::new();
+    let home = c.k.instance();
+    let started = c.started();
+    let refused = |c: &Crashed, code: &str, vars: &[(&str, &str)]| {
+        let answer = resume_only(&c.k, vars);
+        assert_eq!(answer["code"], code, "{answer}");
+        c.assert_still_saved(code);
+        assert_eq!(c.started(), started, "{code}: a sous was started");
+    };
+    let mode = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let transcript = PathBuf::from(agent(&c.before, "sous")["transcript"].as_str().unwrap());
+    let aside = c.k.home.path().join("aside");
+    fs::rename(&transcript, &aside).unwrap();
+    refused(&c, "conversation_missing", &[]);
+    fs::create_dir(&transcript).unwrap();
+    refused(&c, "conversation_unreadable", &[]);
+    fs::remove_dir(&transcript).unwrap();
+    fs::rename(&aside, &transcript).unwrap();
+    mode(&transcript, 0);
+    refused(&c, "conversation_unreadable", &[]);
+    mode(&transcript, 0o600);
+    mode(transcript.parent().unwrap(), 0);
+    let answer = resume_only(&c.k, &[]);
+    mode(transcript.parent().unwrap(), 0o700);
+    assert_eq!(answer["code"], "conversation_unreadable", "{answer}");
+    c.assert_still_saved("unreadable folder");
+
+    fs::rename(&c.k.cwd, &aside).unwrap();
+    refused(&c, "folder_missing", &[]);
+    fs::rename(&aside, &c.k.cwd).unwrap();
+    refused(
+        &c,
+        "runtime_missing",
+        &[("KITCHEN_TEST_AGENT", "/no/such/claude")],
+    );
+
+    let login = c.k.home.path().join(".claude");
+    fs::create_dir_all(&login).unwrap();
+    fs::write(login.join("signed-out"), "").unwrap();
+    refused(&c, "not_signed_in", &[]);
+    fs::remove_file(login.join("signed-out")).unwrap();
+    fs::write(login.join("signed-in-as"), "someone@else.example").unwrap();
+    refused(&c, "binding_mismatch", &[]);
+    fs::remove_file(login.join("signed-in-as")).unwrap();
+
+    c.k.call(&["hold", "a-stop"]);
+    refused(&c, "stopped", &[]);
+    c.k.call(&["lift-hold", "a-stop"]);
+
+    // A process that says it is an agent of this kitchen, and none that was saved.
+    let stranger = home.join("agents/nobody/settings.json");
+    let mut stranger = Command::new("/usr/bin/env")
+        .args([
+            "python3",
+            "-c",
+            "import time; time.sleep(100)",
+            "--settings",
+        ])
+        .arg(
+            fs::canonicalize(&home)
+                .unwrap()
+                .join(stranger.strip_prefix(&home).unwrap()),
+        )
+        .spawn()
+        .unwrap();
+    let answer = resume_only(&c.k, &[]);
+    stranger.kill().unwrap();
+    stranger.wait().unwrap();
+    assert_eq!(answer["code"], "survivor_unknown", "{answer}");
+    c.assert_still_saved("a stranger");
+
+    // What the saved state itself says.
+    let saved: Value = serde_json::from_slice(&c.state).unwrap();
+    type Edit = fn(&mut Value);
+    let edits: [(&str, Edit); 7] = [
+        ("binding_unknown", |s| {
+            s["agents"]["sous"]["carry"] = json!(true);
+        }),
+        ("binding_unknown", |s| {
+            s["agents"]["sous"]
+                .as_object_mut()
+                .unwrap()
+                .remove("binding");
+        }),
+        ("binding_unknown", |s| {
+            s["agents"]["sous"]["binding"]["endpoint"] = json!(true);
+        }),
+        ("conversation_missing", |s| {
+            s["agents"]["sous"]["transcript"] = Value::Null;
+        }),
+        ("nothing_saved", |s| {
+            s["agents"].as_object_mut().unwrap().remove("sous");
+        }),
+        ("closed", |s| s["run_state"] = json!("closed")),
+        ("version_unsupported", |s| s["version"] = json!(99)),
+    ];
+    for (code, edit) in edits {
+        let mut state = saved.clone();
+        edit(&mut state);
+        c.state = state.to_string().into_bytes();
+        fs::write(home.join("state.json"), &c.state).unwrap();
+        refused(&c, code, &[]);
+    }
+    c.state = serde_json::to_vec(&saved).unwrap();
+    fs::write(home.join("state.json"), &c.state).unwrap();
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    c.assert_back("after every refusal");
+}
+
+#[test]
+fn a_resume_only_whose_sous_does_not_come_back_stops_it_and_changes_nothing() {
+    let c = Crashed::new();
+    let short = [("KITCHEN_TEST_RESUME_WAIT", "4")];
+    for (file, text, code, vars) in [
+        ("exit-start", "", "start_timed_out", &[][..]),
+        ("exit-after", "3", "start_timed_out", &[]),
+        ("first-run", "", "start_timed_out", &short),
+        ("other-session", "", "conversation_missing", &[]),
+    ] {
+        let file = c.k.home.path().join(file);
+        fs::write(&file, text).unwrap();
+        // One that is to exit later is held before its check-in until then.
+        let held = c.k.home.path().join("first-run");
+        fs::write(&held, "").unwrap();
+        let answer = resume_only(&c.k, vars);
+        assert_eq!(answer["code"], code, "{}: {answer}", file.display());
+        c.assert_still_saved(&file.display().to_string());
+        fs::remove_file(&held).unwrap();
+        let _ = fs::remove_file(&file);
+    }
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    c.assert_back("after every failed start");
+}
+
+#[test]
+fn a_resume_only_cut_off_at_any_point_leaves_one_sous_or_none() {
+    for point in [
+        "written", "started", "recorded", "saving", "saved", "ending",
+    ] {
+        for next in [
+            &["resume-only"][..],
+            &["open", "--resume", "--detach"],
+            &["open", "--detach"],
+        ] {
+            let when = format!("{point}, then {next:?}");
+            let c = Crashed::new();
+            let before = c.started();
+            if point == "ending" {
+                fs::write(c.k.home.path().join("other-session"), "").unwrap();
+            }
+            c.cut_off(&format!("sous {point}"));
+            let _ = fs::remove_file(c.k.home.path().join("other-session"));
+            assert!(c.sous_running() <= 1, "{when}");
+            let state = fs::read(c.k.instance().join("state.json")).unwrap();
+            assert_eq!(state == c.state, point != "saved", "{when}");
+            assert!(c.k.instance().join("attempt.json").exists(), "{when}");
+            let answer = c.k.call(next);
+            c.k.wait(|s| agent(s, "sous")["ready"] == true);
+            assert_eq!(c.sous_running(), 1, "{when}: {answer}");
+            assert!(!c.k.home.path().join("two-sous").exists(), "{when}");
+            assert!(!c.k.instance().join("attempt.json").exists(), "{when}");
+            // Only a plain open asks for a new conversation, and only when none was back yet.
+            if next != ["open", "--detach"] || point == "saved" {
+                c.assert_back(&when);
+            }
+            if next == ["resume-only"] {
+                // One still starting, or already saved, is the one that comes back.
+                let goes_on = ["recorded", "saving", "saved"].contains(&point);
+                let code = if point == "saved" {
+                    "already_running"
+                } else {
+                    "resumed"
+                };
+                assert_eq!(answer["code"], code, "{when}: {answer}");
+                // Any other was started, or about to be, and another one after it.
+                let starts = if goes_on { 1 } else { 2 };
+                assert_eq!(c.started(), before + starts, "{when}");
+                assert_eq!(times_given(&c.k, "still queued"), 0, "{when}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cook_whose_return_is_cut_off_comes_back_once_with_the_next_resume() {
+    for point in ["written", "started", "recorded", "saved"] {
+        let c = Crashed::new();
+        kill_hard(hosted(agent(&c.before, "worker")));
+        c.cut_off(&format!("worker {point}"));
+        let answer = resume_only(&c.k, &[]);
+        assert_eq!(answer["code"], "already_running", "{point}: {answer}");
+        let left = if point == "saved" {
+            json!([])
+        } else {
+            json!(["worker"])
+        };
+        assert_eq!(answer["cooks"], left, "{point}");
+        c.assert_back(point);
+        assert!(!c.k.home.path().join("two-worker").exists(), "{point}");
+    }
+}
+
+/// Brings the sous back while the worker, stopped too, is held at its check-in; `meanwhile` runs
+/// once the worker's new process is up.
+fn while_the_cook_comes_back(meanwhile: impl FnOnce(&Crashed)) -> Crashed {
+    let c = Crashed::new();
+    kill_hard(hosted(agent(&c.before, "worker")));
+    let held = c.k.home.path().join("first-run-worker");
+    fs::write(&held, "").unwrap();
+    let answer = resume_only(&c.k, &[]);
+    assert_eq!(answer["cooks"], json!(["worker"]), "{answer}");
+    let start = Instant::now();
+    while running(&c.k, "worker").is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(20), "no worker");
+        thread::sleep(Duration::from_millis(30));
+    }
+    meanwhile(&c);
+    fs::remove_file(&held).unwrap();
+    c
+}
+/// How many agents this kitchen ever started. Each start makes its folder first, so one stopped
+/// before its process could record a pid counts too.
+fn started(k: &Kitchen) -> usize {
+    fs::read_dir(k.instance().join("agents")).unwrap().count()
+}
+/// The pids of the running processes started for agent `name`, by what each one records.
+fn running(k: &Kitchen, name: &str) -> Vec<i32> {
+    let started = fs::read_dir(k.instance().join("agents")).unwrap();
+    let pids = started.filter_map(|a| {
+        let file = a.unwrap().path().join(format!("{name}-pid"));
+        fs::read_to_string(file).ok()?.parse().ok()
+    });
+    pids.filter(|pid| unsafe { libc::kill(*pid, 0) } == 0)
+        .collect()
+}
+fn wait_until_gone(pids: &[i32]) {
+    let start = Instant::now();
+    while pids.iter().any(|pid| unsafe { libc::kill(*pid, 0) } == 0) {
+        assert!(start.elapsed() < Duration::from_secs(20), "still running");
+        thread::sleep(Duration::from_millis(30));
+    }
+}
+fn told(s: &Value, text: &str) -> bool {
+    let mut reports = s["reports"].as_array().unwrap().iter();
+    reports.any(|r| r["text"].as_str().unwrap().contains(text))
+}
+
+#[test]
+fn a_plain_open_leaves_the_cooks_that_are_coming_back_alone() {
+    let c = while_the_cook_comes_back(|c| {
+        let pids = running(&c.k, "worker");
+        let error = c.refused(&["open", "--detach"]);
+        assert!(error.contains("already open"), "{error}");
+        thread::sleep(Duration::from_secs(1));
+        assert_eq!(running(&c.k, "worker"), pids, "it was stopped");
+    });
+    c.assert_back("after an open");
+}
+
+#[test]
+fn a_suspend_or_a_close_goes_through_when_the_starting_sous_is_slow_to_exit() {
+    for (command, code) in [("suspend", "suspended"), ("close", "closed")] {
+        let c = Crashed::new();
+        fs::write(c.k.home.path().join("first-run"), "").unwrap();
+        // Under a second supervisor it isn't that one's child, and takes a stop as a request.
+        c.cut_off("sous recorded");
+        c.wait_for_sous_that_is_up();
+        let pids = running(&c.k, "sous");
+        fs::write(c.k.instance().join("slow-exit"), "until removed").unwrap();
+        let resuming = start_resume(&c.k, &[]);
+        let start = Instant::now();
+        while !c
+            .k
+            .command()
+            .arg("status")
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
+            assert!(start.elapsed() < Duration::from_secs(20), "no supervisor");
+            thread::sleep(Duration::from_millis(30));
+        }
+        thread::sleep(Duration::from_secs(1));
+        c.k.call(&[command]);
+        let answer = resume_answer(resuming);
+        assert_eq!(answer["code"], code, "{answer}");
+        wait_until_gone(&pids);
+    }
+}
+
+#[test]
+fn a_starting_sous_that_runs_as_a_copy_of_itself_is_stopped_with_it() {
+    let c = Crashed::new();
+    let copies = c.k.home.path().join("copies-itself");
+    fs::write(&copies, "").unwrap();
+    // It comes back as such a copy too.
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    c.assert_back("as a copy");
+
+    let c = Crashed::new();
+    let copies = c.k.home.path().join("copies-itself");
+    fs::write(&copies, "").unwrap();
+    c.cut_off("sous recorded");
+    c.wait_for_sous_that_is_up();
+    let first = running(&c.k, "sous");
+    let slow = c.k.instance().join("slow-exit");
+    fs::write(&slow, "until removed").unwrap();
+    c.k.call(&["open", "--resume", "--detach"]);
+    assert_eq!(
+        running(&c.k, "sous").iter().find(|p| first.contains(p)),
+        None
+    );
+    fs::remove_file(slow).unwrap();
+    c.assert_back("after a copy");
+}
+
+#[test]
+fn a_ticket_for_a_cook_that_is_coming_back_waits_for_it() {
+    let c = while_the_cook_comes_back(|c| {
+        let s = c.k.call(&["status"]);
+        let mut agents = s["agents"].as_array().unwrap().iter();
+        let worker = agents.find(|a| a["name"] == "worker").unwrap();
+        assert_eq!(worker["state"], "starting", "{worker}");
+        c.k.call(&["ticket", "worker", "sent meanwhile"]);
+    });
+    let after = c.assert_back("with a ticket");
+    let attempt = after["delivery"]["awaiting_release"].as_str().unwrap();
+    c.k.call(&["start-delivery", attempt]);
+    c.k.wait_up_to(30, |_| times_given(&c.k, "sent meanwhile") == 1);
+}
+
+#[test]
+fn a_close_stops_the_cook_that_is_coming_back() {
+    let mut pids = Vec::new();
+    while_the_cook_comes_back(|c| {
+        pids = running(&c.k, "worker");
+        c.k.call(&["close"]);
+    });
+    wait_until_gone(&pids);
+}
+
+#[test]
+fn a_suspend_stops_the_cook_that_is_coming_back() {
+    let mut pids = Vec::new();
+    let c = while_the_cook_comes_back(|c| {
+        pids = running(&c.k, "worker");
+        c.k.call(&["suspend"]);
+    });
+    c.k.wait_for_supervisor_exit();
+    wait_until_gone(&pids);
+    assert!(!c.k.instance().join("attempt.json").exists());
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    c.assert_back("after a suspend");
+}
+
+#[test]
+fn a_cook_clocked_out_or_hired_again_while_it_comes_back_is_not_reported_missing() {
+    for command in ["clock-out", "hire"] {
+        let (mut pids, mut asked) = (Vec::new(), None);
+        let c = while_the_cook_comes_back(|c| {
+            pids = running(&c.k, "worker");
+            // A hire answers only once the new cook has checked in.
+            let mut c = c.k.command();
+            c.args([command, "worker"]).stdout(Stdio::null());
+            asked = Some(c.spawn().unwrap());
+            wait_until_gone(&pids);
+        });
+        assert!(asked.unwrap().wait().unwrap().success(), "{command}");
+        let after = c.k.wait(|_| !c.k.instance().join("attempt.json").exists());
+        assert!(!told(&after, "could not bring back"), "{command}: {after}");
+        let left = if command == "hire" { 1 } else { 0 };
+        assert_eq!(running(&c.k, "worker").len(), left, "{command}");
+    }
+}
+
+#[test]
+fn a_cook_whose_login_changes_while_it_comes_back_stays_as_it_was_saved() {
+    let mut pids = Vec::new();
+    let c = while_the_cook_comes_back(|c| {
+        pids = running(&c.k, "worker");
+        let login = c.k.home.path().join(".claude");
+        fs::create_dir_all(&login).unwrap();
+        fs::write(login.join("signed-in-as"), "someone@else.example").unwrap();
+    });
+    let after =
+        c.k.wait_up_to(30, |s| told(s, "could not bring back cook worker"));
+    wait_until_gone(&pids);
+    for key in ["session", "execution"] {
+        let before = &agent(&c.before, "worker")[key];
+        assert_eq!(&agent(&after, "worker")[key], before, "{key}");
+    }
+}
+
+#[test]
+fn a_hold_keeps_cooks_from_coming_back_until_it_is_lifted() {
+    let c = Crashed::new();
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    c.k.call(&["hold", "a-stop"]);
+    kill_hard(hosted(agent(&c.before, "worker")));
+    assert_eq!(resume_only(&c.k, &[])["code"], "stopped");
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(running(&c.k, "worker"), Vec::<i32>::new());
+    c.k.call(&["lift-hold", "a-stop"]);
+    assert_eq!(resume_only(&c.k, &[])["code"], "already_running");
+    c.assert_back("once lifted");
+}
+
+#[test]
+fn a_scheduled_run_that_fell_due_waits_for_the_cook_that_is_coming_back() {
+    let c = Crashed::new();
+    kill_hard(hosted(agent(&c.before, "worker")));
+    let file = c.k.instance().join("state.json");
+    let mut state: Value = serde_json::from_slice(&c.state).unwrap();
+    state["schedules"] = json!([{
+        "name": "daily", "to": "worker", "when": {"every": 86400}, "text": "Daily job.",
+        "next_run": 1000, "last_ticket": null, "last_skip": null, "failures": 0,
+        "counted": null, "paused": null
+    }]);
+    fs::write(&file, state.to_string()).unwrap();
+    let held = c.k.home.path().join("first-run-worker");
+    fs::write(&held, "").unwrap();
+    let answer = resume_only(&c.k, &[]);
+    c.k.call(&["start-delivery", answer["attempt"].as_str().unwrap()]);
+    thread::sleep(Duration::from_secs(1));
+    let schedules = c.k.call(&["schedule", "ls"]);
+    assert!(
+        schedules["schedules"][0]["last_skip"].is_null(),
+        "{schedules}"
+    );
+    fs::remove_file(held).unwrap();
+    c.assert_back("with a run due");
+    c.k.wait(|s| {
+        let mut tickets = s["tickets"].as_array().unwrap().iter();
+        tickets.any(|t| t["text"].as_str().unwrap().contains("Daily job."))
+    });
+}
+
+#[test]
+fn a_cook_that_exits_while_another_comes_back_is_noticed_as_soon_as_ever() {
+    let k = Kitchen::new();
+    k.open();
+    for name in ["busy", "lost"] {
+        k.call(&["hire", name]);
+        k.wait(|s| agent(s, name)["ready"] == true);
+    }
+    k.call(&["ticket", "busy", "sleep=100 work"]);
+    let before = k.wait(|s| agent(s, "busy")["ticket_prompt"].is_string());
+    fs::write(k.home.path().join("first-run-lost"), "").unwrap();
+    kill_hard(hosted(agent(&before, "lost")));
+    assert_eq!(resume_only(&k, &[])["cooks"], json!(["lost"]));
+    kill_hard(hosted(agent(&before, "busy")));
+    k.wait_up_to(30, |s| s["tickets"][0]["status"] != "delivered");
+    assert!(k.instance().join("attempt.json").exists(), "lost gave up");
+}
+
+#[test]
+fn a_sous_whose_restart_was_cut_off_is_resumed_once() {
+    let c = Crashed::new();
+    let mut state: Value = serde_json::from_slice(&c.state).unwrap();
+    state["agents"]["sous"]["restarting"] = json!(true);
+    fs::write(c.k.instance().join("state.json"), state.to_string()).unwrap();
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    let after = c.assert_back("cut-off restart");
+    assert!(agent(&after, "sous")["restarting"] != true, "{after}");
+}
+
+#[test]
+fn a_ticket_nobody_took_still_waits_after_a_resume_that_was_cut_off() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["ticket", "sous", "sleep=60 in progress"]);
+    k.wait(|s| agent(s, "sous")["prompt"].is_string());
+    k.call(&["release", "sous"]);
+    k.call(&["ticket", "sous", "never taken"]);
+    let before = k.wait(|s| s["tickets"][1]["status"] == "delivering");
+    kill_hard(before["supervisor_pid"].as_i64().unwrap());
+    kill_hard(hosted(agent(&before, "sous")));
+    let state = fs::read(k.instance().join("state.json")).unwrap();
+    let c = Crashed { k, state, before };
+    c.cut_off("sous saving");
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    let after = c.k.call(&["status", "--full"]);
+    assert_eq!(after["tickets"][1]["standing"], "waiting", "{after}");
+}
+
+#[test]
+fn a_cook_whose_ticket_was_taken_back_before_a_crash_goes_on_working() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+    k.call(&["ticket", "worker", "sleep=5 in progress"]);
+    k.wait(|s| agent(s, "worker")["ticket_prompt"].is_string());
+    k.call(&["release", "worker"]);
+    k.call(&["ticket", "worker", "never taken"]);
+    let before = k.wait(|s| s["tickets"][1]["status"] == "delivering");
+    kill_hard(before["supervisor_pid"].as_i64().unwrap());
+    let id = before["tickets"][1]["full_id"].as_str().unwrap();
+    let execution = agent(&before, "worker")["execution"].as_str().unwrap();
+    let post = k.instance().join("agents").join(execution);
+    let post = post.join("mailbox").join(format!("{id}.json"));
+    fs::rename(&post, post.with_extension("withdrawn")).unwrap();
+    k.call(&["open", "--resume", "--detach"]);
+    k.wait_up_to(30, |s| s["tickets"][1]["status"] == "completed");
+    assert_eq!(times_given(&k, "never taken"), 1);
+}
+
+#[test]
+fn a_cook_in_a_restart_of_its_own_is_not_started_twice() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    let first = k.wait(|s| agent(s, "worker")["ready"] == true);
+    // Under a second supervisor the cook isn't its child, and takes a stop as a request.
+    kill_hard(first["supervisor_pid"].as_i64().unwrap());
+    k.call(&["open", "--resume", "--detach"]);
+    let s = k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "worker")["ready"] == true);
+    let slow = k.instance().join("slow-exit");
+    fs::write(&slow, "until removed").unwrap();
+    let execution = agent(&s, "worker")["execution"].as_str().unwrap();
+    // As a session from before the delivery mod is, it has no mailbox, so kitchen restarts it.
+    fs::remove_dir_all(k.instance().join("agents").join(execution).join("mailbox")).unwrap();
+    k.wait(|s| agent(s, "worker")["restarting"] == true);
+    let before = started(&k);
+    kill_hard(hosted(agent(&s, "sous")));
+    let held = k.home.path().join("first-run-sous");
+    fs::write(&held, "").unwrap();
+    let resuming = start_resume(&k, &[]);
+    let start = Instant::now();
+    while running(&k, "sous").is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(20), "no sous");
+        thread::sleep(Duration::from_millis(30));
+    }
+    fs::remove_file(slow).unwrap();
+    wait_until_gone(&[hosted(agent(&s, "worker")) as i32]);
+    fs::remove_file(held).unwrap();
+    assert_eq!(resume_answer(resuming)["code"], "resumed");
+    let after = k.wait_up_to(30, |s| agent(s, "worker")["ready"] == true);
+    let session = &agent(&s, "worker")["session"];
+    assert_eq!(&agent(&after, "worker")["session"], session);
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(started(&k), before + 2, "one of the sous, one of the cook");
+    assert_eq!(running(&k, "worker").len(), 1);
+}
+
+/// A crashed kitchen with a Codex cook, stopped too.
+fn crashed_codex() -> (Crashed, codex_mock::Server) {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    k.open();
+    k.call(&["hire", "sol", "--backend", "codex"]);
+    let before = k.wait(|s| agent(s, "sol")["ready"] == true);
+    kill_hard(before["supervisor_pid"].as_i64().unwrap());
+    kill_hosted_agents(&before, &["sous", "sol"]);
+    let state = fs::read(k.instance().join("state.json")).unwrap();
+    (Crashed { k, state, before }, mock)
+}
+
+#[test]
+fn a_codex_cook_whose_thread_cannot_reopen_is_kept_and_never_started_afresh() {
+    let (c, mock) = crashed_codex();
+    mock.reject(&["thread/resume"]);
+    let asked = mock.requests().len();
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    let after =
+        c.k.wait_up_to(30, |s| told(s, "could not bring back cook sol"));
+    for key in ["session", "execution"] {
+        assert_eq!(agent(&after, "sol")[key], agent(&c.before, "sol")[key]);
+    }
+    let asked = mock.requests().split_off(asked);
+    assert!(asked.iter().all(|r| r["method"] != "thread/start"));
+}
+
+#[test]
+fn a_codex_cook_whose_return_is_cut_off_never_has_two_processes() {
+    let (c, _mock) = crashed_codex();
+    c.cut_off("sol started");
+    let start = Instant::now();
+    while running(&c.k, "sol").is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(20), "no process");
+        thread::sleep(Duration::from_millis(30));
+    }
+    let first = running(&c.k, "sol");
+    assert_eq!(resume_only(&c.k, &[])["cooks"], json!(["sol"]));
+    c.k.wait_up_to(30, |s| agent(s, "sol")["ready"] == true);
+    let now = running(&c.k, "sol");
+    assert!(now.len() == 1 && now != first, "{first:?}, then {now:?}");
+}
+
+#[test]
+fn a_close_or_a_stopped_supervisor_ends_the_sous_that_was_starting() {
+    let c = Crashed::new();
+    c.cut_off("sous recorded");
+    c.wait_for_running_sous();
+    let pids = running(&c.k, "sous");
+    c.k.call(&["close"]);
+    wait_until_gone(&pids);
+
+    let c = Crashed::new();
+    fs::write(c.k.home.path().join("first-run"), "").unwrap();
+    let resuming = start_resume(&c.k, &[]);
+    c.wait_for_running_sous();
+    let supervisor = c.k.call(&["status", "--full"])["supervisor_pid"].clone();
+    unsafe { libc::kill(supervisor.as_i64().unwrap() as i32, libc::SIGTERM) };
+    let out = resuming.wait_with_output().unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("was stopped before the sous checked in"),
+        "{error}"
+    );
+    c.k.wait_for_supervisor_exit();
+    c.assert_still_saved("a stopped supervisor");
+}
+
+#[test]
+fn a_resume_whose_supervisor_is_killed_late_still_brings_the_sous_back() {
+    let c = Crashed::new();
+    let held = c.k.home.path().join("first-run");
+    fs::write(&held, "").unwrap();
+    let resuming = start_resume(&c.k, &[]);
+    c.wait_for_running_sous();
+    let supervisor = c.k.call(&["status", "--full"])["supervisor_pid"].clone();
+    // Longer than a caller waits for one that gives no answer at all.
+    thread::sleep(Duration::from_secs(21));
+    // The caller started it, so it stays a zombie until that ends.
+    unsafe { libc::kill(supervisor.as_i64().unwrap() as i32, libc::SIGKILL) };
+    fs::remove_file(held).unwrap();
+    let answer = resume_answer(resuming);
+    assert_eq!(answer["code"], "resumed", "{answer}");
+    c.assert_back("killed late");
+}
+
+/// Runs `kitchen resume-only` while its sous is held before the check-in, does `meanwhile`, and
+/// returns the answer.
+fn resume_only_while(c: &Crashed, meanwhile: impl FnOnce()) -> Value {
+    let held = c.k.home.path().join("first-run");
+    fs::write(&held, "").unwrap();
+    let resuming = start_resume(&c.k, &[]);
+    c.wait_for_running_sous();
+    meanwhile();
+    let _ = fs::remove_file(&held);
+    resume_answer(resuming)
+}
+
+#[test]
+fn a_stop_or_another_login_while_the_sous_starts_undoes_the_resume() {
+    let c = Crashed::new();
+    let hold = || drop(c.k.call(&["hold", "a-stop"]));
+    let answer = resume_only_while(&c, hold);
+    assert_eq!(answer["code"], "stopped", "{answer}");
+    c.assert_still_saved("held");
+    c.k.call(&["lift-hold", "a-stop"]);
+    let login = c.k.home.path().join(".claude");
+    fs::create_dir_all(&login).unwrap();
+    let signed_in = login.join("signed-in-as");
+    let answer = resume_only_while(&c, || {
+        fs::write(&signed_in, "someone@else.example").unwrap()
+    });
+    assert_eq!(answer["code"], "binding_mismatch", "{answer}");
+    c.assert_still_saved("another login");
+    fs::remove_file(signed_in).unwrap();
+    // Meanwhile it can be followed, and nothing that would be lost is taken on.
+    let answer = resume_only_while(&c, || {
+        let following = resume_only(&c.k, &[]);
+        assert_eq!(following["code"], "starting", "{following}");
+        assert!(following["attempt"].is_string(), "{following}");
+        let error = c.refused(&["ticket", "worker", "new"]);
+        assert!(error.contains("being brought back"), "{error}");
+        c.k.call(&["suspend"]);
+    });
+    assert_eq!(answer["code"], "suspended", "{answer}");
+    c.k.wait_for_supervisor_exit();
+    assert_eq!(c.sous_running(), 0);
+    // A stopped kitchen comes back the same way.
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    c.assert_back("after a suspend");
+}
+
+#[test]
+fn nothing_starts_until_the_last_attempt_has_exited() {
+    let c = Crashed::new();
+    c.cut_off("sous recorded");
+    c.wait_for_sous_that_is_up();
+    c.k.call(&["hold", "a-stop"]);
+    let slow = c.k.instance().join("slow-exit");
+    fs::write(&slow, "until removed").unwrap();
+    fs::write(c.k.instance().join("unkillable"), "").unwrap();
+    let answer = resume_only(&c.k, &[]);
+    assert_eq!(answer["code"], "still_exiting", "{answer}");
+    c.k.call(&["lift-hold", "a-stop"]);
+    let error = c.refused(&["open", "--detach"]);
+    assert!(error.contains("supervisor"), "{error}");
+    assert_eq!(resume_only(&c.k, &[])["code"], "still_exiting");
+    assert_eq!(c.sous_running(), 1);
+    fs::remove_file(slow).unwrap();
+    let start = Instant::now();
+    while c.sous_running() > 0 {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    c.assert_back("once it had exited");
+}
+
+#[test]
+fn resume_only_takes_back_a_sous_that_outlived_its_supervisor() {
+    let k = Kitchen::new();
+    k.open();
+    let before = k.call(&["status", "--full"]);
+    k.call(&["hold", "keep"]);
+    k.call(&["ticket", "sous", "waits for the release"]);
+    k.call(&["lift-hold", "keep"]);
+    k.wait(|s| s["tickets"][0]["standing"] == "finished");
+    kill_hard(before["supervisor_pid"].as_i64().unwrap());
+    let answer = resume_only(&k, &[]);
+    assert_eq!(answer["code"], "already_running", "{answer}");
+    let after = k.call(&["status", "--full"]);
+    assert_ne!(after["supervisor_pid"], before["supervisor_pid"]);
+    let execution = &agent(&before, "sous")["execution"];
+    assert_eq!(&agent(&after, "sous")["execution"], execution);
+    let attempt = answer["attempt"].as_str().unwrap();
+    assert_eq!(after["delivery"]["awaiting_release"], attempt);
+}
+
+#[test]
+fn ten_resumes_at_once_start_one_sous() {
+    let c = Crashed::new();
+    let started = c.started();
+    // Threads would each get a socket folder of their own, so these are only processes.
+    let all: Vec<_> = (0..10).map(|_| start_resume(&c.k, &[])).collect();
+    let answers: Vec<_> = all.into_iter().map(resume_answer).collect();
+    for answer in &answers {
+        let code = answer["code"].as_str().unwrap();
+        let known = ["resumed", "starting", "already_running"].contains(&code);
+        assert!(known, "{answer}");
+    }
+    assert!(
+        answers.iter().any(|a| a["code"] == "resumed"),
+        "{answers:?}"
+    );
+    c.assert_back("ten at once");
+    assert_eq!(c.started(), started + 1);
+}
+
+#[test]
+fn a_resumed_kitchen_whose_supervisor_dies_before_the_release_delivers_once_after_the_next() {
+    let c = Crashed::new();
+    let first = resume_only(&c.k, &[]);
+    let status = c.assert_back("resumed");
+    kill_hard(status["supervisor_pid"].as_i64().unwrap());
+    let second = resume_only(&c.k, &[]);
+    assert_eq!(second["code"], "already_running", "{second}");
+    let late =
+        c.k.call(&["start-delivery", first["attempt"].as_str().unwrap()]);
+    assert_eq!(late["code"], "unknown_attempt");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(times_given(&c.k, "still queued"), 0);
+    for _ in 0..2 {
+        c.k.call(&["start-delivery", second["attempt"].as_str().unwrap()]);
+    }
+    let start = Instant::now();
+    while times_given(&c.k, "still queued") == 0 {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        thread::sleep(Duration::from_millis(50));
+    }
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(times_given(&c.k, "still queued"), 1);
+}
+
+#[test]
+fn what_a_running_cook_finishes_during_a_failed_resume_is_reported_after_the_next_start() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+    k.call(&["ticket", "worker", "sleep=6 long work"]);
+    let before = k.wait(|s| agent(s, "worker")["ticket_prompt"].is_string());
+    kill_hard(before["supervisor_pid"].as_i64().unwrap());
+    kill_hard(hosted(agent(&before, "sous")));
+    let state = fs::read(k.instance().join("state.json")).unwrap();
+    let held = k.home.path().join("first-run");
+    fs::write(&held, "").unwrap();
+    let answer = resume_only(&k, &[("KITCHEN_TEST_RESUME_WAIT", "9")]);
+    assert_eq!(answer["code"], "start_timed_out", "{answer}");
+    assert!(fs::read(k.instance().join("state.json")).unwrap() == state);
+    fs::remove_file(held).unwrap();
+    assert_eq!(resume_only(&k, &[])["code"], "resumed");
+    let after = k.wait(|s| !s["reports"].as_array().unwrap().is_empty());
+    assert_eq!(after["reports"][0]["outcome"], "completed", "{after}");
+    assert_eq!(after["tickets"][0]["standing"], "finished", "{after}");
+}
+
+#[test]
+fn stopped_cooks_follow_the_sous_and_one_that_cannot_keeps_its_record_and_tickets() {
+    let k = Kitchen::new();
+    let _mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    k.open();
+    for (name, backend) in [("eng", "claude"), ("lost", "claude"), ("sol", "codex")] {
+        k.call(&["hire", name, "--backend", backend]);
+        k.wait(|s| agent(s, name)["ready"] == true);
+    }
+    k.call(&["hold", "keep"]);
+    k.call(&["ticket", "lost", "still waiting"]);
+    let before = k.call(&["status", "--full"]);
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    k.call(&["lift-hold", "keep"]);
+    fs::remove_file(agent(&before, "lost")["transcript"].as_str().unwrap()).unwrap();
+    let answer = resume_only(&k, &[]);
+    assert_eq!(answer["code"], "resumed", "{answer}");
+    assert_eq!(answer["cooks"], json!(["eng", "lost", "sol"]));
+    // Three starts, one after another.
+    let after = k.wait_up_to(60, |s| {
+        let told = |r: &Value| {
+            r["text"]
+                .as_str()
+                .unwrap()
+                .contains("could not bring back cook lost")
+        };
+        agent(s, "eng")["ready"] == true
+            && agent(s, "sol")["ready"] == true
+            && s["reports"].as_array().unwrap().iter().any(told)
+    });
+    for name in ["eng", "sol"] {
+        assert_eq!(
+            agent(&after, name)["session"],
+            agent(&before, name)["session"]
+        );
+        assert_ne!(
+            agent(&after, name)["execution"],
+            agent(&before, name)["execution"]
+        );
+    }
+    for key in ["session", "execution", "transcript"] {
+        assert_eq!(
+            agent(&after, "lost")[key],
+            agent(&before, "lost")[key],
+            "{key}"
+        );
+    }
+    assert_eq!(after["tickets"][0]["standing"], "waiting", "{after}");
+    assert_eq!(after["tickets"][0]["status"], "queued", "{after}");
+    assert!(!k.instance().join("attempt.json").exists());
+}
+
+#[test]
+fn a_resume_only_from_an_agents_shell_uses_the_saved_login_and_none_of_that_shells() {
+    let c = Crashed::new();
+    let other = c.k.home.path().join("other-login");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("signed-in-as"), "someone@else.example").unwrap();
+    let answer = resume_only(
+        &c.k,
+        &[
+            ("CLAUDE_CONFIG_DIR", other.to_str().unwrap()),
+            ("ANTHROPIC_API_KEY", "a-key"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "a-token"),
+            ("PROFILE_SENTINEL", "from-the-shell"),
+        ],
+    );
+    assert_eq!(answer["code"], "resumed", "{answer}");
+    let after = c.assert_back("another shell");
+    let execution = agent(&after, "sous")["execution"].as_str().unwrap();
+    let env =
+        c.k.instance()
+            .join("agents")
+            .join(execution)
+            .join("launch-env.json");
+    let env: Value = serde_json::from_slice(&fs::read(env).unwrap()).unwrap();
+    for name in [
+        "CLAUDE_CONFIG_DIR",
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "PROFILE_SENTINEL",
+    ] {
+        assert_eq!(env[name], Value::Null, "{name}");
+    }
 }
 
 #[test]
@@ -7229,10 +8255,11 @@ fn ls_lists_this_builds_formats_and_commands_even_without_a_kitchen() {
         "hold",
         "lift-hold",
         "start-delivery",
+        "resume-only",
     ] {
         assert!(operations.contains(&json!(name)), "{name}: {operations:?}");
     }
-    for name in ["hook", "supervisor", "resume-only"] {
+    for name in ["hook", "supervisor"] {
         assert!(!operations.contains(&json!(name)), "{name}: {operations:?}");
     }
 }

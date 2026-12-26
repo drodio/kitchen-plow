@@ -6,18 +6,20 @@ use super::*;
 use crate::session::wait_for_exit;
 use std::{collections::BTreeSet, os::unix::net::UnixStream, time::Instant};
 
-/// Set for a supervisor that a plain open starts, which holds its own startup back as well.
-pub const ENV: &str = "KITCHEN_OPENING";
 /// The sous that was started and isn't saved yet, as state holding only it. Its hooks find it here,
 /// and so does the next supervisor if this one dies first.
 const FILE: &str = "opening.json";
 /// How long the sous has to check in, and a supervisor started for an open to be sent it.
-const WAIT: u64 = 30;
+pub(super) const WAIT: u64 = 30;
 
 pub(super) struct Opening {
     /// This open started the supervisor, whose startup work waits for the sous too.
     pub(super) fresh: bool,
-    since: Instant,
+    /// It is for `kitchen resume-only`, which starts no new sous.
+    pub(super) resumes: bool,
+    /// Since when that waits for a sous that outlived its supervisor.
+    pub(super) survivor: Option<Instant>,
+    pub(super) since: Instant,
     /// The state to go back to.
     before: Value,
     lead: Option<Agent>,
@@ -26,14 +28,16 @@ pub(super) struct Opening {
     /// The caller waits for the check-in, so one that doesn't come in time fails the open.
     wait: bool,
     waiting: Option<(UnixStream, Value)>,
-    committing: bool,
+    pub(super) committing: bool,
     /// Events taken in, removed once the state that includes them is saved.
-    taken: BTreeSet<PathBuf>,
+    pub(super) taken: BTreeSet<PathBuf>,
 }
 impl Opening {
     fn new(state: &State, fresh: bool) -> Result<Self> {
         Ok(Self {
             fresh,
+            resumes: false,
+            survivor: None,
             since: Instant::now(),
             before: serde_json::to_value(state)?,
             lead: None,
@@ -44,6 +48,13 @@ impl Opening {
             taken: BTreeSet::new(),
         })
     }
+    pub(super) fn for_resume(state: &State, fresh: bool) -> Result<Self> {
+        Ok(Self {
+            resumes: true,
+            wait: true,
+            ..Self::new(state, fresh)?
+        })
+    }
     /// Whether to take in the event at `path` now. Before the commit only the new sous's count; the
     /// commit takes in the rest, while the saved sous is back in its place.
     pub(super) fn takes(&self, path: &Path, event: &Value) -> bool {
@@ -52,7 +63,8 @@ impl Opening {
     }
     /// Whether to act on what `backend` says about `name` now. The rest is asked again later.
     pub(super) fn hears(&self, backend: Backend, name: Option<&str>) -> bool {
-        self.committing || (backend == Backend::Claude && name.is_none_or(|name| name == "sous"))
+        let sous = backend == Backend::Claude && name.is_none_or(|name| name == "sous");
+        self.committing || (sous && !self.resumes)
     }
     pub(super) fn took(&mut self, path: PathBuf) {
         self.taken.insert(path);
@@ -90,7 +102,7 @@ fn stop(agent: &Agent, host: &mut dyn Host) -> Result<()> {
 }
 /// Only looks at the kitchen, or at the screen of a sous waiting for an answer before it can start,
 /// or changes a hold, which has a file of its own: a stop never waits for an open.
-fn leaves_state_alone(request: &Request) -> bool {
+pub(super) fn leaves_state_alone(request: &Request) -> bool {
     matches!(
         request,
         Request::Wake
@@ -139,9 +151,25 @@ impl Supervisor {
             if opens {
                 self.clear_unfinished_open()?;
             }
+            // An open that finds the sous up starts nothing, so its cooks go on coming back.
+            let restarts = match request {
+                Request::Open { resume: true, .. } | Request::Close | Request::Suspend => true,
+                Request::Open { .. } => {
+                    let lead = self.state.agents.get("sous").cloned();
+                    !lead.is_some_and(|a| a.handle.alive(&mut *self.host))
+                }
+                _ => false,
+            };
+            if restarts {
+                self.drop_attempt()?;
+            }
             return Ok(());
         };
-        if leaves_state_alone(request) {
+        if opening.resumes {
+            return self.admit_resuming(request);
+        }
+        // A resume is told that this open is in its way.
+        if leaves_state_alone(request) || *request == Request::ResumeOnly {
             return Ok(());
         }
         let fresh = opening.fresh;
@@ -215,13 +243,14 @@ impl Supervisor {
     }
     /// Keeps the answer to an open whose caller waits for the check-in, and says whether it did.
     pub(super) fn answers_later(&mut self, stream: &UnixStream, result: &Value) -> Result<bool> {
-        let Some(opening) = self.opening.as_mut().filter(|o| o.wait) else {
+        let unheard = |o: &&mut Opening| o.wait && o.waiting.is_none();
+        let Some(opening) = self.opening.as_mut().filter(unheard) else {
             return Ok(false);
         };
         opening.waiting = Some((stream.try_clone()?, result.clone()));
         Ok(true)
     }
-    fn waiting(&mut self) -> Option<UnixStream> {
+    pub(super) fn waiting(&mut self) -> Option<UnixStream> {
         Some(self.opening.as_mut()?.waiting.take()?.0)
     }
     /// One step of waiting for the sous. Nothing else runs meanwhile: no ticket and no schedule.
@@ -229,6 +258,9 @@ impl Supervisor {
         let Some(opening) = &self.opening else {
             return Ok(());
         };
+        if opening.resumes {
+            return self.tick_resume();
+        }
         if opening.lead.is_none() {
             // Whoever started this supervisor never sent its open.
             self.closing = opening.since.elapsed() >= Duration::from_secs(WAIT);
@@ -309,10 +341,8 @@ impl Supervisor {
         }
         let taken = opening.taken.into_iter();
         for path in taken.chain([self.home.join(FILE)]) {
-            if let Err(e) = fs::remove_file(&path)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                eprintln!("removing {}: {e}", path.display());
+            if let Err(e) = remove(&path) {
+                eprintln!("{e:#}");
             }
         }
         if let Some((stream, result)) = opening.waiting {
@@ -329,36 +359,51 @@ impl Supervisor {
     }
     /// Stops the sous the open started and goes back to the state from before it. A supervisor
     /// started for the open then exits, since only its startup is left to save.
-    fn roll_back(&mut self) -> Result<()> {
+    pub(super) fn roll_back(&mut self) -> Result<()> {
         let Some(opening) = self.opening.take() else {
             return Ok(());
         };
         self.closing = opening.fresh;
         self.state = serde_json::from_value(opening.before)?;
+        if opening.resumes {
+            return match self.attempt.take() {
+                Some(attempt) => self.stop_attempt(attempt),
+                None => Ok(()),
+            };
+        }
         let Some(lead) = opening.lead else {
             return Ok(());
         };
         // Until its exit is confirmed the file stays, so the next open stops it first.
         stop(&lead, &mut *self.host)?;
         claude::retire(&self.home, &lead);
-        match fs::remove_file(self.home.join(FILE)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
-        }
+        remove(&self.home.join(FILE))
     }
     /// Ends an open the supervisor is stopped in the middle of.
     pub(super) fn cut_off_open(&mut self) {
-        if self.opening.as_ref().is_some_and(|o| o.lead.is_some()) {
+        let starting = |o: &Opening| o.lead.is_some() || self.attempt.is_some();
+        if self.opening.as_ref().is_some_and(starting) {
             let waiting = self.waiting();
             let stopped =
                 anyhow::anyhow!("kitchen's supervisor was stopped before the sous checked in");
             let error = self.undo_open(stopped);
             answer(waiting, &json!({"error": format!("{error:#}")}));
+        } else if let Err(e) = self.drop_attempt() {
+            eprintln!("{e:#}");
         }
     }
 }
+/// Removes a file that may be gone already.
+pub(super) fn remove(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("removing {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
 /// Answers an open whose caller waited. One that has gone away reads nothing.
-fn answer(stream: Option<UnixStream>, response: &Value) {
+pub(super) fn answer(stream: Option<UnixStream>, response: &Value) {
     if let Some(mut stream) = stream
         && let Ok(response) = protocol::stamp(response)
     {

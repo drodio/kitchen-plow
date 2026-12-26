@@ -14,7 +14,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -22,6 +22,7 @@ use std::{
 };
 
 pub mod opening;
+pub mod recovery;
 
 const CUTOVER_NOTICE_SENDER: &str = "kitchen-supervisor";
 
@@ -83,6 +84,10 @@ pub struct Supervisor {
     last_prune: Option<std::time::Instant>,
     /// A plain open in progress, while nothing is saved.
     opening: Option<opening::Opening>,
+    /// The process `kitchen resume-only` has started for an agent and not saved yet.
+    attempt: Option<recovery::Attempt>,
+    /// The cooks it still has to bring back, the one it is on first.
+    to_resume: VecDeque<String>,
 }
 /// How often a running supervisor moves finished work out of the saved state.
 const PRUNE_EVERY: Duration = Duration::from_secs(600);
@@ -203,6 +208,13 @@ fn public_agent(a: &Agent) -> Agent {
     }
     a
 }
+/// An agent's state for `status`, where a stopped cook in `returning` is on its way back.
+fn state_of(a: &Agent, alive: bool, returning: &VecDeque<String>) -> &'static str {
+    if returning.contains(&a.name) {
+        return "starting";
+    }
+    a.state(alive)
+}
 /// Whether a move chose the account its next launch uses.
 fn moved(a: &Agent) -> bool {
     a.moving || a.carry || *target(a) != a.account
@@ -269,6 +281,8 @@ impl Supervisor {
             runs: HashMap::new(),
             last_prune: None,
             opening: None,
+            attempt: None,
+            to_resume: VecDeque::new(),
             changes: Changes {
                 epoch: crate::state::short_id(),
                 ..Changes::default()
@@ -600,7 +614,7 @@ impl Supervisor {
                 ))
             } else {
                 // The relaunch checked the login just before it stopped the session.
-                (self.resume_checked(&r.name, None, r.checked.take())).map(drop)
+                (self.resume_checked(&r.name, None, r.checked.take(), false)).map(drop)
             };
             match resumed {
                 Ok(()) => return Ok(()),
@@ -1336,14 +1350,16 @@ impl Supervisor {
         self.lead_restored(restoring, checked).map(Some)
     }
     fn resume_agent(&mut self, name: &str, terminal: Option<u32>) -> Result<Value> {
-        self.resume_checked(name, terminal, None)
+        self.resume_checked(name, terminal, None, false)
     }
-    /// Resumes an agent whose login its caller may have `checked` just before.
+    /// Resumes an agent whose login its caller may have `checked` just before. With `only`, one
+    /// whose conversation can't be reopened is left as it is instead of started afresh.
     fn resume_checked(
         &mut self,
         name: &str,
         terminal: Option<u32>,
         checked: Option<claude::Checked>,
+        only: bool,
     ) -> Result<Value> {
         self.drain_events()?;
         let agent = &self.state.agents[name];
@@ -1394,6 +1410,9 @@ impl Supervisor {
         if let Err(error) = reopened {
             if saved.cutover.is_some() {
                 return Err(error.context("could not resume the sous's saved conversation"));
+            }
+            if only {
+                return Err(error);
             }
             return self.fresh_after_resume_failure(name, terminal, &format!("{error:#}"));
         }
@@ -1450,10 +1469,14 @@ impl Supervisor {
             a.busy = false;
             a.released = None;
         }
+        if only {
+            self.record_attempt(&old, &a.execution, a.permissions)?;
+        }
         a.handle = match terminal {
             Some(pid) => Handle::Terminal(platform::Process::capture(pid)?),
             None => Handle::Hosted(self.host.start(&launch)?),
         };
+        recovery::reached(&self.home, name, "started");
         if let Some(plan) = &mut a.cutover {
             // The new process has not checked in yet. Keep reporting the previous account and model
             // until Claude confirms it reopened the same conversation on the new launch.
@@ -1470,6 +1493,9 @@ impl Supervisor {
             }
         }
         self.save()?;
+        if only {
+            self.end_attempt()?;
+        }
         claude::retire(&self.home, &old);
         Ok(result)
     }
@@ -1550,7 +1576,8 @@ impl Supervisor {
             .agents
             .values()
             .map(|a| {
-                let state = a.state(a.handle.alive_in(living.as_ref(), &mut *self.host));
+                let alive = a.handle.alive_in(living.as_ref(), &mut *self.host);
+                let state = state_of(a, alive, &self.to_resume);
                 let own_sous = if a.name == "sous" { None } else { sous.clone() };
                 json!({"name": a.name, "role": a.role, "state": state, "busy": state == "busy", "sous": own_sous})
             })
@@ -1676,7 +1703,7 @@ impl Supervisor {
                         checked => checked,
                     };
                     let restoring = self.restoring_lead();
-                    let result = self.resume_checked("sous", *terminal_pid, lead);
+                    let result = self.resume_checked("sous", *terminal_pid, lead, false);
                     let mut result = self.lead_restored(restoring, result)?;
                     result["warnings"] = json!(warnings);
                     return self.opened(result);
@@ -1775,6 +1802,7 @@ impl Supervisor {
                     .as_ref()
                     .is_some_and(|p| p.phase != CutoverPhase::Failed);
                 if !lead_moving
+                    && !self.resumes_later(name)
                     && !matches!(a.handle, Handle::Starting)
                     && !a.handle.alive(&mut *self.host)
                 {
@@ -1918,7 +1946,7 @@ impl Supervisor {
                     let living = self.living();
                     let agents:Vec<_>=self.state.agents.values().map(|a| {
                         let alive=a.handle.alive_in(living.as_ref(), &mut *self.host);
-                        let mut row = json!({"name":a.name,"role":a.role,"backend":a.backend,"model":a.model,"effort":a.effort,"state":a.state(alive),"active":a.active.as_deref().map(crate::state::short),"queued":self.state.tickets.iter().filter(|t|t.cook==a.name && t.status=="queued").count(),"unread":self.state.reports.iter().filter(|r|r.cook==a.name && !r.acknowledged).count(),"ctx_percent":a.context.as_ref().and_then(|c|c.percent),"blocked":a.blocked,"ready":a.ready});
+                        let mut row = json!({"name":a.name,"role":a.role,"backend":a.backend,"model":a.model,"effort":a.effort,"state":state_of(a, alive, &self.to_resume),"active":a.active.as_deref().map(crate::state::short),"queued":self.state.tickets.iter().filter(|t|t.cook==a.name && t.status=="queued").count(),"unread":self.state.reports.iter().filter(|r|r.cook==a.name && !r.acknowledged).count(),"ctx_percent":a.context.as_ref().and_then(|c|c.percent),"blocked":a.blocked,"ready":a.ready});
                         let active = self.state.tickets.iter().find(|t| a.active.as_ref() == Some(&t.id));
                         if let Some(at) = active.and_then(|t| t.queued_at) {
                             row["active_seconds"] = json!(crate::pause::now().saturating_sub(at));
@@ -2077,7 +2105,7 @@ impl Supervisor {
                     a.handle.screen(&*self.host, *full)?
                 };
                 Ok(
-                    json!({"agent":a.name,"state":a.state(alive),"lines":screen.lines().collect::<Vec<_>>()}),
+                    json!({"agent":a.name,"state":state_of(a, alive, &self.to_resume),"lines":screen.lines().collect::<Vec<_>>()}),
                 )
             }
             Request::Transcript { name } => {
@@ -2178,6 +2206,7 @@ impl Supervisor {
             }
             Request::Hold { id } => hold::add(&self.home, id, Some(&self.state)),
             Request::LiftHold { id } => hold::lift(&self.home, id),
+            Request::ResumeOnly => self.resume_only(),
             Request::StartDelivery { attempt } => {
                 let answer = hold::release(&self.home, &mut self.state, attempt)?;
                 self.save()?;
@@ -2822,6 +2851,20 @@ impl Supervisor {
             }
         }
     }
+    /// The hook events not taken in yet, oldest first.
+    fn waiting_events(&self) -> Result<Vec<(PathBuf, Value)>> {
+        let mut events = Vec::new();
+        for entry in fs::read_dir(self.home.join("events"))? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|x| x == "json") {
+                let event = serde_json::from_slice(&fs::read(&path)?)?;
+                events.push((path, event));
+            }
+        }
+        // Files may be enumerated out of order. Hooks carry their submission order in the spool name.
+        events.sort_by(|(a, _), (b, _)| a.cmp(b));
+        Ok(events)
+    }
     fn drain_events(&mut self) -> Result<()> {
         let mut filled_context = false;
         for a in self.state.agents.values_mut() {
@@ -2851,20 +2894,11 @@ impl Supervisor {
             self.save()?;
         }
         // Events are durable until the state change has been saved.
-        let mut events = Vec::new();
-        for entry in fs::read_dir(self.home.join("events"))? {
-            let path = entry?.path();
-            if path.extension().is_some_and(|x| x == "json") {
-                let bytes = fs::read(&path)?;
-                let v: Value = serde_json::from_slice(&bytes)?;
-                if self.opening.as_ref().is_none_or(|o| o.takes(&path, &v)) {
-                    events.push((path, v));
-                }
+        for (path, e) in self.waiting_events()? {
+            let of_attempt = (self.attempt.as_ref()).is_some_and(|a| e["execution"] == a.execution);
+            if of_attempt || (self.opening.as_ref()).is_some_and(|o| !o.takes(&path, &e)) {
+                continue;
             }
-        }
-        // Files may be enumerated out of order. Hooks carry their submission order in the spool name.
-        events.sort_by(|(a, _), (b, _)| a.cmp(b));
-        for (path, e) in events {
             self.hook(
                 &e,
                 path.file_name()
@@ -2957,6 +2991,10 @@ impl Supervisor {
             let s = &self.state.schedules[index];
             let ended = ended(s, &self.state.tickets).map(|t| (t.id.clone(), t.status.clone()));
             if s.paused.is_some() || (ended.is_none() && now < s.next_run) {
+                continue;
+            }
+            // A run for a cook that is coming back waits for it, rather than being skipped.
+            if self.resumes_later(&s.to) {
                 continue;
             }
             let mut s = s.clone();
@@ -3095,6 +3133,7 @@ impl Supervisor {
     }
     fn tick(&mut self) -> Result<()> {
         self.drain_events()?;
+        self.resume_cooks()?;
         if self.last_prune.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
             self.last_prune = Some(std::time::Instant::now());
             // Housekeeping: a failed prune leaves the state whole and is tried again later.
@@ -3113,6 +3152,7 @@ impl Supervisor {
             .filter(|a| {
                 a.startup_deadline.is_some_and(|deadline| now >= deadline)
                     && a.blocked.is_none()
+                    && !self.resumes_later(&a.name)
                     && !self.awaits_relaunch(a)
             })
             .map(|a| a.name.clone())
@@ -3156,7 +3196,7 @@ impl Supervisor {
             let living = self.living();
             for name in &names {
                 let a = &self.state.agents[name];
-                if a.cutover.is_some() {
+                if a.cutover.is_some() || self.resumes_later(name) {
                     continue;
                 }
                 // A Claude cook's queued tickets wait for its next execution, one still posted to
@@ -3432,6 +3472,14 @@ impl Supervisor {
         }
         // Hooks may confirm a send or finish a turn while the supervisor is down.
         self.drain_events()?;
+        // One taken back by a supervisor that ended before it saved that never ran.
+        for a in self.state.agents.values_mut() {
+            let posted = self.state.tickets.iter().find(|t| t.is_posted_to(a));
+            if posted.is_some_and(|t| claude::withdrawn(&self.home, a, &t.delivery_key())) {
+                let back = requeue_unclaimed(&self.home, a, &mut self.state.tickets);
+                a.busy &= !back || a.prompt.is_some();
+            }
+        }
         // Only a send without a confirmed prompt has an uncertain outcome. A Claude ticket still
         // posted, or already claimed, stays for the agent's mod to settle. One with nothing in the
         // mailbox may have been sent by a build from before it, so like any other it is reported,
@@ -3481,9 +3529,18 @@ impl Supervisor {
         }
         self.save()
     }
-    /// Runs until the kitchen closes. With `opening`, a plain open started this supervisor, and
-    /// nothing is saved until that has succeeded.
-    pub fn run(mut self, lock: platform::KitchenLock, opening: bool) -> Result<()> {
+    fn install(&self) -> Result<()> {
+        claude::install(&self.home, &fs::canonicalize(std::env::current_exe()?)?)
+    }
+    /// Puts this build's files in the kitchen, and ends what an earlier supervisor was cut off in.
+    fn take_kitchen(&mut self) -> Result<()> {
+        self.install()?;
+        self.finish_attempt(false)?;
+        self.clear_unfinished_open()
+    }
+    /// Runs until the kitchen closes. When a command started this supervisor, nothing is saved
+    /// until that has succeeded.
+    pub fn run(mut self, lock: platform::KitchenLock, start: Start) -> Result<()> {
         platform::watch_termination()?;
         let endpoint = platform::Endpoint::bind(&self.home, lock)?;
         let kitchen = self
@@ -3492,12 +3549,16 @@ impl Supervisor {
             .context("kitchen home has no id")?
             .to_string_lossy()
             .into_owned();
-        claude::install(&self.home, &fs::canonicalize(std::env::current_exe()?)?)?;
-        self.clear_unfinished_open()?;
-        if opening {
-            self.await_open()?;
-        } else {
-            self.start_up()?;
+        match start {
+            Start::Usual => {
+                self.take_kitchen()?;
+                self.start_up()?;
+            }
+            Start::Open => {
+                self.take_kitchen()?;
+                self.await_open()?;
+            }
+            Start::ResumeOnly => self.await_resume()?,
         }
         while !self.closing && !platform::termination_requested() {
             match endpoint.listener.accept() {
@@ -3510,8 +3571,10 @@ impl Supervisor {
                         BufReader::new(&stream).read_line(&mut line)?;
                         let request = protocol::decode_request(&line, &kitchen)?;
                         let result = self.command(&request)?;
-                        waits = matches!(request, Request::Open { resume: false, .. })
-                            && self.answers_later(&stream, &result)?;
+                        waits = matches!(
+                            request,
+                            Request::Open { resume: false, .. } | Request::ResumeOnly
+                        ) && self.answers_later(&stream, &result)?;
                         Ok(result)
                     })();
                     let response = match result {
@@ -3621,14 +3684,41 @@ pub fn host_for(home: &Path, state: &State) -> Result<Box<dyn Host>> {
 pub fn host(home: &Path) -> Result<Box<dyn Host>> {
     host_for(home, &load(home)?)
 }
-/// Runs kitchen `home`'s supervisor, for a plain open with `opening`.
-pub fn run(home: &Path, opening: bool) -> Result<()> {
+/// What a supervisor was started for.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Start {
+    Usual,
+    /// A plain open, which holds its startup back until its sous has checked in.
+    Open,
+    /// `kitchen resume-only`, which does none of it until the saved sous is back.
+    ResumeOnly,
+}
+impl Start {
+    /// Names it to the supervisor.
+    pub const ENV: &str = "KITCHEN_OPENING";
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            Self::Usual => None,
+            Self::Open => Some("open"),
+            Self::ResumeOnly => Some("resume-only"),
+        }
+    }
+    pub fn named(name: Option<std::ffi::OsString>) -> Self {
+        match name {
+            None => Self::Usual,
+            Some(name) if name == "resume-only" => Self::ResumeOnly,
+            Some(_) => Self::Open,
+        }
+    }
+}
+/// Runs kitchen `home`'s supervisor.
+pub fn run(home: &Path, start: Start) -> Result<()> {
     #[cfg(feature = "test-host")]
     if let Ok(reply) = std::env::var("KITCHEN_TEST_SUPERVISOR_REPLY") {
         return stand_in(home, &reply);
     }
     let lock = lifecycle_lock(home)?;
-    Supervisor::new(home.to_owned(), host(home)?)?.run(lock, opening)
+    Supervisor::new(home.to_owned(), host(home)?)?.run(lock, start)
 }
 
 /// Closes kitchen `home`, whose supervisor isn't running, in this process: the close a supervisor

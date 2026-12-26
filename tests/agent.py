@@ -25,6 +25,13 @@ if sys.argv[1:3] == ['auth', 'status']:
     print(json.dumps(status, indent=2))
     sys.exit(0 if status['loggedIn'] else 1)
 
+# A resumed Claude can run as a copy of itself, with the process it was started as waiting for it.
+if '--resume' in sys.argv and (Path(os.environ['KITCHEN_HOME']) / 'copies-itself').exists():
+    copy = os.fork()
+    if copy:
+        os.waitpid(copy, 0)
+        os._exit(0)
+
 home = Path(os.environ['KITCHEN_INSTANCE'])
 # The fixture owns these processes even if its supervisor dies before teardown.
 fixture = Path(os.environ['KITCHEN_HOME'])
@@ -46,8 +53,23 @@ name = os.environ['KITCHEN_AGENT']
 if name == 'sous' and (fixture / 'exit-start').exists():
     sys.exit(1)
 root = home / 'agents' / execution
+# Renamed into place, so a test never reads it half written.
+(root / 'pid.new').write_text(str(os.getpid()))
+(root / 'pid.new').rename(root / f'{name}-pid')
+# A test looks for this file: no agent may ever have two processes.
+for other in home.glob(f'agents/*/{name}-pid'):
+    try:
+        pid = int(other.read_text())
+        if pid != os.getpid():
+            os.kill(pid, 0)
+            (fixture / f'two-{name}').touch()
+    except (ValueError, ProcessLookupError):
+        pass
 if name == 'sous':
-    (root / 'sous-pid').write_text(str(os.getpid()))
+    if "--resume" in sys.argv and (fixture / 'other-session').exists():
+        session = str(uuid.uuid4())
+    if (fixture / 'exit-after').exists():
+        threading.Timer(float((fixture / 'exit-after').read_text()), os._exit, [1]).start()
 if sys.argv[1:2] == ['resume']:
     # A real Codex UI takes a moment to start before it opens its thread.
     time.sleep(0.3)
@@ -65,8 +87,14 @@ if sys.argv[1:2] == ['resume']:
 import signal
 def stop(*_):
     # A test can make this agent take a moment to exit, as Claude does.
-    if (home / 'slow-exit').exists():
-        time.sleep(float((home / 'slow-exit').read_text() or 1))
+    slow = home / 'slow-exit'
+    if slow.exists():
+        wait = slow.read_text()
+        if wait == 'until removed':
+            while slow.exists():
+                time.sleep(0.05)
+        else:
+            time.sleep(float(wait or 1))
         (root / 'exited').touch()
     sys.exit(0)
 signal.signal(signal.SIGTERM, stop)
@@ -86,8 +114,9 @@ def hook(event, **fields):
 transcript = root / 'saved-transcript.jsonl'
 transcript.touch()
 hook('SessionStart', transcript_path=str(transcript))
-# A test can hold the check-in, as Claude's first-run screens do, until it removes this file.
-while (fixture / 'first-run').exists():
+# A test can hold the check-in, as Claude's first-run screens do, until it removes this file; the
+# second is for one agent.
+while (fixture / 'first-run').exists() or (fixture / f'first-run-{name}').exists():
     time.sleep(0.05)
 (mailbox / 'ready').write_text('test')
 def deliveries():
