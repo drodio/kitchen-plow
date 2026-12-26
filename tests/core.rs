@@ -2703,6 +2703,16 @@ fn a_plain_open_leaves_the_cooks_that_are_coming_back_alone() {
 }
 
 #[test]
+fn a_close_stops_the_cook_that_is_coming_back() {
+    let mut pids = Vec::new();
+    while_the_cook_comes_back(|c| {
+        pids = running(&c.k, "worker");
+        c.k.call(&["close"]);
+    });
+    wait_until_gone(&pids);
+}
+
+#[test]
 fn a_suspend_stops_the_cook_that_is_coming_back() {
     let mut pids = Vec::new();
     let c = while_the_cook_comes_back(|c| {

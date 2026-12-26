@@ -143,14 +143,14 @@ is held, which leaves the hold and delivers nothing later either; or `unknown_at
 sous comes back on its saved conversation, or the saved kitchen stays exactly as it was. Its new process is saved only
 once it has checked in, within 60 seconds, on that conversation. If it exits, takes longer or opens another one, Kitchen stops it. The
 answer is JSON with a `code`, a `text` for people and, once the sous is back, an `attempt`. No ticket, report or
-scheduled run goes out until `kitchen start-delivery ATTEMPT`.
+scheduled run goes out until `kitchen start-delivery ATTEMPT`. A run due for a cook that is still coming back waits for it.
 
 | `code` | Meaning |
 |---|---|
 | `resumed`, `already_running` | The sous is back, or never stopped. `cooks` lists the stopped cooks that now follow, one at a time. |
-| `starting` | Another call is bringing it back; `attempt` names that one. Ask again to learn how it went. |
+| `starting` | The sous is starting already. If another call is bringing it back, `attempt` names that one. Ask again to learn how it went. |
 | `busy` | A `kitchen open`, or something that gives no answer, is using the kitchen. |
-| `stopped`, `suspended`, `closed` | A `kitchen hold` is in place, or the kitchen was suspended or closed meanwhile. A suspended kitchen itself can be resumed. |
+| `stopped`, `suspended`, `closed` | A `kitchen hold` is in place (cooks still to follow wait until it is lifted), or the kitchen was suspended or closed meanwhile. A suspended kitchen itself can be resumed. |
 | `nothing_saved` | There is no saved sous. |
 | `folder_missing`, `runtime_missing` | Its folder can't be opened, or Claude Code isn't found. |
 | `conversation_missing`, `conversation_unreadable` | The saved conversation isn't there, can't be read, or Claude opened another one. |
@@ -161,7 +161,8 @@ scheduled run goes out until `kitchen start-delivery ATTEMPT`.
 | `still_exiting` | A process Kitchen started can't be confirmed gone yet. Nothing else starts until it is. |
 
 - Any other failure is an ordinary error, and also leaves the saved kitchen as it was.
-- A cook that can't come back keeps its record and tickets, and the sous gets a report saying why.
+- A cook that can't come back keeps its record and tickets, and the sous gets a report saying why. Another
+  `resume-only` tries it again; `kitchen open --resume` starts the cooks its own way instead.
 - If the supervisor dies partway, run it again: it goes on with the sous that is starting, or stops it first. Any other
   start stops it first too, so there are never two.
 - The supervisor it starts gets only a few of your shell's variables, such as `PATH` and `HOME`. Each agent's login comes from

@@ -3671,7 +3671,6 @@ pub fn close_stopped(home: &Path) -> Result<Value> {
         bail!("kitchen {} was already closed", home.display());
     }
     let mut supervisor = Supervisor::new(home.to_owned(), host(home)?)?;
-    supervisor.finish_attempt(false)?;
     supervisor.clear_unfinished_open()?;
     let response = supervisor.command(&Request::Close)?;
     protocol::stamp(&response)
