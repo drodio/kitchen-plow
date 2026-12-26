@@ -605,7 +605,11 @@ impl Supervisor {
             }
             None => ("already_running", uuid::Uuid::new_v4().to_string(), None),
         };
-        let lead = &self.state.agents["sous"];
+        let lead = self.state.agents["sous"].clone();
+        if old.is_none() && self.restart_waits(&lead) {
+            // The end of the turn it was waiting for was among the events.
+            return Err(unfinished(&lead));
+        }
         if !lead.ready || !lead.handle.alive(&mut *self.host) {
             let text = "The sous was ready, but has stopped since.";
             return Err(refuse("start_timed_out", text));

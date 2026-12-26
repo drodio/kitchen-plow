@@ -3017,20 +3017,37 @@ fn resume_only_says_starting_while_kitchen_restarts_the_sous_itself() {
 }
 
 #[test]
-fn a_running_sous_whose_restart_was_cut_off_is_not_taken_back() {
-    let k = Kitchen::new();
-    k.open();
-    let before = k.call(&["status", "--full"]);
-    kill_hard(before["supervisor_pid"].as_i64().unwrap());
-    let path = k.instance().join("state.json");
-    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    state["agents"]["sous"]["restarting"] = json!(true);
-    let state = state.to_string();
-    fs::write(&path, &state).unwrap();
-    let answer = resume_only(&k, &[]);
-    assert_eq!(answer["code"], "still_exiting", "{answer}");
-    assert!(fs::read_to_string(&path).unwrap() == state);
-    assert_eq!(running(&k, "sous").len(), 1);
+fn a_running_sous_whose_restart_or_move_was_cut_off_is_not_taken_back() {
+    for (key, code, turn_ended) in [
+        ("restarting", "still_exiting", false),
+        ("moving", "binding_unknown", false),
+        // The end of its turn, which the move was waiting for, is still to be read.
+        ("moving", "binding_unknown", true),
+    ] {
+        let k = Kitchen::new();
+        k.open();
+        let before = k.call(&["status", "--full"]);
+        kill_hard(before["supervisor_pid"].as_i64().unwrap());
+        let path = k.instance().join("state.json");
+        let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let sous = &mut state["agents"]["sous"];
+        sous[key] = json!(true);
+        let event = k.instance().join("events/1-waiting.json");
+        if turn_ended {
+            (sous["busy"], sous["prompt"]) = (json!(true), json!("p"));
+            let stop = json!({"owned": true, "recorded_at": 1, "execution": sous["execution"],
+                "payload": {"hook_event_name": "Stop", "session_id": sous["session"],
+                    "prompt_id": "p", "last_assistant_message": "done"}});
+            fs::write(&event, stop.to_string()).unwrap();
+        }
+        let state = state.to_string();
+        fs::write(&path, &state).unwrap();
+        let answer = resume_only(&k, &[]);
+        assert_eq!(answer["code"], code, "{key}: {answer}");
+        assert_eq!(event.exists(), turn_ended, "{key}");
+        assert!(fs::read_to_string(&path).unwrap() == state, "{key}");
+        assert_eq!(running(&k, "sous").len(), 1, "{key}");
+    }
 }
 
 #[test]

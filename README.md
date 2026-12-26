@@ -159,7 +159,7 @@ cook that is still coming back wait for it.
 | `version_unsupported` | The saved kitchen, or its running supervisor, is from another build that this one can't work with. |
 | `survivor_unknown` | A Claude of this kitchen still runs, and Kitchen can't match it to a saved agent. |
 | `start_timed_out` | Claude exited, or didn't check in in time. |
-| `still_exiting` | A process Kitchen started can't be confirmed gone yet. Nothing else starts until it is. |
+| `still_exiting` | A process Kitchen started can't be confirmed gone yet. Nothing else starts until it is. If Kitchen was restarting the sous when its supervisor died, `text` says that `kitchen open --resume` finishes it. |
 
 - Any other failure is an ordinary error, and also leaves the saved kitchen as it was.
 - A cook that can't come back keeps its record and tickets, and the sous gets a report saying why. Another
