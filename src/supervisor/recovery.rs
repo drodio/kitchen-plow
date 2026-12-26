@@ -70,8 +70,15 @@ pub fn coded(code: &str, text: impl Into<String>) -> Value {
 fn refuse(code: &'static str, text: impl Into<String>) -> anyhow::Error {
     Refusal::error(code, text.into())
 }
-/// Why agent `a` can't come back while a change of its account or model is under way.
+/// Why agent `a` can't come back while a change of its account or model, or a restart, is under way.
 fn unfinished(a: &Agent) -> anyhow::Error {
+    if a.cutover.is_none() && !moved(a) {
+        let text = format!(
+            "Kitchen was restarting {}, and its old Claude is still running. kitchen open --resume finishes the restart.",
+            a.name
+        );
+        return refuse("still_exiting", text);
+    }
     let (name, what) = (
         &a.name,
         a.cutover.as_ref().map_or("account", |c| c.changes()),
@@ -251,6 +258,12 @@ impl Supervisor {
             }
         }
     }
+    /// Whether the next tick restarts the sous, so the process it has now is not to stay.
+    fn restart_waits(&mut self, lead: &Agent) -> bool {
+        // A move of one that has exited waits for an open --resume instead.
+        let changes = lead.cutover.is_some() || lead.moving && lead.handle.alive(&mut *self.host);
+        lead.restarting || changes && self.awaits_relaunch(lead)
+    }
     fn resuming(&self) -> Value {
         let mut said = coded(
             "starting",
@@ -265,10 +278,8 @@ impl Supervisor {
             return Ok(None);
         };
         // While kitchen restarts it, what runs may be the old process, on its way out.
-        let restarting = lead.restarting
-            || self.relaunch.as_ref().is_some_and(|r| r.name == "sous")
-            || lead.cutover.is_some() && self.awaits_relaunch(&lead);
-        if restarting {
+        let relaunching = self.relaunch.as_ref().is_some_and(|r| r.name == "sous");
+        if relaunching || self.restart_waits(&lead) {
             let mut said = coded("starting", "Kitchen is restarting the sous.");
             said["attempt"] = Value::Null;
             return Ok(Some(said));
@@ -339,7 +350,7 @@ impl Supervisor {
             return Ok(());
         }
         let survives = lead.handle.alive(&mut *self.host);
-        if survives && lead.cutover.is_some() && self.awaits_relaunch(&lead) {
+        if survives && self.restart_waits(&lead) {
             return Err(unfinished(&lead));
         }
         if !survives {

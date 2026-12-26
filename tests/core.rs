@@ -2968,37 +2968,69 @@ fn a_copy_that_a_starting_sous_leaves_as_it_is_stopped_is_stopped_too() {
 
 #[test]
 fn resume_only_says_starting_while_kitchen_restarts_the_sous_itself() {
+    for (command, what) in [
+        (&["lead-model", "opus"][..], "model"),
+        (&["move", "--account", "work", "--", "sous"], "account"),
+    ] {
+        let k = Kitchen::new();
+        let work = json!({"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"]});
+        write_global(&k, json!({"accounts": {"work": work}}).to_string());
+        k.open();
+        let before = k.call(&["status", "--full"]);
+        let sous = agent(&before, "sous");
+        fs::write(sous["transcript"].as_str().unwrap(), "{}\n").unwrap();
+        // Under a second supervisor it isn't that one's child, and takes a stop as a request.
+        kill_hard(before["supervisor_pid"].as_i64().unwrap());
+        let back = resume_only(&k, &[]);
+        assert_eq!(back["code"], "already_running", "{back}");
+        k.call(&["start-delivery", back["attempt"].as_str().unwrap()]);
+        let slow = k.instance().join("slow-exit");
+        fs::write(&slow, "until removed").unwrap();
+        k.call(command);
+        let status = k.wait(|s| {
+            let sous = agent(s, "sous");
+            sous["cutover"]["phase"] == "stopping" || sous["restarting"] == true
+        });
+        let answer = resume_only(&k, &[]);
+        assert_eq!(answer["code"], "starting", "{what}: {answer}");
+        assert_eq!(answer["attempt"], Value::Null, "{what}: {answer}");
+        // Its supervisor dies too: the old process doesn't count as the sous being back.
+        kill_hard(status["supervisor_pid"].as_i64().unwrap());
+        let state = fs::read(k.instance().join("state.json")).unwrap();
+        let answer = resume_only(&k, &[]);
+        assert_eq!(answer["code"], "binding_unknown", "{what}: {answer}");
+        let says = format!("change of {what} wasn't finished");
+        assert!(answer["text"].as_str().unwrap().contains(&says), "{answer}");
+        assert!(fs::read(k.instance().join("state.json")).unwrap() == state);
+        k.wait_for_supervisor_exit();
+        k.call(&["open", "--resume", "--detach"]);
+        fs::remove_file(slow).unwrap();
+        let after = k.wait_up_to(30, |s| {
+            let now = agent(s, "sous");
+            now["ready"] == true && now["execution"] != sous["execution"]
+        });
+        let expected = [("model", "opus"), ("account", "work")];
+        let expected = expected.iter().find(|(key, _)| *key == what).unwrap().1;
+        assert_eq!(agent(&after, "sous")[what], expected);
+        assert_eq!(resume_only(&k, &[])["code"], "already_running");
+    }
+}
+
+#[test]
+fn a_running_sous_whose_restart_was_cut_off_is_not_taken_back() {
     let k = Kitchen::new();
     k.open();
     let before = k.call(&["status", "--full"]);
-    // Under a second supervisor it isn't that one's child, and takes a stop as a request.
     kill_hard(before["supervisor_pid"].as_i64().unwrap());
-    let back = resume_only(&k, &[]);
-    assert_eq!(back["code"], "already_running", "{back}");
-    k.call(&["start-delivery", back["attempt"].as_str().unwrap()]);
-    let slow = k.instance().join("slow-exit");
-    fs::write(&slow, "until removed").unwrap();
-    k.call(&["lead-model", "opus"]);
-    k.wait(|s| agent(s, "sous")["cutover"]["phase"] == "stopping");
+    let path = k.instance().join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["agents"]["sous"]["restarting"] = json!(true);
+    let state = state.to_string();
+    fs::write(&path, &state).unwrap();
     let answer = resume_only(&k, &[]);
-    assert_eq!(answer["code"], "starting", "{answer}");
-    assert_eq!(answer["attempt"], Value::Null, "{answer}");
-    // Its supervisor dies too: the old process doesn't count as the sous being back.
-    let status = k.call(&["status", "--full"]);
-    kill_hard(status["supervisor_pid"].as_i64().unwrap());
-    let state = fs::read(k.instance().join("state.json")).unwrap();
-    let answer = resume_only(&k, &[]);
-    assert_eq!(answer["code"], "binding_unknown", "{answer}");
-    let text = answer["text"].as_str().unwrap();
-    assert!(text.contains("change of model wasn't finished"), "{answer}");
-    assert!(fs::read(k.instance().join("state.json")).unwrap() == state);
-    k.wait_for_supervisor_exit();
-    k.call(&["open", "--resume", "--detach"]);
-    fs::remove_file(slow).unwrap();
-    k.wait_up_to(30, |s| {
-        agent(s, "sous")["model"] == "opus" && agent(s, "sous")["ready"] == true
-    });
-    assert_eq!(resume_only(&k, &[])["code"], "already_running");
+    assert_eq!(answer["code"], "still_exiting", "{answer}");
+    assert!(fs::read_to_string(&path).unwrap() == state);
+    assert_eq!(running(&k, "sous").len(), 1);
 }
 
 #[test]

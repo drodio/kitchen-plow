@@ -155,7 +155,7 @@ cook that is still coming back wait for it.
 | `nothing_saved` | There is no saved sous. |
 | `folder_missing`, `runtime_missing` | Its folder can't be opened, or Claude Code isn't found. |
 | `conversation_missing`, `conversation_unreadable` | The saved conversation isn't there, can't be read, or Claude opened another one. |
-| `not_signed_in`, `binding_mismatch`, `binding_unknown` | Its login is signed out, is someone else's now, or can't be compared with the one it ran on. |
+| `not_signed_in`, `binding_mismatch`, `binding_unknown` | Its login is signed out, is someone else's now, or can't be compared with the one it ran on. Or a change of its account or model wasn't finished. |
 | `version_unsupported` | The saved kitchen, or its running supervisor, is from another build that this one can't work with. |
 | `survivor_unknown` | A Claude of this kitchen still runs, and Kitchen can't match it to a saved agent. |
 | `start_timed_out` | Claude exited, or didn't check in in time. |
