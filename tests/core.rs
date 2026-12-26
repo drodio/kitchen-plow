@@ -2036,30 +2036,34 @@ fn a_kitchen_reopens_while_codex_refuses_its_sous() {
 }
 
 #[test]
-fn a_request_codex_never_answers_does_not_hold_the_sous_up_for_good() {
+fn a_turn_codex_never_answers_does_not_hold_the_sous_up_for_good() {
     let k = Kitchen::new();
     let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
     let mut open = k.command();
-    open.env("KITCHEN_TEST_CODEX_UNANSWERED_MS", "12000").args([
+    open.env("KITCHEN_TEST_CODEX_UNANSWERED_MS", "3000").args([
         "open",
         "--backend",
         "codex",
         "--detach",
     ]);
     assert!(open.output().unwrap().status.success());
-    k.wait(|s| leads_on(s, "codex"));
+    let lead = agent(&k.wait(|s| leads_on(s, "codex")), "sous").clone();
     k.call(&["hire", "coder", "--backend", "codex"]);
     k.wait(|s| agent(s, "coder")["ready"] == true);
     mock.ignore("NEVER_ANSWERED");
+    // A cook's holds up nothing of the sous's.
     k.call(&["ticket", "coder", "NEVER_ANSWERED"]);
-    thread::sleep(Duration::from_secs(1));
+    let first = k.call(&["ticket", "sous", "FIRST"])["ticket"].clone();
+    k.wait_up_to(20, |s| ticket_status(s, &first) == "completed");
+    // The sous's own does, until kitchen connects anew.
+    k.call(&["ticket", "sous", "NEVER_ANSWERED"]);
     let waits = k.call(&["ticket", "sous", "WAITS"])["ticket"].clone();
-    // The sous's own messages wait too, and status says so.
-    let s = k.wait_up_to(15, |s| agent(s, "sous")["blocked"]["id"] == "codex-refuses");
+    let s = k.wait_up_to(20, |s| agent(s, "sous")["blocked"]["id"] == "codex-refuses");
     assert_eq!(ticket_status(&s, &waits), "queued");
-    k.wait_up_to(30, |s| {
+    k.wait_up_to(20, |s| {
         ticket_status(s, &waits) == "completed" && agent(s, "sous")["blocked"].is_null()
     });
+    assert_eq!(turns_with(&mock, &lead["session"], "NEVER_ANSWERED"), 1);
 }
 
 #[test]

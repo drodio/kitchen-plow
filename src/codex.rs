@@ -30,7 +30,7 @@ pub fn refused(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Refusal>().is_some()
 }
 
-/// How long a request that timed out may stay unanswered before kitchen connects anew.
+/// How long a turn of the sous's may stay unanswered before kitchen connects anew.
 fn unanswered() -> Duration {
     #[cfg(feature = "test-host")]
     if let Some(wait) = std::env::var("KITCHEN_TEST_CODEX_UNANSWERED_MS")
@@ -46,7 +46,7 @@ pub struct Client {
     home: PathBuf,
     socket: platform::CodexSocket,
     sequence: u64,
-    /// A request that timed out and is still unanswered. Codex may carry it out yet.
+    /// A turn of the sous's that timed out and is still unanswered. Codex may start it yet.
     owed: Option<(u64, Instant)>,
     events: VecDeque<Value>,
     /// The cooks hired with a tier shorthand whose threads are on the tier's newest model, as
@@ -133,7 +133,6 @@ impl Client {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 if Instant::now() >= deadline {
-                    self.owed = Some((id, Instant::now()));
                     bail!("Codex {method} timed out; outcome is unknown");
                 }
                 let Some(value) = self.receive()? else {
@@ -188,7 +187,7 @@ impl Client {
                 .owed
                 .is_some_and(|(_, since)| since.elapsed() >= unanswered())
         {
-            bail!("a request was never answered");
+            bail!("a turn was never answered");
         }
         Ok(event)
     }
@@ -285,7 +284,11 @@ impl Client {
         for (key, value) in turn_access(agent.permissions, writable, agent.name == "sous") {
             params[key] = value;
         }
-        let response = self.request("turn/start", params)?;
+        let response = self.request("turn/start", params);
+        if agent.name == "sous" && response.as_ref().is_err_and(|e| !refused(e)) {
+            self.owed = Some((self.sequence, Instant::now()));
+        }
+        let response = response?;
         Ok(response["turn"]["id"]
             .as_str()
             .context("Codex returned no turn id")?
@@ -708,12 +711,11 @@ impl Runtime {
         }
         Ok(())
     }
-    /// Whether an agent's Codex is connected and has answered everything asked of it.
-    pub fn answers(&mut self, agent: &Agent) -> bool {
-        let client = self.existing(agent).ok().and_then(|r| r.client.as_ref());
-        client.is_some_and(|c| c.owed.is_none())
+    /// Whether an agent's Codex can be asked for anything now.
+    pub fn connected(&mut self, agent: &Agent) -> bool {
+        self.existing(agent).is_ok_and(|r| r.client.is_some())
     }
-    /// Whether a request to an agent's Codex timed out and is still unanswered.
+    /// Whether a turn of the sous's timed out and is still unanswered.
     pub fn owes(&mut self, agent: &Agent) -> bool {
         let client = self.existing(agent).ok().and_then(|r| r.client.as_ref());
         client.is_some_and(|c| c.owed.is_some())
@@ -1001,7 +1003,11 @@ impl AccountRuntime {
         self.last_connect = Some(started);
         let client = Client::connect(&self.directory, self.named);
         // The supervisor does nothing else meanwhile, so a Codex that hangs is asked less often.
-        self.reconnect_after = RECONNECT.max(started.elapsed() * 6);
+        self.reconnect_after = if client.is_err() && started.elapsed() >= Duration::from_secs(10) {
+            Duration::from_secs(60)
+        } else {
+            RECONNECT
+        };
         self.client = Some(client?);
         self.reconcile(home, state)
     }

@@ -47,8 +47,10 @@ struct Trouble {
 /// A message Codex refused.
 struct Refused {
     id: String,
-    /// Codex has taken another since, so it is this one it won't have.
+    /// Codex has taken another since, so it may be this one it won't have.
     took_another: bool,
+    /// It was refused once more after that.
+    again: bool,
 }
 impl Mail {
     fn waits(&self) -> bool {
@@ -78,15 +80,16 @@ impl Mail {
     /// Codex refused message `id`. True if it takes others, so there is no use in going on with it.
     fn turned_down(&mut self, id: &str, error: &anyhow::Error) -> bool {
         match self.refused.iter().position(|r| r.id == id) {
-            Some(i) if self.refused[i].took_another => {
+            Some(i) if self.refused[i].again => {
                 eprintln!("handing the sous a message: {error:#}");
                 self.refused.remove(i);
                 return true;
             }
-            Some(_) => {}
+            Some(i) => self.refused[i].again = self.refused[i].took_another,
             None => self.refused.push(Refused {
                 id: id.into(),
                 took_another: false,
+                again: false,
             }),
         }
         // The second offer of a round is no failure of its own.
@@ -164,10 +167,10 @@ impl Supervisor {
             return None;
         };
         if self.codex.owes(sous) {
-            mail.trouble("Codex hasn't answered an earlier request.".into());
+            mail.trouble("Codex hasn't answered yet.".into());
             return None;
         }
-        if mail.waits() || !self.codex.answers(sous) {
+        if mail.waits() || !self.codex.connected(sous) {
             return None;
         }
         let refused = |id: &str| mail.refused.iter().find(|r| r.id == id);

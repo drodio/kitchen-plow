@@ -421,9 +421,8 @@ impl Supervisor {
         self.keep_own_login(&new);
         self.lead.mail = codex_mail::Mail::default();
         // What an earlier move or restart still had to say was for the sous before this one.
-        (self.state.tickets).retain(|t| {
-            !(t.cook == "sous" && t.status == "queued" && t.sent().is_none() && is_continuation(t))
-        });
+        (self.state.tickets)
+            .retain(|t| !(t.cook == "sous" && t.status == "queued" && is_continuation(t)));
         let archived = if old.backend == Backend::Codex {
             self.codex.archive(&self.home, &self.state, &old)
         } else {
