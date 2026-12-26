@@ -85,7 +85,19 @@ if sys.argv[1:2] == ['resume']:
         time.sleep(1)
 
 import signal
+def leave_a_late_copy():
+    # Claude can start its copy just as it is stopped, and that copy can outlast a request to stop.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    copy = os.fork()
+    if copy:
+        (root / f'{name}-pid').write_text(str(copy))
+        return
+    while fixture.is_dir():
+        time.sleep(0.05)
+    os._exit(0)
 def stop(*_):
+    if (fixture / 'copies-late').exists():
+        leave_a_late_copy()
     # A test can make this agent take a moment to exit, as Claude does.
     slow = home / 'slow-exit'
     if slow.exists():

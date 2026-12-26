@@ -2209,7 +2209,9 @@ struct Crashed {
 }
 impl Crashed {
     fn new() -> Self {
-        let k = Kitchen::new();
+        Self::of(Kitchen::new())
+    }
+    fn of(k: Kitchen) -> Self {
         k.open();
         k.call(&["hire", "worker"]);
         k.wait(|s| agent(s, "worker")["ready"] == true);
@@ -2727,6 +2729,20 @@ fn a_resume_only_that_cannot_start_the_sous_says_why_and_changes_nothing() {
         fs::write(home.join("state.json"), &c.state).unwrap();
         refused(&c, code, &[]);
     }
+    for (changes_model, says) in [
+        (true, "change of model wasn't finished"),
+        (false, "change of account wasn't finished"),
+    ] {
+        let mut state = saved.clone();
+        state["agents"]["sous"]["cutover"] = json!({"account": null, "model": "opus",
+            "changes_model": changes_model, "phase": "failed", "interrupted": false});
+        c.state = state.to_string().into_bytes();
+        fs::write(home.join("state.json"), &c.state).unwrap();
+        let answer = resume_only(&c.k, &[]);
+        assert_eq!(answer["code"], "binding_unknown", "{answer}");
+        assert!(answer["text"].as_str().unwrap().contains(says), "{answer}");
+        c.assert_still_saved(says);
+    }
     c.state = serde_json::to_vec(&saved).unwrap();
     fs::write(home.join("state.json"), &c.state).unwrap();
     assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
@@ -2924,7 +2940,11 @@ fn a_starting_sous_that_runs_as_a_copy_of_itself_is_stopped_with_it() {
     assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
     c.assert_back("as a copy");
 
-    let c = Crashed::new();
+    // ps escapes such a name, and tests run without a locale, as a program started from the Dock.
+    let base = tempfile::tempdir().unwrap();
+    let base = base.path().join("Zoë 🧑‍🍳");
+    fs::create_dir(&base).unwrap();
+    let c = Crashed::of(Kitchen::new_in(&base));
     let copies = c.k.home.path().join("copies-itself");
     fs::write(&copies, "").unwrap();
     c.cut_off("sous recorded");
@@ -2939,6 +2959,107 @@ fn a_starting_sous_that_runs_as_a_copy_of_itself_is_stopped_with_it() {
     );
     fs::remove_file(slow).unwrap();
     c.assert_back("after a copy");
+}
+
+#[test]
+fn a_copy_that_a_starting_sous_leaves_as_it_is_stopped_is_stopped_too() {
+    let c = Crashed::new();
+    let fixture = |name: &str| c.k.home.path().join(name);
+    fs::write(fixture("copies-itself"), "").unwrap();
+    fs::write(fixture("copies-late"), "").unwrap();
+    fs::write(fixture("first-run"), "").unwrap();
+    c.cut_off("sous recorded");
+    c.wait_for_sous_that_is_up();
+    let first = running(&c.k, "sous");
+    c.k.call(&["hold", "a-stop"]);
+    // The hold refuses the resume, which stops the sous that was starting.
+    assert_eq!(resume_only(&c.k, &[])["code"], "stopped");
+    wait_until_gone(&first);
+    c.assert_still_saved("a late copy");
+}
+
+#[test]
+fn resume_only_says_starting_while_kitchen_restarts_the_sous_itself() {
+    for (command, what) in [
+        (&["lead-model", "opus"][..], "model"),
+        (&["move", "--account", "work", "--", "sous"], "account"),
+    ] {
+        let k = Kitchen::new();
+        let work = json!({"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"]});
+        write_global(&k, json!({"accounts": {"work": work}}).to_string());
+        k.open();
+        let before = k.call(&["status", "--full"]);
+        let sous = agent(&before, "sous");
+        fs::write(sous["transcript"].as_str().unwrap(), "{}\n").unwrap();
+        // Under a second supervisor it isn't that one's child, and takes a stop as a request.
+        kill_hard(before["supervisor_pid"].as_i64().unwrap());
+        let back = resume_only(&k, &[]);
+        assert_eq!(back["code"], "already_running", "{back}");
+        k.call(&["start-delivery", back["attempt"].as_str().unwrap()]);
+        let slow = k.instance().join("slow-exit");
+        fs::write(&slow, "until removed").unwrap();
+        k.call(command);
+        let status = k.wait(|s| {
+            let sous = agent(s, "sous");
+            sous["cutover"]["phase"] == "stopping" || sous["restarting"] == true
+        });
+        let answer = resume_only(&k, &[]);
+        assert_eq!(answer["code"], "starting", "{what}: {answer}");
+        assert_eq!(answer["attempt"], Value::Null, "{what}: {answer}");
+        // Its supervisor dies too: the old process doesn't count as the sous being back.
+        kill_hard(status["supervisor_pid"].as_i64().unwrap());
+        let state = fs::read(k.instance().join("state.json")).unwrap();
+        let answer = resume_only(&k, &[]);
+        assert_eq!(answer["code"], "binding_unknown", "{what}: {answer}");
+        let says = format!("change of {what} wasn't finished");
+        assert!(answer["text"].as_str().unwrap().contains(&says), "{answer}");
+        assert!(fs::read(k.instance().join("state.json")).unwrap() == state);
+        k.wait_for_supervisor_exit();
+        k.call(&["open", "--resume", "--detach"]);
+        fs::remove_file(slow).unwrap();
+        let after = k.wait_up_to(30, |s| {
+            let now = agent(s, "sous");
+            now["ready"] == true && now["execution"] != sous["execution"]
+        });
+        let expected = [("model", "opus"), ("account", "work")];
+        let expected = expected.iter().find(|(key, _)| *key == what).unwrap().1;
+        assert_eq!(agent(&after, "sous")[what], expected);
+        assert_eq!(resume_only(&k, &[])["code"], "already_running");
+    }
+}
+
+#[test]
+fn a_running_sous_whose_restart_or_move_was_cut_off_is_not_taken_back() {
+    for (key, code, turn_ended) in [
+        ("restarting", "still_exiting", false),
+        ("moving", "binding_unknown", false),
+        // The end of its turn, which the move was waiting for, is still to be read.
+        ("moving", "binding_unknown", true),
+    ] {
+        let k = Kitchen::new();
+        k.open();
+        let before = k.call(&["status", "--full"]);
+        kill_hard(before["supervisor_pid"].as_i64().unwrap());
+        let path = k.instance().join("state.json");
+        let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let sous = &mut state["agents"]["sous"];
+        sous[key] = json!(true);
+        let event = k.instance().join("events/1-waiting.json");
+        if turn_ended {
+            (sous["busy"], sous["prompt"]) = (json!(true), json!("p"));
+            let stop = json!({"owned": true, "recorded_at": 1, "execution": sous["execution"],
+                "payload": {"hook_event_name": "Stop", "session_id": sous["session"],
+                    "prompt_id": "p", "last_assistant_message": "done"}});
+            fs::write(&event, stop.to_string()).unwrap();
+        }
+        let state = state.to_string();
+        fs::write(&path, &state).unwrap();
+        let answer = resume_only(&k, &[]);
+        assert_eq!(answer["code"], code, "{key}: {answer}");
+        assert_eq!(event.exists(), turn_ended, "{key}");
+        assert!(fs::read_to_string(&path).unwrap() == state, "{key}");
+        assert_eq!(running(&k, "sous").len(), 1, "{key}");
+    }
 }
 
 #[test]
