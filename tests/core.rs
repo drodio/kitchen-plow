@@ -2983,6 +2983,17 @@ fn resume_only_says_starting_while_kitchen_restarts_the_sous_itself() {
     let answer = resume_only(&k, &[]);
     assert_eq!(answer["code"], "starting", "{answer}");
     assert_eq!(answer["attempt"], Value::Null, "{answer}");
+    // Its supervisor dies too: the old process doesn't count as the sous being back.
+    let status = k.call(&["status", "--full"]);
+    kill_hard(status["supervisor_pid"].as_i64().unwrap());
+    let state = fs::read(k.instance().join("state.json")).unwrap();
+    let answer = resume_only(&k, &[]);
+    assert_eq!(answer["code"], "binding_unknown", "{answer}");
+    let text = answer["text"].as_str().unwrap();
+    assert!(text.contains("change of model wasn't finished"), "{answer}");
+    assert!(fs::read(k.instance().join("state.json")).unwrap() == state);
+    k.wait_for_supervisor_exit();
+    k.call(&["open", "--resume", "--detach"]);
     fs::remove_file(slow).unwrap();
     k.wait_up_to(30, |s| {
         agent(s, "sous")["model"] == "opus" && agent(s, "sous")["ready"] == true

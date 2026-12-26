@@ -70,6 +70,16 @@ pub fn coded(code: &str, text: impl Into<String>) -> Value {
 fn refuse(code: &'static str, text: impl Into<String>) -> anyhow::Error {
     Refusal::error(code, text.into())
 }
+/// Why agent `a` can't come back while a change of its account or model is under way.
+fn unfinished(a: &Agent) -> anyhow::Error {
+    let (name, what) = (
+        &a.name,
+        a.cutover.as_ref().map_or("account", |c| c.changes()),
+    );
+    let text =
+        format!("{name}'s change of {what} wasn't finished. kitchen open --resume finishes it.");
+    refuse("binding_unknown", text)
+}
 /// The answer to a caller whose resume failed with `e`.
 fn refusal(e: &anyhow::Error) -> Value {
     match e.downcast_ref::<Refusal>() {
@@ -329,6 +339,9 @@ impl Supervisor {
             return Ok(());
         }
         let survives = lead.handle.alive(&mut *self.host);
+        if survives && lead.cutover.is_some() && self.awaits_relaunch(&lead) {
+            return Err(unfinished(&lead));
+        }
         if !survives {
             self.can_go_back(&lead)?;
         }
@@ -390,10 +403,7 @@ impl Supervisor {
         let unknown = |text: String| refuse("binding_unknown", text);
         let name = &a.name;
         if moved(a) || a.cutover.is_some() {
-            let what = a.cutover.as_ref().map_or("account", |c| c.changes());
-            return Err(unknown(format!(
-                "{name}'s change of {what} wasn't finished. kitchen open --resume finishes it."
-            )));
+            return Err(unfinished(a));
         }
         if !login_confirmed(a) {
             return Err(unknown(format!(
