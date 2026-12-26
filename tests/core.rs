@@ -8581,6 +8581,40 @@ fn update_finds_a_supervisor_started_under_another_spelling_of_its_home() {
     assert!(answer.get("not_restarted").is_none(), "{answer}");
 }
 
+/// ps escapes the emoji in every locale, and the letter where there is no UTF-8 one.
+#[test]
+fn update_finds_the_supervisor_of_a_kitchen_whose_folder_ps_escapes() {
+    let base = tempfile::tempdir().unwrap();
+    let folder = base.path().join("Zoë 🧑‍🍳");
+    fs::create_dir(&folder).unwrap();
+    let (k, exe) = installed_kitchen(Kitchen::new_in(&folder));
+    let run = |args: &[&str]| k.command_with(&exe).args(args).output().unwrap();
+    let out = run(&["open", "--detach"]);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{error}");
+    let before = k.wait(|s| agent(s, "sous")["ready"] == true);
+    // Another kitchen's supervisor under the same folder is not this one's.
+    let other = Kitchen::new_in(&folder);
+    other.open();
+    let others = other.call(&["status", "--full"])["supervisor_pid"].clone();
+
+    let releases = release::Releases::new();
+    releases.release(42, &fs::read(&exe).unwrap());
+    let out = update(&k, &exe, &releases, Some(41));
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{error}");
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["restarted"], json!(["plain folder"]), "{answer}");
+    assert!(answer.get("warnings").is_none(), "{answer}");
+    let after = k.call(&["status", "--full"]);
+    assert_ne!(after["supervisor_pid"], before["supervisor_pid"]);
+    let still = other.call(&["status", "--full"])["supervisor_pid"].clone();
+    assert_eq!(
+        still, others,
+        "the other kitchen's supervisor was restarted"
+    );
+}
+
 #[test]
 fn state_from_version_10_resumes_its_claude_accounts_and_codex_cooks() {
     older_state_resumes_its_claude_accounts_and_codex_cooks(10);
