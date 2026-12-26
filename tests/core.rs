@@ -2356,11 +2356,8 @@ fn resume_only(k: &Kitchen, vars: &[(&str, &str)]) -> Value {
     resume_answer(start_resume(k, vars))
 }
 impl Crashed {
-    /// Every sous process ever started in this kitchen, by its execution.
     fn started(&self) -> usize {
-        let agents = fs::read_dir(self.k.instance().join("agents")).unwrap();
-        let started = agents.filter(|a| a.as_ref().unwrap().path().join("sous-pid").exists());
-        started.count()
+        started(&self.k)
     }
     fn assert_still_saved(&self, when: &str) {
         self.assert_unchanged(when);
@@ -2609,6 +2606,7 @@ fn a_resume_only_cut_off_at_any_point_leaves_one_sous_or_none() {
         ] {
             let when = format!("{point}, then {next:?}");
             let c = Crashed::new();
+            let before = c.started();
             if point == "ending" {
                 fs::write(c.k.home.path().join("other-session"), "").unwrap();
             }
@@ -2636,8 +2634,9 @@ fn a_resume_only_cut_off_at_any_point_leaves_one_sous_or_none() {
                     "resumed"
                 };
                 assert_eq!(answer["code"], code, "{when}: {answer}");
-                let started = if goes_on || point == "written" { 2 } else { 3 };
-                assert!(c.started() <= started, "{when}: {}", c.started());
+                // Any other was started, or about to be, and another one after it.
+                let starts = if goes_on { 1 } else { 2 };
+                assert_eq!(c.started(), before + starts, "{when}");
                 assert_eq!(times_given(&c.k, "still queued"), 0, "{when}");
             }
         }
@@ -2680,6 +2679,11 @@ fn while_the_cook_comes_back(meanwhile: impl FnOnce(&Crashed)) -> Crashed {
     meanwhile(&c);
     fs::remove_file(&held).unwrap();
     c
+}
+/// How many agents this kitchen ever started. Each start makes its folder first, so one stopped
+/// before its process could record a pid counts too.
+fn started(k: &Kitchen) -> usize {
+    fs::read_dir(k.instance().join("agents")).unwrap().count()
 }
 /// The pids of the running processes started for agent `name`, by what each one records.
 fn running(k: &Kitchen, name: &str) -> Vec<i32> {
@@ -2980,9 +2984,7 @@ fn a_cook_in_a_restart_of_its_own_is_not_started_twice() {
     // As a session from before the delivery mod is, it has no mailbox, so kitchen restarts it.
     fs::remove_dir_all(k.instance().join("agents").join(execution).join("mailbox")).unwrap();
     k.wait(|s| agent(s, "worker")["restarting"] == true);
-    // Each launch has a folder, also one stopped before its process has recorded itself.
-    let launches = || fs::read_dir(k.instance().join("agents")).unwrap().count();
-    let before = launches();
+    let before = started(&k);
     kill_hard(hosted(agent(&s, "sous")));
     let held = k.home.path().join("first-run-sous");
     fs::write(&held, "").unwrap();
@@ -3000,7 +3002,7 @@ fn a_cook_in_a_restart_of_its_own_is_not_started_twice() {
     let session = &agent(&s, "worker")["session"];
     assert_eq!(&agent(&after, "worker")["session"], session);
     thread::sleep(Duration::from_secs(2));
-    assert_eq!(launches(), before + 2, "one of the sous, one of the cook");
+    assert_eq!(started(&k), before + 2, "one of the sous, one of the cook");
     assert_eq!(running(&k, "worker").len(), 1);
 }
 
