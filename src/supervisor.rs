@@ -2066,7 +2066,7 @@ impl Supervisor {
                     a.handle.screen(&*self.host, *full)?
                 };
                 Ok(
-                    json!({"agent":a.name,"state":a.state(alive),"lines":screen.lines().collect::<Vec<_>>()}),
+                    json!({"agent":a.name,"state":state_of(a, alive, &self.to_resume),"lines":screen.lines().collect::<Vec<_>>()}),
                 )
             }
             Request::Transcript { name } => {

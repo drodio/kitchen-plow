@@ -2099,6 +2099,15 @@ impl Crashed {
             thread::sleep(Duration::from_millis(30));
         }
     }
+    /// It takes a stop as Claude does only once it is up, which is when it opens its transcript.
+    fn wait_for_sous_that_is_up(&self) {
+        let start = Instant::now();
+        let up = |d: PathBuf| d.join("saved-transcript.jsonl").exists();
+        while !self.sous_dirs().any(up) {
+            assert!(start.elapsed() < Duration::from_secs(20), "not up");
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
     fn refused(&self, args: &[&str]) -> String {
         let out = self.k.command().args(args).output().unwrap();
         assert!(
@@ -2706,6 +2715,38 @@ fn a_plain_open_leaves_the_cooks_that_are_coming_back_alone() {
 }
 
 #[test]
+fn a_suspend_or_a_close_goes_through_when_the_starting_sous_is_slow_to_exit() {
+    for (command, code) in [("suspend", "suspended"), ("close", "closed")] {
+        let c = Crashed::new();
+        fs::write(c.k.home.path().join("first-run"), "").unwrap();
+        // Under a second supervisor it isn't that one's child, and takes a stop as a request.
+        c.cut_off("sous recorded");
+        c.wait_for_sous_that_is_up();
+        let pids = running(&c.k, "sous");
+        fs::write(c.k.instance().join("slow-exit"), "until removed").unwrap();
+        let resuming = start_resume(&c.k, &[]);
+        let start = Instant::now();
+        while !c
+            .k
+            .command()
+            .arg("status")
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
+            assert!(start.elapsed() < Duration::from_secs(20), "no supervisor");
+            thread::sleep(Duration::from_millis(30));
+        }
+        thread::sleep(Duration::from_secs(1));
+        c.k.call(&[command]);
+        let answer = resume_answer(resuming);
+        assert_eq!(answer["code"], code, "{answer}");
+        wait_until_gone(&pids);
+    }
+}
+
+#[test]
 fn a_ticket_for_a_cook_that_is_coming_back_waits_for_it() {
     let c = while_the_cook_comes_back(|c| {
         let s = c.k.call(&["status"]);
@@ -3073,18 +3114,11 @@ fn a_stop_or_another_login_while_the_sous_starts_undoes_the_resume() {
 fn nothing_starts_until_the_last_attempt_has_exited() {
     let c = Crashed::new();
     c.cut_off("sous recorded");
-    // It takes a stop as Claude does only once it is up, which is when it opens its transcript.
-    let start = Instant::now();
-    while !c
-        .sous_dirs()
-        .any(|d| d.join("saved-transcript.jsonl").exists())
-    {
-        assert!(start.elapsed() < Duration::from_secs(20), "not up");
-        thread::sleep(Duration::from_millis(30));
-    }
+    c.wait_for_sous_that_is_up();
     c.k.call(&["hold", "a-stop"]);
     let slow = c.k.instance().join("slow-exit");
     fs::write(&slow, "until removed").unwrap();
+    fs::write(c.k.instance().join("unkillable"), "").unwrap();
     let answer = resume_only(&c.k, &[]);
     assert_eq!(answer["code"], "still_exiting", "{answer}");
     c.k.call(&["lift-hold", "a-stop"]);

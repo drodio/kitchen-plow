@@ -115,6 +115,14 @@ pub(super) fn reached(home: &Path, agent: &str, point: &str) {
 #[cfg(not(feature = "test-host"))]
 pub(super) fn reached(_: &Path, _: &str, _: &str) {}
 
+/// Whether a test wants its agents to outlast even a kill, as a process stuck in the system does.
+fn unkillable(_home: &Path) -> bool {
+    #[cfg(feature = "test-host")]
+    return _home.join("unkillable").exists();
+    #[cfg(not(feature = "test-host"))]
+    false
+}
+
 fn wait_seconds() -> u64 {
     #[cfg(feature = "test-host")]
     if let Some(wait) = std::env::var("KITCHEN_TEST_RESUME_WAIT")
@@ -566,7 +574,7 @@ impl Supervisor {
         };
         let lead = &self.state.agents["sous"];
         if !lead.ready || !lead.handle.alive(&mut *self.host) {
-            let text = "The sous exited just after it checked in.";
+            let text = "The sous was ready, but has stopped since.";
             return Err(refuse("start_timed_out", text));
         }
         self.state.recovery = Some(crate::state::Recovery {
@@ -654,7 +662,13 @@ impl Supervisor {
         }
         processes.iter().for_each(platform::Process::stop);
         let processes: Vec<_> = processes.into_iter().map(|p| (name.clone(), p)).collect();
-        let running = wait_for_exit(&processes);
+        let mut running = wait_for_exit(&processes);
+        if !running.is_empty() && !unkillable(&self.home) {
+            // It holds no work yet, and a suspend or a close shouldn't fail because it is slow.
+            let left = processes.iter().filter(|(_, p)| p.alive());
+            left.for_each(|(_, p)| platform::kill(p.pid));
+            running = wait_for_exit(&processes);
+        }
         if !running.is_empty() {
             return Err(still(running.join("; ")));
         }
@@ -668,9 +682,10 @@ impl Supervisor {
     }
     /// Gives up on the cooks still to follow, and stops the one that is starting.
     pub(super) fn drop_attempt(&mut self) -> Result<()> {
-        self.to_resume.clear();
         self.attempt = None;
-        self.finish_attempt(false)
+        self.finish_attempt(false)?;
+        self.to_resume.clear();
+        Ok(())
     }
 
     /// Whether cook `name` is still to be brought back, so nothing else may act on its exit.
@@ -750,7 +765,7 @@ impl Supervisor {
             let text = format!("Kitchen doesn't know which account {name} ran on.");
             return Err(refuse("binding_unknown", text));
         }
-        // Its runtime opens the saved conversation, or refuses, before anything is started.
+        // Codex opens the saved thread, or refuses, before anything is started.
         self.resume_checked(name, None, None, true)?;
         Ok(true)
     }
