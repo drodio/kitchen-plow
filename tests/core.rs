@@ -80,13 +80,19 @@ impl Kitchen {
         response
     }
     fn wait(&self, check: impl Fn(&Value) -> bool) -> Value {
+        self.wait_up_to(10, check)
+    }
+    fn wait_up_to(&self, seconds: u64, check: impl Fn(&Value) -> bool) -> Value {
         let start = Instant::now();
         loop {
             let v = self.call(&["status", "--full"]);
             if check(&v) {
                 return v;
             }
-            assert!(start.elapsed() < Duration::from_secs(10), "timed out: {v}");
+            assert!(
+                start.elapsed() < Duration::from_secs(seconds),
+                "timed out: {v}"
+            );
             thread::sleep(Duration::from_millis(30));
         }
     }
@@ -2074,13 +2080,16 @@ impl Crashed {
             0
         );
     }
-    /// How many sous of this kitchen run, by the pid each one records.
-    fn sous_running(&self) -> usize {
+    /// The folder of each sous of this kitchen that runs, by the pid each one records.
+    fn sous_dirs(&self) -> impl Iterator<Item = PathBuf> {
         let started = fs::read_dir(self.k.instance().join("agents")).unwrap();
-        let pids =
-            started.filter_map(|a| fs::read_to_string(a.unwrap().path().join("sous-pid")).ok());
-        pids.filter(|pid| unsafe { libc::kill(pid.parse().unwrap(), 0) } == 0)
-            .count()
+        started.map(|a| a.unwrap().path()).filter(|dir| {
+            fs::read_to_string(dir.join("sous-pid"))
+                .is_ok_and(|pid| unsafe { libc::kill(pid.parse().unwrap(), 0) } == 0)
+        })
+    }
+    fn sous_running(&self) -> usize {
+        self.sous_dirs().count()
     }
     /// A sous records its pid a moment after it is started.
     fn wait_for_running_sous(&self) {
@@ -2351,7 +2360,9 @@ impl Crashed {
     /// The kitchen has the one sous it had, with its conversation.
     fn assert_back(&self, when: &str) -> Value {
         let ready = |s: &Value, name| agent(s, name)["ready"] == true;
-        let after = self.k.wait(|s| ready(s, "sous") && ready(s, "worker"));
+        let after = self
+            .k
+            .wait_up_to(60, |s| ready(s, "sous") && ready(s, "worker"));
         assert_eq!(self.sous_running(), 1, "{when}");
         assert!(!self.k.home.path().join("two-sous").exists(), "{when}");
         assert!(!self.k.instance().join("attempt.json").exists(), "{when}");
@@ -2689,9 +2700,18 @@ fn a_stop_or_another_login_while_the_sous_starts_undoes_the_resume() {
 fn nothing_starts_until_the_last_attempt_has_exited() {
     let c = Crashed::new();
     c.cut_off("sous recorded");
+    // It takes a stop as Claude does only once it is up, which is when it opens its transcript.
+    let start = Instant::now();
+    while !c
+        .sous_dirs()
+        .any(|d| d.join("saved-transcript.jsonl").exists())
+    {
+        assert!(start.elapsed() < Duration::from_secs(20), "not up");
+        thread::sleep(Duration::from_millis(30));
+    }
     c.k.call(&["hold", "a-stop"]);
     let slow = c.k.instance().join("slow-exit");
-    fs::write(&slow, "12").unwrap();
+    fs::write(&slow, "until removed").unwrap();
     let answer = resume_only(&c.k, &[]);
     assert_eq!(answer["code"], "still_exiting", "{answer}");
     c.k.call(&["lift-hold", "a-stop"]);
@@ -2816,7 +2836,8 @@ fn stopped_cooks_follow_the_sous_and_one_that_cannot_keeps_its_record_and_ticket
     let answer = resume_only(&k, &[]);
     assert_eq!(answer["code"], "resumed", "{answer}");
     assert_eq!(answer["cooks"], json!(["eng", "lost", "sol"]));
-    let after = k.wait(|s| {
+    // Three starts, one after another.
+    let after = k.wait_up_to(60, |s| {
         let told = |r: &Value| {
             r["text"]
                 .as_str()

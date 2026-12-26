@@ -46,7 +46,9 @@ name = os.environ['KITCHEN_AGENT']
 if name == 'sous' and (fixture / 'exit-start').exists():
     sys.exit(1)
 root = home / 'agents' / execution
-(root / f'{name}-pid').write_text(str(os.getpid()))
+# Renamed into place, so a test never reads it half written.
+(root / 'pid.new').write_text(str(os.getpid()))
+(root / 'pid.new').rename(root / f'{name}-pid')
 # A test looks for this file: no agent may ever have two processes.
 for other in home.glob(f'agents/*/{name}-pid'):
     try:
@@ -78,8 +80,14 @@ if sys.argv[1:2] == ['resume']:
 import signal
 def stop(*_):
     # A test can make this agent take a moment to exit, as Claude does.
-    if (home / 'slow-exit').exists():
-        time.sleep(float((home / 'slow-exit').read_text() or 1))
+    slow = home / 'slow-exit'
+    if slow.exists():
+        wait = slow.read_text()
+        if wait == 'until removed':
+            while slow.exists():
+                time.sleep(0.05)
+        else:
+            time.sleep(float(wait or 1))
         (root / 'exited').touch()
     sys.exit(0)
 signal.signal(signal.SIGTERM, stop)
