@@ -96,7 +96,8 @@ def stop(*_):
         else:
             time.sleep(float(wait or 1))
         (root / 'exited').touch()
-    sys.exit(0)
+    # Not sys.exit: a signal can land in a destructor, where Python only prints its exception.
+    os._exit(0)
 signal.signal(signal.SIGTERM, stop)
 def interrupted(*_):
     # Claude takes Ctrl-C as input; a test counts how many reach it.
@@ -164,6 +165,12 @@ for key, delivery in deliveries():
             cwd.mkdir(exist_ok=True)
             subprocess.run([binary, 'status'], cwd=cwd, check=True, stdout=subprocess.DEVNULL)
         (root / 'routing-ok').touch()
+    if 'STOP_IN_DESTRUCTOR' in text:
+        # Python prints an exception raised in a destructor and carries on.
+        class Stopped:
+            def __del__(self):
+                os.kill(os.getpid(), signal.SIGTERM)
+        Stopped()
     if 'NESTED_SESSION' in text:
         # A Claude started inside this one shares its launch environment, not its session.
         nested = ("import json, os, subprocess, sys; subprocess.run([sys.argv[1], 'hook', '--marker'], check=True, text=True, "
