@@ -991,7 +991,7 @@ impl Supervisor {
             );
         }
         if a.cutover.is_some() {
-            bail!("the sous already has an account cutover");
+            bail!("the sous already has a change of account or model pending");
         }
         // A failed move whose copy is still owed left an account named that the cook never ran on: one
         // that failed after the stop, or in an older build, which didn't record where the session is.
@@ -1053,6 +1053,19 @@ impl Supervisor {
         if name != "sous" {
             bail!("--cutover is for the sous");
         }
+        self.replace_lead(Some(account), None)
+    }
+    fn change_lead_model(&mut self, model: &str) -> Result<Value> {
+        self.replace_lead(None, Backend::Claude.model(Some(model))?)
+    }
+    /// Asks for the sous to be restarted now on another account or model, resuming its
+    /// conversation. None keeps the one it runs on.
+    fn replace_lead(
+        &mut self,
+        account: Option<Option<String>>,
+        model: Option<String>,
+    ) -> Result<Value> {
+        let name = "sous";
         self.drain_events()?;
         let a = self
             .state
@@ -1060,7 +1073,7 @@ impl Supervisor {
             .get(name)
             .context("the sous is not running")?;
         if a.role != "sous" || a.backend != Backend::Claude {
-            bail!("--cutover requires the real Claude sous");
+            bail!("only a sous that runs on Claude can change its account or model");
         }
         let failed = a
             .cutover
@@ -1071,10 +1084,15 @@ impl Supervisor {
             || a.carry
             || self.relaunch.as_ref().is_some_and(|r| r.name == name)
         {
-            bail!("the sous already has a restart or account move pending");
+            bail!("the sous already has a restart or a change of account or model pending");
         }
-        if failed.is_none() && a.account == account {
+        let changes_account = account.is_some();
+        let account = account.unwrap_or_else(|| a.account.clone());
+        if failed.is_none() && changes_account && a.account == account {
             bail!("the sous already runs on that account");
+        }
+        if failed.is_none() && model.is_some() && model == a.model {
+            bail!("the sous already runs on that model");
         }
         if failed.is_none()
             && (!a.ready || !a.handle.process(&*self.host).is_some_and(|p| p.alive()))
@@ -1092,12 +1110,19 @@ impl Supervisor {
             );
         }
         if !a.cwd.is_dir() || !claude::can_resume(a) {
-            bail!("the sous needs its project folder and saved transcript for an account cutover");
+            bail!(
+                "the sous needs its project folder and saved transcript to change its account or model"
+            );
         }
         if let Some(account) = &account {
             crate::kitchen_json::read(&self.home)?.account_config_dir(&self.home, account)?;
         }
-        let from = a.account.clone();
+        let mut told = json!({"agent": name, "status": "pending"});
+        let (from, to) = match &model {
+            Some(_) => (&a.model, &model),
+            None => (&a.account, &account),
+        };
+        (told["from"], told["to"]) = (json!(from), json!(to));
         let interrupted = failed.is_some_and(|p| p.interrupted);
         let failed_replacement = failed.is_some_and(|p| p.failed_replacement);
         let previous = self
@@ -1107,7 +1132,9 @@ impl Supervisor {
             .unwrap()
             .cutover
             .replace(LeadCutover {
-                account: account.clone(),
+                account,
+                changes_model: model.is_some(),
+                model,
                 phase: CutoverPhase::Requested,
                 interrupted,
                 failed_replacement,
@@ -1117,7 +1144,7 @@ impl Supervisor {
             self.state.agents.get_mut(name).unwrap().cutover = previous;
             return Err(error);
         }
-        Ok(json!({"agent": name, "from": from, "to": account, "status": "pending"}))
+        Ok(told)
     }
 
     /// Saves the login signed in now as `name`'s own, for an agent saved before logins were or one
@@ -1184,6 +1211,7 @@ impl Supervisor {
     fn fail_lead_cutover(&mut self, mut reason: String) {
         let lead = self.state.agents.get_mut("sous").unwrap();
         let plan = lead.cutover.as_mut().unwrap();
+        let what = plan.changes();
         if plan.phase == CutoverPhase::Requested
             && !plan.failed_replacement
             && lead.handle.alive(&mut *self.host)
@@ -1193,7 +1221,7 @@ impl Supervisor {
             self.state.untracked(
                 "sous",
                 format!("cutover-failed:{}", uuid::Uuid::new_v4()),
-                format!("Kitchen kept the sous on its current account. The account cutover failed before stopping it: {reason}"),
+                format!("Kitchen kept the sous on its current {what}. The change of {what} failed before stopping it: {reason}"),
                 "warning",
             );
             return;
@@ -1215,7 +1243,11 @@ impl Supervisor {
             }
         }
         plan.phase = CutoverPhase::Failed;
-        reason.push_str(" After the old process exits, run kitchen open --resume to restore the previous login. Run kitchen move --cutover --account NAME -- sous to choose a named login, or kitchen move --cutover -- sous to use your own login.");
+        reason.push_str(if plan.changes_model {
+            " After the old process exits, run kitchen open --resume to restore the previous model, or kitchen lead-model MODEL to choose another."
+        } else {
+            " After the old process exits, run kitchen open --resume to restore the previous login. Run kitchen move --cutover --account NAME -- sous to choose a named login, or kitchen move --cutover -- sous to use your own login."
+        });
         lead.blocked = None;
         lead.ready = false;
         lead.context = None;
@@ -1277,7 +1309,7 @@ impl Supervisor {
             && restoring
         {
             self.fail_lead_cutover(format!(
-                "Kitchen could not restore the sous's previous login: {error:#}."
+                "Kitchen could not restore the sous as it was before: {error:#}."
             ));
             self.save()?;
         }
@@ -1296,6 +1328,8 @@ impl Supervisor {
         }
         if let Some(plan) = lead.cutover.as_mut().filter(|_| restoring) {
             plan.account.clone_from(&lead.account);
+            // The replacement never ran a turn, so the conversation is still on its own model.
+            plan.model = None;
         }
         let checked =
             claude::check_binding(&self.home, lead, target(lead), moved(lead), self.login);
@@ -1382,6 +1416,9 @@ impl Supervisor {
         a.startup_deadline = Some(crate::pause::now() + 30);
         if let Some(plan) = &mut a.cutover {
             a.account = plan.account.clone();
+            if plan.model.is_some() {
+                a.model.clone_from(&plan.model);
+            }
             a.context = None;
             a.paused = None;
             a.released = None;
@@ -1418,9 +1455,9 @@ impl Supervisor {
             None => Handle::Hosted(self.host.start(&launch)?),
         };
         if let Some(plan) = &mut a.cutover {
-            // The new process has not checked in yet. Keep reporting the previous account until
-            // Claude confirms it reopened the same conversation on the new launch.
-            a.account = old.account.clone();
+            // The new process has not checked in yet. Keep reporting the previous account and model
+            // until Claude confirms it reopened the same conversation on the new launch.
+            (a.account, a.model) = (old.account.clone(), old.model.clone());
             plan.binding = std::mem::replace(&mut a.binding, old.binding.clone());
         }
         let result = json!({"agent":name,"execution":a.execution,"session":a.session,"resumed":true,"view":a.handle.view(&*self.host),"launch":terminal.map(|_| launch)});
@@ -1609,7 +1646,7 @@ impl Supervisor {
                             .is_some_and(|p| p.phase == CutoverPhase::Failed)
                     {
                         bail!(
-                            "the sous process from a failed cutover is still running; wait for it to exit or retry with kitchen move --cutover"
+                            "the sous process from a failed cutover is still running; wait for it to exit or retry with kitchen move --cutover or kitchen lead-model"
                         );
                     }
                     if *attach && let Handle::Hosted(h) = &a.handle {
@@ -1650,7 +1687,9 @@ impl Supervisor {
                     .get("sous")
                     .is_some_and(|a| a.cutover.is_some())
                 {
-                    bail!("the sous has a saved account cutover; use kitchen open --resume");
+                    bail!(
+                        "the sous has a saved change of account or model; use kitchen open --resume"
+                    );
                 }
                 let result = self.add(
                     "sous",
@@ -2099,6 +2138,9 @@ impl Supervisor {
                 }
             }
             Request::Move { name, account } => self.move_agent(name, account.clone()),
+            Request::LeadModel { model } => self
+                .change_lead_model(model)
+                .context("lead model change refused"),
             Request::ConfirmAccount { name } => self.confirm_account(name),
             Request::Cutover { name, account } => self
                 .cutover_lead(name, account.clone())
@@ -2291,12 +2333,18 @@ impl Supervisor {
                 return;
             }
             let plan = a.cutover.take().unwrap();
+            let what = plan.changes();
             (a.account, a.binding) = (plan.account, plan.binding);
+            if plan.model.is_some() {
+                a.model = plan.model;
+            }
             if plan.interrupted {
                 let ticket = Ticket {
                     id: self.state.ticket_id(),
                     cook: name.into(),
-                    text: "Your account changed while you were working. Continue the interrupted work from this conversation. Check what already happened before repeating any action.".into(),
+                    text: format!(
+                        "Your {what} changed while you were working. Continue the interrupted work from this conversation. Check what already happened before repeating any action."
+                    ),
                     status: "queued".into(),
                     origin: None,
                     reply_to: None,
@@ -3072,11 +3120,11 @@ impl Supervisor {
         let changed = !overdue.is_empty();
         for name in overdue {
             let a = self.state.agents.get_mut(&name).unwrap();
-            if a.cutover.is_some() {
-                self.fail_lead_cutover(
-                    "The sous did not check in on the saved conversation after changing accounts."
-                        .into(),
-                );
+            if let Some(plan) = &a.cutover {
+                let what = plan.changes();
+                self.fail_lead_cutover(format!(
+                    "The sous did not check in on the saved conversation after its change of {what}."
+                ));
                 continue;
             }
             let reason = match a.backend {

@@ -376,7 +376,7 @@ The account name stays on the cook across resume and supervisor restart; keep a 
 folder rather than retargeting it to a different account. A cook without `--account` keeps the normal Codex login.
 
 Accounts support Claude and Codex cooks; agy and Hermes cooks refuse `--account`. Only the private global `kitchen.json` may
-name accounts. This build writes state format 13, which an older build refuses, since it would start agents on whichever
+name accounts. This build writes state format 15, which an older build refuses, since it would start agents on whichever
 login its shell had. Keep a full state backup before upgrading; reverting only the binary is insufficient.
 
 `kitchen move eng --account work` moves a running Claude cook to another account, for example when its account reaches
@@ -397,6 +397,11 @@ once Claude checks in on the saved conversation. If the cutover fails before sto
 working on its current login. If a replacement cannot resume, Kitchen keeps the conversation and queue, stops
 the failed replacement, and shows the startup error in status. Run `kitchen open --resume` after it exits to restore
 the previous login, or use `kitchen move --cutover` to retry the change or select another login.
+
+`kitchen lead-model opus` restarts the sous on another Claude model in the same way: at once, on its account, with its
+conversation, waiting tickets and unread reports. `kitchen lead-model default` goes back to Claude Code's default model.
+The model in `kitchen status` changes once Claude checks in; after a failed change, `kitchen open --resume` restores the
+previous one.
 
 Kitchen saves the login each Claude or Codex agent is hired on or moved to, and starts it on that one again whichever
 shell runs `kitchen open`. Your own login for a kitchen is the one its sous was opened on: another `CLAUDE_CONFIG_DIR` or

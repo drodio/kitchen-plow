@@ -87,10 +87,16 @@ pub struct RunsOn {
     pub account: Option<String>,
 }
 
-/// An account change stays separate from the effective account until the new lead checks in.
+/// A change of account or model stays separate from the effective one until the new lead checks in.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LeadCutover {
     pub account: Option<String>,
+    /// The model to change to; none keeps the sous's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Whether the model is what was asked to change, for the words it is told in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changes_model: bool,
     pub phase: CutoverPhase,
     pub interrupted: bool,
     /// This execution belongs to a rejected replacement, even while an explicit retry stops it.
@@ -102,6 +108,14 @@ pub struct LeadCutover {
 }
 
 impl LeadCutover {
+    /// What it changes, as people read it.
+    pub fn changes(&self) -> &'static str {
+        if self.changes_model {
+            "model"
+        } else {
+            "account"
+        }
+    }
     pub fn checking_replacement(&self) -> bool {
         matches!(
             self.phase,

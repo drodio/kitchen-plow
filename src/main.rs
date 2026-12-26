@@ -142,6 +142,12 @@ enum Action {
         #[arg(long)]
         cutover: bool,
     },
+    /// Restart the sous on MODEL now, interrupting any active turn and keeping its conversation,
+    /// account, waiting tickets and unread reports.
+    LeadModel {
+        /// A model Claude Code takes, such as opus; default is its own default.
+        model: String,
+    },
     /// Save the Claude login an agent's account is signed in to now as the agent's own. Kitchen
     /// then refuses to start it on any other login.
     ConfirmAccount { name: String },
@@ -548,6 +554,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
                 Request::Move { name, account }
             }
         }
+        Action::LeadModel { model } => Request::LeadModel { model },
         Action::ConfirmAccount { name } => Request::ConfirmAccount { name },
         Action::Ticket {
             name,
