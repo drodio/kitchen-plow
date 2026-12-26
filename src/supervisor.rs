@@ -1121,6 +1121,7 @@ impl Supervisor {
             let saved = self.state.agents.get_mut("sous").unwrap();
             saved.model.clone_from(&lead.model);
             self.codex.model_changed(&lead);
+            self.lead.mail = codex_mail::Mail::default();
             self.save()?;
             return Ok(
                 json!({"agent": "sous", "status": "changed", "from": from, "to": lead.model}),
@@ -1660,6 +1661,7 @@ impl Supervisor {
             .agents
             .values()
             .map(|a| {
+                let a = &*self.lead.mail.shown(a);
                 let alive = a.handle.alive_in(living.as_ref(), &mut *self.host);
                 let state = state_of(a, alive, &self.to_resume);
                 let own_sous = if a.name == "sous" { None } else { sous.clone() };

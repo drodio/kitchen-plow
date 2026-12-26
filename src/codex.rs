@@ -30,12 +30,24 @@ pub fn refused(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Refusal>().is_some()
 }
 
+/// How long a request that timed out may stay unanswered before kitchen connects anew.
+fn unanswered() -> Duration {
+    #[cfg(feature = "test-host")]
+    if let Some(wait) = std::env::var("KITCHEN_TEST_CODEX_UNANSWERED_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        return Duration::from_millis(wait);
+    }
+    Duration::from_secs(60)
+}
+
 pub struct Client {
     home: PathBuf,
     socket: platform::CodexSocket,
     sequence: u64,
     /// A request that timed out and is still unanswered. Codex may carry it out yet.
-    owed: Option<u64>,
+    owed: Option<(u64, Instant)>,
     events: VecDeque<Value>,
     /// The cooks hired with a tier shorthand whose threads are on the tier's newest model, as
     /// looked up when the thread started, resumed or last took a ticket on this connection.
@@ -121,7 +133,7 @@ impl Client {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 if Instant::now() >= deadline {
-                    self.owed = Some(id);
+                    self.owed = Some((id, Instant::now()));
                     bail!("Codex {method} timed out; outcome is unknown");
                 }
                 let Some(value) = self.receive()? else {
@@ -149,7 +161,9 @@ impl Client {
         match self.socket.read() {
             Ok(Message::Text(text)) => {
                 let value: Value = serde_json::from_str(&text)?;
-                if self.owed.is_some_and(|id| value["id"] == id) && value.get("method").is_none() {
+                if self.owed.is_some_and(|(id, _)| value["id"] == id)
+                    && value.get("method").is_none()
+                {
                     self.owed = None;
                 }
                 Ok(Some(value))
@@ -168,7 +182,15 @@ impl Client {
         if let Some(event) = self.events.pop_front() {
             return Ok(Some(event));
         }
-        self.receive()
+        let event = self.receive()?;
+        if event.is_none()
+            && self
+                .owed
+                .is_some_and(|(_, since)| since.elapsed() >= unanswered())
+        {
+            bail!("a request was never answered");
+        }
+        Ok(event)
     }
     pub fn start_thread(&mut self, agent: &Agent, environment: Value) -> Result<String> {
         let model = tier(agent).map(|t| self.newest_model(t)).transpose()?;
@@ -691,6 +713,11 @@ impl Runtime {
         let client = self.existing(agent).ok().and_then(|r| r.client.as_ref());
         client.is_some_and(|c| c.owed.is_none())
     }
+    /// Whether a request to an agent's Codex timed out and is still unanswered.
+    pub fn owes(&mut self, agent: &Agent) -> bool {
+        let client = self.existing(agent).ok().and_then(|r| r.client.as_ref());
+        client.is_some_and(|c| c.owed.is_some())
+    }
     /// Starts a turn with `text` that isn't a ticket, and returns its id.
     pub fn tell(&mut self, home: &Path, agent: &Agent, text: &str) -> Result<String> {
         let dirs = session::shared_dirs(home)?;
@@ -872,12 +899,16 @@ impl Adapter for Runtime {
     }
 }
 
+/// The least time between two tries at connecting.
+const RECONNECT: Duration = Duration::from_secs(3);
 #[derive(Default)]
 struct AccountRuntime {
     directory: PathBuf,
     named: bool,
     client: Option<Client>,
     last_connect: Option<Instant>,
+    /// How long to wait after that before trying again.
+    reconnect_after: Duration,
     /// Facts found while reconnecting, held until the next poll hands them to the supervisor,
     /// each with the execution it was found for.
     pending: Vec<(String, (String, Lifecycle<'static>))>,
@@ -893,6 +924,7 @@ impl AccountRuntime {
             directory,
             named: false,
             last_connect: None,
+            reconnect_after: RECONNECT,
             pending: Vec::new(),
             mocked: true,
         }
@@ -965,8 +997,12 @@ impl AccountRuntime {
         if self.client.is_some() {
             return Ok(());
         }
-        self.last_connect = Some(Instant::now());
-        self.client = Some(Client::connect(&self.directory, self.named)?);
+        let started = Instant::now();
+        self.last_connect = Some(started);
+        let client = Client::connect(&self.directory, self.named);
+        // The supervisor does nothing else meanwhile, so a Codex that hangs is asked less often.
+        self.reconnect_after = RECONNECT.max(started.elapsed() * 6);
+        self.client = Some(client?);
         self.reconcile(home, state)
     }
     #[cfg(test)]
@@ -1098,7 +1134,7 @@ impl AccountRuntime {
         } else if self.client.is_none()
             && self
                 .last_connect
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+                .is_none_or(|t| t.elapsed() >= self.reconnect_after)
             && let Err(e) = self.connect(home, state)
         {
             eprintln!("Codex reconnect: {e:#}");

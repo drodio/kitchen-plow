@@ -950,8 +950,13 @@ fn wait_for_delivery(home: &std::path::Path, name: &str) -> Result<()> {
                     .as_str()
                     .unwrap_or("its Claude exited first")
             ),
+            // It is up, and what Codex refuses for now is kept.
+            (Some("codex"), _) if row["blocked"]["id"] == "codex-refuses" => return Ok(()),
             (Some("codex"), Some("blocked" | "exited" | "paused")) if name == "sous" => bail!(
-                "sous can't take tickets; see kitchen status --full, or start over with kitchen close"
+                "sous can't take tickets: {}",
+                row["blocked"]["reason"]
+                    .as_str()
+                    .unwrap_or("see kitchen status --full")
             ),
             // A paused agent may not have checked in either.
             (Some("claude"), _) if row["ready"] != true => {}

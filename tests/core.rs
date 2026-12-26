@@ -1854,7 +1854,10 @@ fn what_codex_refuses_or_loses_still_reaches_the_sous() {
         let mut sent = sent.iter().map(|t| turn_text(t).to_owned());
         sent.by_ref().filter(|t| t.contains(text)).count()
     };
-    let s = k.wait(|s| !s["reports"][0]["sent_to"].is_null());
+    let s = k.wait(|s| !s["reports"][0]["sent_to"].is_null() && turns("REFUSED_WORK") > 0);
+    let sent = codex_turns(&mock, &lead["session"]);
+    let last = |text: &str| sent.iter().rposition(|t| turn_text(t).contains(text));
+    assert!(last("T_ONE") < last("T_TWO") && last("T_TWO") < last("REFUSED_WORK"));
     assert_eq!(ticket_status(&s, &first), "completed");
     assert_eq!(ticket_status(&s, &second), "completed");
     assert_eq!(
@@ -1993,6 +1996,73 @@ fn one_message_codex_refuses_holds_nothing_else_up() {
 }
 
 #[test]
+fn several_messages_codex_refuses_hold_nothing_else_up() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    open_on_codex(&k);
+    mock.reject_text("TOO_LONG");
+    let long = [1, 2, 3].map(|n| {
+        let text = format!("TOO_LONG {n}");
+        k.call(&["ticket", "sous", &text])["ticket"].clone()
+    });
+    let short = k.call(&["ticket", "sous", "SHORT"])["ticket"].clone();
+    k.wait_up_to(20, |s| {
+        ticket_status(s, &short) == "completed"
+            && long.iter().all(|t| ticket_status(s, t) == "interrupted")
+            && agent(s, "sous")["blocked"].is_null()
+    });
+}
+
+#[test]
+fn a_kitchen_reopens_while_codex_refuses_its_sous() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    open_on_codex(&k);
+    k.call(&["hire", "eng"]);
+    mock.reject(&["turn/start"]);
+    k.call(&["ticket", "eng", "WORK"]);
+    let s = k.wait(|s| agent(s, "sous")["blocked"]["id"] == "codex-refuses");
+    suspend(&k);
+    k.call(&["open", "--resume", "--detach"]);
+    k.wait(|s| agent(s, "sous")["blocked"]["id"] == "codex-refuses");
+    let brief = k.call(&["status", "--metadata"]);
+    let rows = brief["agents"].as_array().unwrap();
+    let row = rows.iter().find(|a| a["name"] == "sous").unwrap();
+    assert_eq!(row["state"], "blocked");
+    // With nothing left to hand over, nothing is refused.
+    let report = s["reports"][0]["id"].as_str().unwrap();
+    k.call(&["reports", "--ack", report]);
+    k.wait(|s| agent(s, "sous")["blocked"].is_null());
+}
+
+#[test]
+fn a_request_codex_never_answers_does_not_hold_the_sous_up_for_good() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let mut open = k.command();
+    open.env("KITCHEN_TEST_CODEX_UNANSWERED_MS", "12000").args([
+        "open",
+        "--backend",
+        "codex",
+        "--detach",
+    ]);
+    assert!(open.output().unwrap().status.success());
+    k.wait(|s| leads_on(s, "codex"));
+    k.call(&["hire", "coder", "--backend", "codex"]);
+    k.wait(|s| agent(s, "coder")["ready"] == true);
+    mock.ignore("NEVER_ANSWERED");
+    k.call(&["ticket", "coder", "NEVER_ANSWERED"]);
+    thread::sleep(Duration::from_secs(1));
+    let waits = k.call(&["ticket", "sous", "WAITS"])["ticket"].clone();
+    // The sous's own messages wait too, and status says so.
+    let s = k.wait_up_to(15, |s| agent(s, "sous")["blocked"]["id"] == "codex-refuses");
+    assert_eq!(ticket_status(&s, &waits), "queued");
+    k.wait_up_to(30, |s| {
+        ticket_status(s, &waits) == "completed" && agent(s, "sous")["blocked"].is_null()
+    });
+}
+
+#[test]
 fn a_model_tier_codex_stops_listing_loses_nothing() {
     let k = Kitchen::new();
     let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
@@ -2044,8 +2114,7 @@ fn a_supervisor_killed_while_it_hands_over_a_message_sends_no_report_twice() {
     mock.stall("CUT_OFF", Duration::from_secs(3));
     k.call(&["ticket", "eng", "CUT_OFF"]);
     let started = Instant::now();
-    let handing = || saved_state(&k)["reports"][0]["sent_to"] == "being handed over";
-    while !handing() {
+    while turns_with(&mock, &lead["session"], "CUT_OFF") == 0 {
         assert!(started.elapsed() < Duration::from_secs(10));
         thread::sleep(Duration::from_millis(5));
     }

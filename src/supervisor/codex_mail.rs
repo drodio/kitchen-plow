@@ -1,6 +1,6 @@
 //! Handing tickets and reports to a sous on Codex. Codex starts a turn when it is asked to, so each
 //! goes out while the sous is idle, one per turn. What Codex refuses never started, and waits; what
-//! it may have taken is never sent twice, since the sous could act on it twice.
+//! it may have taken isn't tried again, since the sous could act on it twice.
 
 use super::*;
 use std::{borrow::Cow, time::Instant};
@@ -17,7 +17,8 @@ fn retry() -> Duration {
     }
     Duration::from_secs(10)
 }
-/// After this many refusals in a row, something else is tried in the refused message's place.
+/// After this many failures in a row, each refusal of the oldest message is followed at once by an
+/// offer of another. Any later, and Codex could have recovered in between and take them out of order.
 const TRIES: u32 = 2;
 /// Marks a report on its way, in place of the conversation that has it.
 const HANDING: &str = "being handed over";
@@ -32,7 +33,9 @@ pub(super) enum Item {
 #[derive(Default)]
 pub(super) struct Mail {
     trouble: Option<Trouble>,
-    refused: Option<Refused>,
+    refused: Vec<Refused>,
+    /// The oldest message was refused just now, so another is offered.
+    try_another: bool,
 }
 struct Trouble {
     /// Unix seconds.
@@ -41,59 +44,64 @@ struct Trouble {
     failures: u32,
     why: String,
 }
-/// The message Codex refused last.
+/// A message Codex refused.
 struct Refused {
     id: String,
-    tries: u32,
     /// Codex has taken another since, so it is this one it won't have.
     took_another: bool,
 }
 impl Mail {
     fn waits(&self) -> bool {
-        self.trouble.as_ref().is_some_and(|t| {
-            let pause = retry() * 2u32.pow(t.failures.saturating_sub(1).min(5));
-            t.last.elapsed() < pause.min(LONGEST)
-        })
+        !self.try_another
+            && self.trouble.as_ref().is_some_and(|t| {
+                let pause = retry() * 2u32.pow(t.failures.saturating_sub(1).min(5));
+                t.failures > 0 && t.last.elapsed() < pause.min(LONGEST)
+            })
     }
     fn failed(&mut self, error: &anyhow::Error) {
         eprintln!("handing the sous a message: {error:#}");
+        self.try_another = false;
+        let trouble = self.trouble(format!("{error:#}"));
+        trouble.last = Instant::now();
+        trouble.failures += 1;
+    }
+    fn trouble(&mut self, why: String) -> &mut Trouble {
         let trouble = self.trouble.get_or_insert_with(|| Trouble {
             since: crate::pause::now(),
             last: Instant::now(),
             failures: 0,
             why: String::new(),
         });
-        trouble.last = Instant::now();
-        trouble.failures += 1;
-        trouble.why = format!("{error:#}");
+        trouble.why = why;
+        trouble
     }
     /// Codex refused message `id`. True if it takes others, so there is no use in going on with it.
     fn turned_down(&mut self, id: &str, error: &anyhow::Error) -> bool {
-        match &mut self.refused {
-            Some(r) if r.id == id && r.took_another => {
+        match self.refused.iter().position(|r| r.id == id) {
+            Some(i) if self.refused[i].took_another => {
                 eprintln!("handing the sous a message: {error:#}");
-                self.refused = None;
+                self.refused.remove(i);
                 return true;
             }
-            Some(r) if r.id == id => r.tries += 1,
-            // Refusing whatever it is offered says nothing about either message.
-            Some(r) if r.tries >= TRIES => self.refused = None,
-            _ => {
-                self.refused = Some(Refused {
-                    id: id.into(),
-                    tries: 1,
-                    took_another: false,
-                });
-            }
+            Some(_) => {}
+            None => self.refused.push(Refused {
+                id: id.into(),
+                took_another: false,
+            }),
         }
-        self.failed(error);
+        // The second offer of a round is no failure of its own.
+        if !std::mem::take(&mut self.try_another) {
+            self.failed(error);
+            self.try_another = self.trouble.as_ref().is_some_and(|t| t.failures >= TRIES);
+        }
         false
     }
     pub(super) fn took(&mut self, id: &str) {
         self.trouble = None;
-        match &mut self.refused {
-            Some(r) if r.id != id => r.took_another = true,
-            _ => self.refused = None,
+        self.try_another = false;
+        self.refused.retain(|r| r.id != id);
+        for r in &mut self.refused {
+            r.took_another = true;
         }
     }
     /// Agent `a` as status shows it: a sous Codex takes nothing for is blocked.
@@ -107,7 +115,7 @@ impl Mail {
             id: "codex-refuses".into(),
             kind: None,
             reason: format!(
-                "Codex isn't taking the sous's tickets and reports. They are kept, and Kitchen keeps trying. The last answer: {}",
+                "Codex isn't taking the sous's tickets and reports. They are kept, and Kitchen keeps trying. What went wrong last: {}",
                 trouble.why
             ),
             since: trouble.since,
@@ -134,9 +142,6 @@ impl Supervisor {
     /// What an idle Codex sous gets next, if it can be handed anything now: kitchen's own messages
     /// first, then tickets, then reports.
     pub(super) fn next_for_codex_lead(&mut self, sous: &Agent) -> Option<Item> {
-        if self.lead.mail.waits() || !self.codex.answers(sous) {
-            return None;
-        }
         let session = sous.session.as_deref().unwrap_or(&sous.execution);
         let tickets = self.state.tickets.iter().enumerate();
         let mut waiting: Vec<_> = tickets
@@ -149,18 +154,37 @@ impl Supervisor {
                 && sent != Some(session)
                 && !sent.is_some_and(|s| s.starts_with("refused"))
         });
-        let mut queue = (waiting.into_iter())
-            .map(|(i, t)| (t.id.as_str(), Item::Ticket(i)))
-            .chain(reports.map(|(i, r)| (r.id.as_str(), Item::Report(i))));
-        let first = queue.next()?;
-        Some(match &self.lead.mail.refused {
-            Some(r) if r.took_another => {
-                let mut rest = std::iter::once(first).chain(queue);
-                rest.find(|(id, _)| *id == r.id).unwrap_or(first).1
-            }
-            Some(r) if r.id == first.0 && r.tries >= TRIES => queue.next().unwrap_or(first).1,
-            _ => first.1,
-        })
+        let queue: Vec<_> = (waiting.into_iter())
+            .map(|(i, t)| (t.id.clone(), Item::Ticket(i)))
+            .chain(reports.map(|(i, r)| (r.id.clone(), Item::Report(i))))
+            .collect();
+        let mail = &mut self.lead.mail;
+        let Some((_, first)) = queue.first() else {
+            *mail = Mail::default();
+            return None;
+        };
+        if self.codex.owes(sous) {
+            mail.trouble("Codex hasn't answered an earlier request.".into());
+            return None;
+        }
+        if mail.waits() || !self.codex.answers(sous) {
+            return None;
+        }
+        let refused = |id: &str| mail.refused.iter().find(|r| r.id == id);
+        let hopeless = |(id, _): &&(String, Item)| refused(id).is_some_and(|r| r.took_another);
+        if let Some((_, item)) = queue.iter().find(hopeless) {
+            return Some(*item);
+        }
+        if !mail.try_another {
+            return Some(*first);
+        }
+        let untried = queue.iter().find(|(id, _)| refused(id).is_none());
+        if untried.is_none() {
+            // It refuses whatever it is offered, which says nothing about any one message.
+            mail.refused.clear();
+            mail.try_another = false;
+        }
+        untried.map(|(_, item)| *item)
     }
     /// The ticket at `index` could not be handed to the Codex sous.
     pub(super) fn lead_ticket_failed(&mut self, index: usize, error: &anyhow::Error) {

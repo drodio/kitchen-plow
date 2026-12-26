@@ -23,6 +23,7 @@ struct State {
     reject_text: Option<String>,
     stall: Option<(String, Duration)>,
     no_models: bool,
+    ignored: Option<String>,
     archived: Vec<String>,
     archived_error: Option<Value>,
     threads: HashMap<String, Vec<Value>>,
@@ -96,6 +97,10 @@ impl Server {
     /// Answers nothing for a while from the next turn whose text contains `text`.
     pub fn stall(&self, text: &str, time: Duration) {
         self.state.lock().unwrap().stall = Some((text.into(), time));
+    }
+    /// Never answers a turn whose text contains `text`.
+    pub fn ignore(&self, text: &str) {
+        self.state.lock().unwrap().ignored = Some(text.into());
     }
     /// Whether the model list comes back empty.
     pub fn no_models(&self, none: bool) {
@@ -210,6 +215,9 @@ fn serve(stream: UnixStream, state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, di
                 thread::sleep(Duration::from_millis(20));
             }
             state = shared.lock().unwrap();
+        }
+        if (state.ignored.as_ref()).is_some_and(|t| text.contains(t.as_str())) {
+            continue;
         }
         if (state.reject_text.as_ref()).is_some_and(|t| text.contains(t.as_str())) {
             let error = json!({"code":-32602,"message":"Input exceeds the maximum length"});

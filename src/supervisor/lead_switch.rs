@@ -256,10 +256,6 @@ impl Supervisor {
             self.state.session_ended("sous");
         }
         self.write_handoff()?;
-        // What the last move still had to say was for the sous that has now stopped.
-        (self.state.tickets).retain(|t| {
-            !(t.cook == "sous" && t.status == "queued" && t.sent().is_none() && is_continuation(t))
-        });
         let switch = self.state.lead_switch.as_mut().context("no switch")?;
         let old = self.state.agents.get_mut("sous").unwrap();
         (old.ready, old.startup_deadline, old.blocked) = (false, None, None);
@@ -423,6 +419,11 @@ impl Supervisor {
         self.lead.problem = None;
         let new = self.state.agents["sous"].clone();
         self.keep_own_login(&new);
+        self.lead.mail = codex_mail::Mail::default();
+        // What an earlier move or restart still had to say was for the sous before this one.
+        (self.state.tickets).retain(|t| {
+            !(t.cook == "sous" && t.status == "queued" && t.sent().is_none() && is_continuation(t))
+        });
         let archived = if old.backend == Backend::Codex {
             self.codex.archive(&self.home, &self.state, &old)
         } else {
@@ -509,7 +510,7 @@ impl Supervisor {
         if let Some(earlier) = earlier {
             let _ = writeln!(
                 out,
-                "\nThe old sous had itself taken over from another. What it was handed is in {}: read that too, since it may not have got to all of it.",
+                "\nThe handoff from an earlier move is in {}. Read that too: the old sous may not have got to all of it.",
                 earlier.display()
             );
         }
@@ -540,7 +541,10 @@ impl Supervisor {
             );
         }
         let _ = writeln!(out, "\n## Unfinished tickets\n");
-        let unfinished = |t: &&Ticket| self.state.standing(t) != Standing::Finished;
+        let unfinished = |t: &&Ticket| {
+            self.state.standing(t) != Standing::Finished
+                && !(t.cook == "sous" && is_continuation(t))
+        };
         let mut tickets = self.state.tickets.iter().filter(unfinished).peekable();
         if tickets.peek().is_none() {
             let _ = writeln!(out, "None.");
