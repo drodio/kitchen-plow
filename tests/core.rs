@@ -153,6 +153,18 @@ impl Drop for Kitchen {
         }
     }
 }
+/// Waits for `child` to exit. One that never does fails its test by name, instead of holding up the
+/// whole run.
+fn wait_to_exit(child: &mut std::process::Child) -> std::process::ExitStatus {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "still running");
+        thread::sleep(Duration::from_millis(30));
+    }
+}
 /// Closes the kitchen, then puts back its folder and saved project, so a test can stage the
 /// saved state a reopen will find. Close itself deletes the folder.
 fn close_keeping_record(k: &Kitchen) -> PathBuf {
@@ -2185,7 +2197,7 @@ fn a_foreground_open_saves_its_sous_only_once_it_has_checked_in() {
     assert!(fs::read(c.k.instance().join("state.json")).unwrap() == c.state);
     // Its terminal is closed before it checked in.
     unsafe { libc::kill(opened.id() as i32, libc::SIGTERM) };
-    opened.wait().unwrap();
+    wait_to_exit(&mut opened);
     c.k.wait_for_supervisor_exit();
     c.assert_unchanged("its terminal closed");
     fs::remove_file(first_run).unwrap();
@@ -2196,7 +2208,7 @@ fn a_foreground_open_saves_its_sous_only_once_it_has_checked_in() {
     c.k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "sous")["execution"] != *old);
     assert!(fs::read(c.k.instance().join("state.json")).unwrap() != c.state);
     unsafe { libc::kill(opened.id() as i32, libc::SIGTERM) };
-    opened.wait().unwrap();
+    wait_to_exit(&mut opened);
 }
 
 #[test]
@@ -6408,6 +6420,21 @@ fn foreground_open_passes_signals_to_its_sous_and_ends_as_it_did() {
 }
 
 #[test]
+fn the_test_agent_exits_on_a_stop_that_lands_in_a_destructor() {
+    let k = Kitchen::new();
+    let mut open = k
+        .command()
+        .arg("open")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let state = k.wait_for_sous();
+    k.send(agent(&state, "sous"), "STOP_IN_DESTRUCTOR");
+    assert_eq!(wait_to_exit(&mut open).code(), Some(0));
+}
+
+#[test]
 fn one_ctrl_c_reaches_a_foreground_sous_once() {
     use std::os::{fd::FromRawFd, unix::process::CommandExt};
     let k = Kitchen::new();
@@ -8889,12 +8916,12 @@ fn suspend(k: &Kitchen) {
 fn saved_state(k: &Kitchen) -> Value {
     serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap()
 }
-/// The executions that were ever launched.
+/// The executions that were ever launched. Each launch makes its folder first, so one stopped before
+/// its process wrote anything counts too.
 fn launches(k: &Kitchen) -> Vec<PathBuf> {
     let mut launched: Vec<_> = fs::read_dir(k.instance().join("agents"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .filter(|path| path.join("launch-env.json").exists())
         .collect();
     launched.sort();
     launched
@@ -8955,6 +8982,21 @@ fn agents_keep_their_own_login_when_another_accounts_shell_starts_them() {
         let codex = PathBuf::from(env["CODEX_HOME"].as_str().unwrap());
         assert_eq!(codex.file_name().unwrap(), ".codex", "{env}");
     }
+}
+
+#[test]
+fn a_start_that_is_stopped_at_once_counts_as_a_launch() {
+    let k = Kitchen::new();
+    k.open();
+    suspend(&k);
+    let launched = launches(&k);
+    // Its sous exits before it writes anything.
+    fs::write(k.instance().join("exit-resume"), "").unwrap();
+    let mut open = k.command();
+    open.args(["open", "--detach", "--resume"])
+        .output()
+        .unwrap();
+    assert!(launches(&k).len() > launched.len());
 }
 
 #[test]
