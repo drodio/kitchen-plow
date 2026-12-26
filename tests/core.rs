@@ -2055,6 +2055,10 @@ fn a_turn_codex_never_answers_does_not_hold_the_sous_up_for_good() {
     k.call(&["ticket", "coder", "NEVER_ANSWERED"]);
     let first = k.call(&["ticket", "sous", "FIRST"])["ticket"].clone();
     k.wait_up_to(20, |s| ticket_status(s, &first) == "completed");
+    thread::sleep(Duration::from_secs(4));
+    let requests = mock.requests().into_iter();
+    let connections = requests.filter(|r| r["method"] == "initialize").count();
+    assert_eq!(connections, 1);
     // The sous's own does, until kitchen connects anew.
     k.call(&["ticket", "sous", "NEVER_ANSWERED"]);
     let waits = k.call(&["ticket", "sous", "WAITS"])["ticket"].clone();
@@ -2252,7 +2256,10 @@ fn a_supervisor_killed_while_the_sous_moves_leaves_one_sous_and_the_queue() {
         };
         let before = k.call(&["status", "--full"]);
         let old = pid(&before).unwrap();
-        fs::write(k.instance().join("slow-exit"), "1").unwrap();
+        fs::write(k.instance().join("slow-exit"), "3").unwrap();
+        // Neither phase ends before the kill, however slowly the test looks.
+        let slow_window = k.home.path().join("slow-window");
+        fs::write(&slow_window, "").unwrap();
         k.call(&["lead-model", "--backend", "codex"]);
         let seen = k.wait(|s| s["lead_switch"]["phase"] == phase);
         let queued = k.call(&["ticket", "sous", "QUEUED_MIDWAY"])["ticket"].clone();
@@ -2263,6 +2270,7 @@ fn a_supervisor_killed_while_the_sous_moves_leaves_one_sous_and_the_queue() {
             assert!(started.elapsed() < Duration::from_secs(5));
             thread::sleep(Duration::from_millis(10));
         }
+        fs::remove_file(&slow_window).unwrap();
         // It starts a supervisor, which goes on with the move; one that is under way refuses it.
         let _ = k
             .command()

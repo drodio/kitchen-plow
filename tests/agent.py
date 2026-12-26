@@ -78,6 +78,9 @@ launch_env = {k:os.environ.get(k) for k in ['CLAUDE_CODE_CHILD_SESSION','CLAUDE_
 launch_env['rex'] = sorted(k for k in os.environ if k.startswith(('REX_', 'OSC7577_', 'TERM_PROGRAM')))
 (root / 'launch-env.json').write_text(json.dumps(launch_env))
 if sys.argv[1:2] == ['resume']:
+    # A test can hold the window's check-in until it removes this file.
+    while (fixture / 'slow-window').exists():
+        time.sleep(0.05)
     # Opening the thread is what makes the mock app server report the UI's check-in.
     control = Path(os.environ.get('CODEX_HOME', '')) / 'app-server-control'
     (control if control.is_dir() else fixture).joinpath(f'codex-ui-{sys.argv[2]}').touch()

@@ -79,13 +79,17 @@ impl Mail {
     }
     /// Codex refused message `id`. True if it takes others, so there is no use in going on with it.
     fn turned_down(&mut self, id: &str, error: &anyhow::Error) -> bool {
+        let mut last_try = false;
         match self.refused.iter().position(|r| r.id == id) {
             Some(i) if self.refused[i].again => {
                 eprintln!("handing the sous a message: {error:#}");
                 self.refused.remove(i);
                 return true;
             }
-            Some(i) => self.refused[i].again = self.refused[i].took_another,
+            Some(i) => {
+                last_try = self.refused[i].took_another;
+                self.refused[i].again = last_try;
+            }
             None => self.refused.push(Refused {
                 id: id.into(),
                 took_another: false,
@@ -95,7 +99,9 @@ impl Mail {
         // The second offer of a round is no failure of its own.
         if !std::mem::take(&mut self.try_another) {
             self.failed(error);
-            self.try_another = self.trouble.as_ref().is_some_and(|t| t.failures >= TRIES);
+            // A message's last try comes after a pause.
+            let enough = self.trouble.as_ref().is_some_and(|t| t.failures >= TRIES);
+            self.try_another = enough && !last_try;
         }
         false
     }
