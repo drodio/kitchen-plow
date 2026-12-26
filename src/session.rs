@@ -333,6 +333,16 @@ pub fn wait_for_exit(processes: &[(String, crate::platform::Process)]) -> Vec<St
     }
 }
 
+/// What the runtime did with a ticket it was handed.
+pub enum Taken {
+    /// Its turn started.
+    Accepted,
+    /// Proof that it never took it, and why.
+    NotSubmitted(String),
+    /// An error, which proves nothing either way.
+    Unknown(String),
+}
+
 pub enum Lifecycle<'a> {
     Started {
         session: &'a str,
@@ -340,6 +350,8 @@ pub enum Lifecycle<'a> {
     Prompt {
         prompt: Option<&'a str>,
         tickets: Vec<&'a str>,
+        /// The attempt the prompt says it is, for a ticket sent again.
+        attempt: Option<u32>,
     },
     Finished {
         silent: bool,
@@ -393,10 +405,10 @@ pub enum Lifecycle<'a> {
     /// One of Claude's dialogs holds the session (an account choice, the usage-limit menu), marked
     /// with when it opened; `None` once it closes.
     Dialog(Option<String>),
-    /// A posted ticket's turn started, or its prompt was refused for the given reason.
+    /// What became of a posted ticket.
     Delivery {
         ticket: String,
-        refused: Option<String>,
+        taken: Taken,
     },
     /// A posted ticket's claim has had no outcome for `UNCONFIRMED`.
     Unconfirmed {

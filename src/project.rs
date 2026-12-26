@@ -814,6 +814,7 @@ pub fn list(root: &Path) -> Result<serde_json::Value> {
             "resumable": state.map(|s| s.agents.get("sous").is_some_and(crate::claude::can_resume)),
             "state_format": format,
             "supervisor": supervisor,
+            "delivery": state.map(|s| crate::hold::describe(&home, s)),
         }));
     }
     Ok(serde_json::json!({"kitchens":kitchens}))

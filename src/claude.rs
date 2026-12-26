@@ -1,4 +1,4 @@
-use crate::session::{Adapter, Backend, Events, Lifecycle};
+use crate::session::{Adapter, Backend, Events, Lifecycle, Taken};
 use crate::state::{Agent, BlockKind, Report, State, Ticket};
 use crate::{
     binding::{self, Binding, Folder, Refusal, Who},
@@ -23,6 +23,16 @@ pub struct Event<'a> {
     pub transcript: Option<&'a str>,
     pub kind: Lifecycle<'a>,
 }
+/// The attempt a ticket's prompt says it is, from the one line where `deliver` writes that. The
+/// ticket's own text below it may quote another's.
+fn sent_again(prompt: &str) -> Option<u32> {
+    let mut lines = prompt.lines();
+    lines.find(|l| l.starts_with("Kitchen ticket "))?;
+    lines.next().filter(|l| l.starts_with("From: "))?;
+    let line = lines.next()?;
+    let reply = [ANSWER, REPLY, NOTICE].iter().any(|r| line.starts_with(r));
+    crate::attempt::noted(if reply { lines.next()? } else { line })
+}
 pub fn decode<'a>(event: &'a Value, key: &'a str) -> Option<Event<'a>> {
     let p = &event["payload"];
     let prompt = p["prompt_id"].as_str();
@@ -31,6 +41,7 @@ pub fn decode<'a>(event: &'a Value, key: &'a str) -> Option<Event<'a>> {
         "SessionStart" => Lifecycle::Started { session },
         "UserPromptSubmit" => Lifecycle::Prompt {
             prompt,
+            attempt: sent_again(p["prompt"].as_str().unwrap_or("")),
             tickets: p["prompt"]
                 .as_str()
                 .unwrap_or("")
@@ -159,11 +170,11 @@ impl Adapter for Claude {
             .map(|id| id.to_string_lossy());
         let reply = match (&t.reply_to, &selector) {
             _ if t.notice => format!("\n{NOTICE}"),
-            (Some(id), _) => format!(
-                "\nAnswer to your ticket {id}. This is not a new work ticket; do not answer it."
-            ),
+            (Some(id), _) => {
+                format!("\n{ANSWER}{id}. This is not a new work ticket; do not answer it.")
+            }
             (None, Some(p)) => format!(
-                "\nReply when ready: kitchen ticket sous --kitchen-id {} --reply-to {} \"your answer\"",
+                "\n{REPLY}kitchen ticket sous --kitchen-id {} --reply-to {} \"your answer\"",
                 platform::quote(p),
                 t.id
             ),
@@ -180,8 +191,12 @@ impl Adapter for Claude {
         };
         let short = crate::state::short(&t.id);
         // kitchen-view (plugin-view/hooks/view.tsx) draws the row from this text's layout.
-        let text = format!("Kitchen ticket {short}\nFrom: {sender}{reply}\n{}", t.text);
-        post(home, agent, &t.id, &text)?;
+        let again = t.sent_again_note();
+        let text = format!(
+            "Kitchen ticket {short}\nFrom: {sender}{reply}\n{again}{}",
+            t.text
+        );
+        post(home, agent, &t.delivery_key(), &text)?;
         Ok(None)
     }
     fn context(&self, home: &Path, agent: &Agent) -> Option<crate::context::Usage> {
@@ -239,9 +254,11 @@ impl Adapter for Claude {
             let Some(t) = state.tickets.iter().find(|t| t.is_posted_to(a)) else {
                 continue;
             };
-            let refused = match pickup(home, a, &t.id) {
-                Pickup::Accepted => None,
-                Pickup::Refused(why) => Some(why),
+            let key = t.delivery_key();
+            let taken = match pickup(home, a, &key) {
+                Pickup::Accepted => Taken::Accepted,
+                Pickup::NotSubmitted(why) => Taken::NotSubmitted(why),
+                Pickup::Unknown(why) => Taken::Unknown(why),
                 // Only a stalled ticket is queued while posted.
                 Pickup::Claimed if t.status == "queued" => {
                     let ticket = t.id.clone();
@@ -250,7 +267,7 @@ impl Adapter for Claude {
                 }
                 // Once the agent is blocked or its ticket turn started, the event changes nothing.
                 Pickup::Claimed
-                    if claimed_for(home, a, &t.id) > Some(UNCONFIRMED)
+                    if claimed_for(home, a, &key) > Some(UNCONFIRMED)
                         && (a.name == "sous"
                             || (a.ticket_prompt.is_none() && a.blocked.is_none())) =>
                 {
@@ -263,17 +280,17 @@ impl Adapter for Claude {
                 Pickup::Waiting
                     if a.name != "sous"
                         && a.blocked.is_none()
-                        && posted_for(home, a, &t.id) > Some(UNCONFIRMED) =>
+                        && posted_for(home, a, &key) > Some(UNCONFIRMED) =>
                 {
                     let ticket = t.id.clone();
-                    let posted = posted_at(home, a, &t.id);
+                    let posted = posted_at(home, a, &key);
                     facts.push((a.name.clone(), Lifecycle::Unclaimed { ticket, posted }));
                     continue;
                 }
                 Pickup::Waiting | Pickup::Claimed => continue,
             };
             let ticket = t.id.clone();
-            facts.push((a.name.clone(), Lifecycle::Delivery { ticket, refused }));
+            facts.push((a.name.clone(), Lifecycle::Delivery { ticket, taken }));
         }
         Ok(facts)
     }
@@ -647,8 +664,11 @@ const ACCOUNT_VARS: &[&str] = &[
     "AWS_*",
 ];
 
+const ANSWER: &str = "Answer to your ticket ";
+const REPLY: &str = "Reply when ready: ";
 /// The route line of a notice; kitchen-view (plugin-view/hooks/view.tsx) matches it exactly.
-const NOTICE: &str = "Notice: information only. This is not a new work ticket; do not answer it.";
+pub const NOTICE: &str =
+    "Notice: information only. This is not a new work ticket; do not answer it.";
 
 /// Read and Edit allow rules for whole folders. Rule paths are gitignore-style patterns, so a
 /// pattern character in a folder's path could match its siblings too; such a path is refused.
@@ -767,15 +787,24 @@ pub enum Pickup {
     Claimed,
     /// Its prompt's turn started.
     Accepted,
-    Refused(String),
+    /// It says it never submitted the prompt, or a prompt hook dropped it.
+    NotSubmitted(String),
+    /// Submitting gave an error, which can come after Claude took the prompt.
+    Unknown(String),
 }
 pub fn pickup(home: &Path, agent: &Agent, key: &str) -> Pickup {
     let file = |end: &str| mailbox(home, agent).join(format!("{key}.{end}"));
-    match fs::read_to_string(file("refused")) {
-        Ok(reason) => Pickup::Refused(reason),
-        Err(_) if file("accepted").exists() => Pickup::Accepted,
-        Err(_) if file("claimed").exists() => Pickup::Claimed,
-        Err(_) => Pickup::Waiting,
+    let read = |end| fs::read_to_string(file(end)).ok();
+    if let Some(reason) = read("not_submitted") {
+        return Pickup::NotSubmitted(reason);
+    }
+    // An older mod wrote `refused` both for a prompt it never submitted and for one that gave an
+    // error after Claude may have taken it.
+    match read("unknown").or_else(|| read("refused")) {
+        Some(reason) => Pickup::Unknown(reason),
+        None if file("accepted").exists() => Pickup::Accepted,
+        None if file("claimed").exists() => Pickup::Claimed,
+        None => Pickup::Waiting,
     }
 }
 
@@ -832,11 +861,13 @@ pub fn last_check(home: &Path, agent: &Agent) -> Option<String> {
     Some(format!("{} s ago: {doing}", ago.as_secs()))
 }
 
-/// Withdraws a delivery the mod has not claimed yet; true if it was withdrawn before a claim.
-/// The mod claims by renaming the posted file, so removing it first leaves nothing to claim.
+/// Takes back a delivery the mod has not claimed yet; true only if that proves it never will. The
+/// mod claims by renaming the same file, so only one of the two renames can succeed. A file that
+/// is gone, a claim beside it, or any other failure proves nothing.
 pub fn withdraw(home: &Path, agent: &Agent, key: &str) -> bool {
-    let _ = fs::remove_file(mailbox(home, agent).join(format!("{key}.json")));
-    pickup(home, agent, key) == Pickup::Waiting
+    let file = |end: &str| mailbox(home, agent).join(format!("{key}.{end}"));
+    let untouched = || pickup(home, agent, key) == Pickup::Waiting;
+    untouched() && fs::rename(file("json"), file("withdrawn")).is_ok() && untouched()
 }
 
 /// Removes the mailbox of an execution that has stopped or been replaced.
@@ -888,8 +919,12 @@ pub fn hook() -> Result<()> {
             }
             Err(_) => None,
         };
-        if let Some(state) = &state
-            && let Some(agent) = state.agents.values().find(|a| a.execution == execution)
+        // A sous that kitchen open just started isn't in the saved state until it checks in.
+        let starting = crate::supervisor::opening::starting(&home);
+        let states = state.iter().chain(&starting);
+        if let Some((state, agent)) = states
+            .flat_map(|state| state.agents.values().map(move |a| (state, a)))
+            .find(|(_, a)| a.execution == execution)
         {
             let host = crate::supervisor::host_for(&home, state)?;
             if !agent.handle.owns_hook(&*host, platform::parent_pid()) {

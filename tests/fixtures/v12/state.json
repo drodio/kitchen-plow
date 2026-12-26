@@ -1,0 +1,134 @@
+{
+  "agents": {
+    "sous": {
+      "active": null,
+      "backend": "claude",
+      "blocked": null,
+      "busy": false,
+      "context": null,
+      "cwd": "/fixture/project",
+      "effort": null,
+      "execution": "01fddb8d-44df-4471-aea4-2bf646fee797",
+      "handle": {
+        "Hosted": "37190"
+      },
+      "imported": false,
+      "last_observed_turn": null,
+      "model": null,
+      "name": "sous",
+      "paused": null,
+      "permissions": "auto",
+      "prompt": null,
+      "ready": true,
+      "released": null,
+      "reported_turns": null,
+      "role": "sous",
+      "session": "01fddb8d-44df-4471-aea4-2bf646fee797",
+      "startup_deadline": null,
+      "ticket_prompt": null,
+      "transcript": "/fixture/home/kitchens/698e7e91ea969ef1/agents/01fddb8d-44df-4471-aea4-2bf646fee797/saved-transcript.jsonl"
+    },
+    "worker": {
+      "active": "51d40821",
+      "backend": "claude",
+      "blocked": null,
+      "busy": true,
+      "context": null,
+      "cwd": "/fixture/project",
+      "effort": null,
+      "execution": "d6229df8-6adc-49d9-a854-4ba073e8ec5b",
+      "handle": {
+        "Hosted": "37610"
+      },
+      "imported": false,
+      "last_observed_turn": null,
+      "model": null,
+      "name": "worker",
+      "paused": null,
+      "permissions": "auto",
+      "prompt": "8c334e85-1805-447e-9723-5ac574631861",
+      "ready": true,
+      "released": null,
+      "reported_turns": null,
+      "role": "_default",
+      "session": "d6229df8-6adc-49d9-a854-4ba073e8ec5b",
+      "startup_deadline": null,
+      "ticket_prompt": "8c334e85-1805-447e-9723-5ac574631861",
+      "transcript": "/fixture/home/kitchens/698e7e91ea969ef1/agents/d6229df8-6adc-49d9-a854-4ba073e8ec5b/saved-transcript.jsonl"
+    }
+  },
+  "host": "tmux",
+  "lifecycle": [
+    {
+      "agent": "worker",
+      "at": 1798157220,
+      "execution": "d6229df8-6adc-49d9-a854-4ba073e8ec5b",
+      "id": "b5e9f97a-ab27-43c0-b63b-05cbe32236be",
+      "kind": "hired",
+      "reason": "hired"
+    }
+  ],
+  "reports": [
+    {
+      "acknowledged": false,
+      "context": null,
+      "cook": "worker",
+      "execution": "d6229df8-6adc-49d9-a854-4ba073e8ec5b",
+      "id": "f6150c90a3834f3bb574df5fc2985f54",
+      "outcome": "completed",
+      "prompt": null,
+      "received_at": 1798157220,
+      "sent_to": "01fddb8d-44df-4471-aea4-2bf646fee797",
+      "text": "Completed by worker: Kitchen ticket 81fe0790\nFrom: outside\nfirst task",
+      "ticket": "81fe0790"
+    }
+  ],
+  "run_state": "running",
+  "schedules": [],
+  "supervisor": {
+    "boot": "00000000-0000-0000-0000-000000000000",
+    "build": "0.1.0 (local)",
+    "formats": {
+      "request": 8,
+      "state": 12
+    },
+    "id": "042567a5-d8d1-4eec-a2a5-ccc2e087b744",
+    "pid": 37026,
+    "started": 1798157219810594
+  },
+  "suspended": false,
+  "tickets": [
+    {
+      "cook": "worker",
+      "finished_at": 1798157220,
+      "from": "outside",
+      "id": "81fe0790",
+      "origin": null,
+      "queued_at": 1798157220,
+      "reply_to": null,
+      "status": "completed",
+      "text": "first task"
+    },
+    {
+      "cook": "worker",
+      "from": "outside",
+      "id": "51d40821",
+      "origin": null,
+      "queued_at": 1798157220,
+      "reply_to": null,
+      "status": "delivered",
+      "text": "sleep=30 second task"
+    },
+    {
+      "cook": "worker",
+      "from": "outside",
+      "id": "7363ef91",
+      "origin": null,
+      "queued_at": 1798157221,
+      "reply_to": null,
+      "status": "queued",
+      "text": "third task"
+    }
+  ],
+  "version": 12
+}

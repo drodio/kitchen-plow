@@ -251,6 +251,12 @@ pub fn request_timeout(home: &Path, request: &Request, timeout: Duration) -> Res
 pub fn answers(home: &Path) -> bool {
     exchange(home, &Request::Wake, Duration::from_secs(5)).is_ok_and(|line| !line.is_empty())
 }
+/// The build that `home`'s supervisor says it runs; None if it gives no answer, or predates saying.
+pub fn supervisor_build(home: &Path) -> Option<String> {
+    let line = exchange(home, &Request::Wake, Duration::from_secs(5)).ok()?;
+    let answer: Value = serde_json::from_str(&line).ok()?;
+    answer["build"].as_str().map(str::to_owned)
+}
 fn exchange(home: &Path, request: &Request, timeout: Duration) -> Result<String> {
     let mut stream = match UnixStream::connect(crate::runtime::socket_path(home, "control.sock")?) {
         Ok(stream) => stream,

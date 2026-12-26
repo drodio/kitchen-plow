@@ -43,7 +43,11 @@ if "--resume" in sys.argv and os.environ.get("PROFILE_SENTINEL") == "wrong-sessi
 if session == "missing-session":
     sys.exit(1)
 name = os.environ['KITCHEN_AGENT']
+if name == 'sous' and (fixture / 'exit-start').exists():
+    sys.exit(1)
 root = home / 'agents' / execution
+if name == 'sous':
+    (root / 'sous-pid').write_text(str(os.getpid()))
 if sys.argv[1:2] == ['resume']:
     # A real Codex UI takes a moment to start before it opens its thread.
     time.sleep(0.3)
@@ -116,7 +120,7 @@ for key, delivery in deliveries():
     prompt = str(uuid.uuid4())
     hook('UserPromptSubmit', prompt_id=prompt, prompt=text)
     if 'VETO' in text:
-        (mailbox / (key + '.refused')).write_text('a prompt hook dropped it: vetoed')
+        (mailbox / (key + '.not_submitted')).write_text('a prompt hook dropped it: vetoed')
         continue
     (mailbox / (key + '.accepted')).touch()
     if name == 'sous' and text.endswith('\nHOLD_SOUS_TURN'):

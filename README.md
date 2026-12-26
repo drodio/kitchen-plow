@@ -40,6 +40,8 @@ cook, sends the ticket and reads the report.
 | `kitchen open --detach --no-wait` | Same, but returns as soon as the sous starts, without waiting for it to take tickets, so you can click through Claude's first-run screens with `kitchen attach sous`. `kitchen status` shows when it is ready. |
 | `kitchen attach` | Shows every cook, and lets you switch between them. Press Ctrl-b, then d, to leave. |
 | `kitchen suspend` | Stops the kitchen and saves every conversation and queued ticket. `kitchen open --resume` brings it back. |
+| `kitchen hold ID` | Hands out no more work, while agents keep running and new tickets queue. The answer names the tickets that had already gone out. See [Holding deliveries](#holding-deliveries). |
+| `kitchen lift-hold ID` | Removes that hold. |
 | `kitchen close` | Stops the kitchen and deletes its cooks, notes, tickets and reports; it can't be resumed. Your project files and the wiki are kept. Works on a stopped kitchen too. |
 
 `kitchen open` uses exactly the folder you run it in, so each subfolder of a repository can have its own kitchen,
@@ -47,6 +49,10 @@ even inside another kitchen's folder. A subfolder's kitchen is named after the c
 inside it, so `web/` in `myapp` is `myapp-web`, and `web/admin` is `myapp-web-admin`.
 Kitchens in one repository share its wiki and keep their own notes. To get back to a kitchen, run `kitchen open`
 in the folder it was opened in; in a subfolder it opens that subfolder's own kitchen.
+
+Over a kitchen that stopped without closing, `kitchen open` starts a new sous. It is saved only once it has checked
+in: if the open fails before that, the saved kitchen stays exactly as it was, and you can open it again or use
+`kitchen open --resume`.
 
 From a shell, other commands work on the nearest kitchen at or above the folder you run them in. In a Git
 repository the search stops at the checkout's top folder. Outside Git, it is only the current folder's own kitchen.
@@ -75,6 +81,7 @@ You rarely need these. Each prints indented JSON (`--pretty` is still accepted a
 | `kitchen peek eng` | Shows a cook's screen without switching to it. |
 | `kitchen transcript eng` | Prints a cursor; with `--since CURSOR`, what was said to and by a Claude or Codex cook since then, without tool calls or their output. |
 | `kitchen release eng` | Frees a cook that is paused, blocked or idle but still holding a ticket. |
+| `kitchen resend TICKET` | Sends a ticket that was cut off, or that failed, to the same cook once more. The cook is told an earlier try may have run (see [When a ticket is cut off](#when-a-ticket-is-cut-off)). |
 | `kitchen clock-out eng` | Stops a cook and marks its unfinished tickets interrupted. |
 | `kitchen clock-out --idle-only eng` | Stops a cook only when the supervisor finds it idle with no unfinished work. |
 | `kitchen ls` | Lists your kitchens. A kitchen's `attach_command` opens it from any folder; it is `null` while the kitchen is stopped, or before any of its agents runs in the background (a sous opened in your terminal, no cook hired yet). It asks no supervisor, so it also answers for a kitchen whose supervisor is gone; see [What `kitchen ls` reports](#what-kitchen-ls-reports). |
@@ -102,6 +109,8 @@ For each kitchen, from its saved state, with no supervisor asked:
   (compare these, don't read them as times), its `build` and `formats`, and whether that same process is `alive`.
 - `resumable`: whether `kitchen open --resume` has a sous conversation to bring back, its transcript file included; `null`
   when the state can't be read.
+- `delivery`: whether work is handed out (`delivering`), the `holds` that keep it from being (`null` when they can't be
+  read, which also holds), and the recovery whose release it waits for (`awaiting_release`).
 - `state_format`: the format the saved state is stamped with (0 if from before stamps); `null` with no state
   file or when its stamp can't be read. A format this build doesn't support still shows its number.
 
@@ -109,6 +118,39 @@ For `attach_command`, `ls` also checks a running kitchen's host (`tmux has-sessi
 home and runtime folders.
 
 For the build you run: `formats`, the newest `request` and `state` formats it reads, and `operations`, its commands.
+
+### Holding deliveries
+
+`kitchen hold ID` is for a program that must know nothing more goes out: choose an ID for each stop. From its answer on,
+no ticket or report is delivered and no schedule starts a run, also after a restart, until `kitchen lift-hold` has
+named every hold's ID. A report the sous hasn't taken yet waits too. It works whether or not the kitchen is running, and stops no agent or command already at work;
+`kitchen suspend` does that.
+
+- `handed_over` lists the tickets that were delivered before the hold and weren't finished then. It is `null` when the
+  saved state couldn't be read. If the answer is lost, run the same command again: it gives the same list.
+- A command that fails has confirmed nothing, for instance when the running supervisor is from an older build or a
+  waiting report couldn't be taken back. Run it again.
+- A build without `hold` in `kitchen ls`'s `operations` ignores a hold, so don't start the kitchen with one.
+
+`kitchen start-delivery ATTEMPT` hands out the work of a kitchen brought back by a recovery, whose `delivery` in
+`kitchen ls` names the attempt it waits for as `awaiting_release`. Its `code` is `released`; `stopped` while the kitchen
+is held, which leaves the hold and delivers nothing later either; or `unknown_attempt` for any other recovery.
+
+## When a ticket is cut off
+
+Kitchen saves each try at a ticket before it sends it. If a crash, an exit or an error leaves it unsure whether the
+cook took the ticket, it doesn't send it again by itself. In `kitchen status --full`, a ticket's `standing` is:
+
+- `waiting`: goes out when the cook is free. A ticket Kitchen can prove was never taken comes back here.
+- `running`: with the cook now.
+- `finished`: answered. It is never sent again.
+- `failed`: its turn failed, or it never reached the cook.
+- `uncertain`: it may have run in full, in part or not at all. Look at the cook's conversation, then leave it or run
+  `kitchen resend TICKET`. Kitchen keeps it for a week.
+
+`attempts` lists each try, and a report's `attempt` says which one it answers. If the first try answers late, before the
+second is taken, the second is dropped. If both answer, you get both reports, and the later one says the work may have been
+done twice.
 
 ## Worktrees
 
@@ -143,6 +185,9 @@ kitchen update
 
 This replaces `kitchen` with the newest release and restarts running kitchens on it. Your cooks keep running. A
 `kitchen` you built from source can't update itself; install a release instead.
+
+Its answer says `"finished": false` and names the kitchens under `not_restarted` when some still run the old build or
+stayed stopped; `warnings` says what to do about each.
 
 ## Restarting with Rex
 

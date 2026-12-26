@@ -1,4 +1,6 @@
 use super::*;
+mod attempts;
+mod hold;
 mod lifecycle;
 mod liveness;
 mod schedules;
@@ -43,6 +45,8 @@ fn active() -> (TestHome, Supervisor) {
         notice: false,
         queued_at: None,
         finished_at: None,
+        uid: None,
+        attempts: vec![],
     });
     // Each Claude execution the tests name has checked in through its delivery mod.
     for execution in ["main-session", "sous-session", "sous-execution"] {
@@ -73,6 +77,8 @@ fn status_metadata_has_names_states_ids_and_times_but_no_text() {
         notice: false,
         queued_at: Some(1_795_000_100),
         finished_at: None,
+        uid: None,
+        attempts: vec![],
     });
     s.state
         .report("t1", "SECRET REPORT TEXT".into(), "completed");
@@ -1395,10 +1401,11 @@ fn a_claude_ticket_returns_to_the_queue_only_while_unclaimed() {
         s.host = Box::new(CountingHost(Default::default(), true));
         (s.last_liveness, s.state.tickets[0].status) = (None, "queued".into());
         s.tick().unwrap();
-        let posted = fs::read_to_string(mailbox.join("t1.json")).unwrap();
+        let key = s.state.tickets[0].delivery_key();
+        let posted = fs::read_to_string(mailbox.join(format!("{key}.json"))).unwrap();
         assert!(posted.contains(r#""text":"Kitchen ticket t1\nFrom: sous\nwork""#));
         if claimed {
-            fs::create_dir(mailbox.join("t1.claimed")).unwrap();
+            fs::create_dir(mailbox.join(format!("{key}.claimed"))).unwrap();
         }
         s.host = Box::new(CountingHost(Default::default(), false));
         s.last_liveness = None;
@@ -1415,7 +1422,7 @@ fn a_claude_ticket_returns_to_the_queue_only_while_unclaimed() {
     assert_eq!(s.state.tickets[0].status, "interrupted");
 }
 #[test]
-fn a_vetoed_ticket_prompt_fails_once_and_only_acceptance_delivers() {
+fn a_vetoed_ticket_prompt_goes_out_once_more_then_fails_and_only_acceptance_delivers() {
     for name in ["eng", "sous"] {
         let (_home, mut s) = active();
         let mut mailbox = idle_with_queued_ticket(&mut s);
@@ -1427,12 +1434,21 @@ fn a_vetoed_ticket_prompt_fails_once_and_only_acceptance_delivers() {
             s.state.tickets[0].cook = "sous".into();
             (execution, mailbox) = ("sous-session", s.home.join("agents/sous-session/mailbox"));
         }
-        for (outcome, status) in [("refused", "failed"), ("accepted", "delivered")] {
+        for (outcome, status) in [
+            ("not_submitted", "delivering"),
+            ("not_submitted", "failed"),
+            ("accepted", "delivered"),
+        ] {
             s.tick().unwrap();
             // The marker hook runs before a later prompt hook may refuse the prompt.
             s.hook(&json!({"execution":execution,"payload":{"session_id":execution,"hook_event_name":"UserPromptSubmit","prompt_id":"p2","prompt":"Kitchen ticket t1"}}), "test-event");
             assert_eq!(s.state.tickets[0].status, "delivering");
-            fs::write(mailbox.join(format!("t1.{outcome}")), "a hook dropped it").unwrap();
+            let key = s.state.tickets[0].delivery_key();
+            fs::write(
+                mailbox.join(format!("{key}.{outcome}")),
+                "a hook dropped it",
+            )
+            .unwrap();
             s.tick().unwrap();
             s.tick().unwrap();
             let done = if name == "sous" && outcome == "accepted" {
@@ -1441,7 +1457,9 @@ fn a_vetoed_ticket_prompt_fails_once_and_only_acceptance_delivers() {
                 status
             };
             assert_eq!(s.state.tickets[0].status, done);
-            fs::remove_file(mailbox.join("t1.refused")).ok();
+            if status == "delivering" {
+                continue;
+            }
             s.state.tickets[0].status = "queued".into();
             let a = s.state.agents.get_mut(name).unwrap();
             assert!(!a.busy && a.active.is_none() || outcome == "accepted");
@@ -1450,7 +1468,7 @@ fn a_vetoed_ticket_prompt_fails_once_and_only_acceptance_delivers() {
         assert_eq!(s.state.reports.len(), 1);
         assert_eq!(
             s.state.reports[0].text,
-            "Claude refused the ticket: a hook dropped it"
+            "Claude refused the ticket twice: a hook dropped it"
         );
     }
 }
@@ -1687,7 +1705,14 @@ fn a_new_prompt_ends_the_released_turn() {
     s.state.agents.get_mut("eng").unwrap().released = Some("p0".into());
     for (prompt, kept) in [(Some("p0"), true), (None, true), (Some("p1"), false)] {
         let tickets = vec![];
-        s.event("eng", Lifecycle::Prompt { prompt, tickets });
+        s.event(
+            "eng",
+            Lifecycle::Prompt {
+                prompt,
+                tickets,
+                attempt: None,
+            },
+        );
         assert_eq!(s.state.agents["eng"].released.is_some(), kept, "{prompt:?}");
     }
 }
@@ -1913,6 +1938,10 @@ fn tickets_that_share_a_shown_id_differ_by_full_id_in_every_status_reply() {
         );
     }
 }
+/// Where ticket t1 stands.
+fn standing(s: &Supervisor) -> Standing {
+    s.state.standing(&s.state.tickets[0])
+}
 /// Agent `name` with ticket t1 posted and claimed, and t2 queued behind it; returns its mailbox.
 fn claimed_ticket(name: &str) -> (TestHome, Supervisor, PathBuf) {
     let (home, mut s) = active();
@@ -2033,10 +2062,10 @@ fn a_ticket_the_mod_never_takes_blocks_the_cook_and_goes_out_once_released() {
     assert_eq!(s.state.tickets[0].status, "queued");
     assert!(!mailbox.join("t1.json").exists());
     s.tick().unwrap();
-    assert!(mailbox.join("t1.json").exists() && !mailbox.join("t2.json").exists());
+    assert!(mailbox.join("t1-2.json").exists() && !mailbox.join("t2.json").exists());
     assert_eq!(s.state.reports.len(), 1);
     // Stalled again, it is reported again.
-    backdate(&mailbox.join("t1.json"), 300);
+    backdate(&mailbox.join("t1-2.json"), 300);
     s.tick().unwrap();
     assert_eq!(s.state.reports.len(), 2);
 }
@@ -2054,7 +2083,7 @@ fn a_stall_report_carries_the_mods_last_check_record() {
     let taken = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() - 200_000;
     let record = format!("{taken} no check is held up");
     fs::write(mailbox.join("tick"), record).unwrap();
-    backdate(&mailbox.join("t1.json"), 300);
+    backdate(&mailbox.join("t1-2.json"), 300);
     s.tick().unwrap();
     let report = &s.state.reports[1].text;
     let (_, record) = report
@@ -2104,7 +2133,9 @@ fn a_stalled_ticket_claimed_without_an_outcome_is_unconfirmed() {
     fs::write(mailbox.join("t1.refused"), "no").unwrap();
     s.tick().unwrap();
     assert_eq!(blocked_kind(&mut s), Value::Null);
-    assert_eq!(s.state.tickets[0].status, "failed");
+    // An older mod wrote this for an error too, which can come after the prompt was taken.
+    assert_eq!(s.state.tickets[0].status, "interrupted");
+    assert_eq!(standing(&s), Standing::Uncertain);
 }
 
 #[test]
@@ -2129,7 +2160,7 @@ fn an_unclaimed_ticket_returns_to_the_queue_when_the_conversation_or_claude_ends
     assert_eq!(s.state.tickets[0].status, "queued");
     assert!(!mailbox.join("t1.json").exists());
     s.tick().unwrap();
-    assert!(mailbox.join("t1.json").exists());
+    assert!(mailbox.join("t1-2.json").exists());
 
     let (_home, mut s, mailbox) = stalled();
     s.state.agents.get_mut("eng").unwrap().handle = Handle::Hosted("pane".into());
@@ -2184,9 +2215,9 @@ fn a_ticket_refused_during_a_typed_turn_leaves_that_turn_running() {
     typed(&mut s, "PermissionRequest");
     fs::rename(mailbox.join("t1.json"), mailbox.join("t1.claimed")).unwrap();
     s.tick().unwrap();
-    fs::write(mailbox.join("t1.refused"), "the claim gave no answer").unwrap();
+    fs::write(mailbox.join("t1.unknown"), "the submit gave an error").unwrap();
     s.tick().unwrap();
-    assert_eq!(s.state.tickets[0].status, "failed");
+    assert_eq!(s.state.tickets[0].status, "interrupted");
     assert!(s.state.agents["eng"].busy && !mailbox.join("t2.json").exists());
     typed(&mut s, "Stop");
     assert!(s.state.reports.iter().any(|r| r.text == "hi"));
@@ -2263,10 +2294,10 @@ fn an_outcome_after_the_timeout_clears_the_block_it_caused() {
     backdate(&mailbox.join("t1.claimed"), 121);
     s.tick().unwrap();
     assert!(s.state.agents["eng"].blocked.is_some());
-    fs::write(mailbox.join("t1.refused"), "a prompt hook dropped it").unwrap();
+    fs::write(mailbox.join("t1.unknown"), "the submit gave an error").unwrap();
     s.tick().unwrap();
     s.tick().unwrap();
-    assert_eq!(s.state.tickets[0].status, "failed");
+    assert_eq!(s.state.tickets[0].status, "interrupted");
     assert!(s.state.agents["eng"].blocked.is_none());
     assert!(mailbox.join("t2.json").exists());
 }
@@ -3772,7 +3803,7 @@ fn a_sous_ticket_finished_on_delivery_records_when() {
         "sous",
         Lifecycle::Delivery {
             ticket: "t1".into(),
-            refused: None,
+            taken: Taken::Accepted,
         },
     );
     assert_eq!(s.state.tickets[0].status, "completed");

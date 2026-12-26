@@ -37,7 +37,9 @@ pub const VERSION: u64 = 8;
 /// Version 12 retains roster lifecycle history; a version 11 binary would drop it on save.
 /// Version 13 saves the login each agent was hired on; a version 12 binary would drop it on save
 /// and start the agent on whichever login its shell had.
-pub const STATE_VERSION: u64 = 13;
+/// Version 14 saves each ticket's permanent identity and delivery attempts; a version 13 binary
+/// would drop them on save, and with them that a ticket may already have run.
+pub const STATE_VERSION: u64 = 14;
 /// The newest request and state formats a build reads, which are also the ones it writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Formats {
@@ -66,9 +68,24 @@ pub enum Request {
         cwd: PathBuf,
         #[serde(default)]
         terminal_pid: Option<u32>,
+        /// Answer a plain open once its sous has checked in or failed to. A supervisor that
+        /// predates it answers at once, so the CLI still looks for the check-in itself.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        wait: bool,
     },
     Close,
     Suspend,
+    /// Hand out no more work until this hold is lifted.
+    Hold {
+        id: String,
+    },
+    LiftHold {
+        id: String,
+    },
+    /// Hand out the work that waited for the recovery `attempt`.
+    StartDelivery {
+        attempt: String,
+    },
     Hire {
         #[serde(default)]
         backend: Backend,
@@ -127,6 +144,19 @@ pub enum Request {
     Statusline,
     Release {
         name: String,
+    },
+    /// Queue a ticket again whose earlier attempt may not have finished. A supervisor that predates
+    /// it refuses it as an unknown op.
+    Resend {
+        ticket: String,
+    },
+    /// This kitchen's sous is answering `ticket`, from the kitchen whose home is `to`: sent just
+    /// before the answer goes, and once more with `taken` when it has arrived.
+    Replying {
+        ticket: String,
+        to: PathBuf,
+        #[serde(default)]
+        taken: bool,
     },
     Status {
         #[serde(default)]
@@ -225,6 +255,10 @@ pub struct ScheduleAdd {
 #[derive(Serialize)]
 struct Versioned<'a, T> {
     version: u64,
+    /// The build that wrote it, so a reader too old for it can name it. Saved state names its
+    /// supervisor's build instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build: Option<&'a str>,
     #[serde(flatten)]
     body: &'a T,
 }
@@ -233,6 +267,7 @@ struct Versioned<'a, T> {
 pub fn stamp<T: Serialize>(body: &T) -> Result<Value> {
     Ok(serde_json::to_value(Versioned {
         version: VERSION,
+        build: Some(crate::update::version()),
         body,
     })?)
 }
@@ -240,6 +275,7 @@ pub fn stamp<T: Serialize>(body: &T) -> Result<Value> {
 pub fn stamp_state(state: &crate::state::State) -> Result<Value> {
     Ok(serde_json::to_value(Versioned {
         version: STATE_VERSION,
+        build: None,
         body: state,
     })?)
 }
@@ -256,8 +292,22 @@ pub fn read_state(value: Value, what: &str) -> Result<crate::state::State> {
 fn read_up_to<T: DeserializeOwned>(value: Value, what: &str, newest: u64) -> Result<T> {
     let version = version_of(&value, what)?;
     if version > newest {
+        let build = [&value["build"], &value["supervisor"]["build"]]
+            .into_iter()
+            .find_map(Value::as_str);
+        let (writer, needed) = match build {
+            Some(build) => (
+                format!("kitchen {build}"),
+                format!("kitchen {build} or newer"),
+            ),
+            None => (
+                "a newer kitchen that didn't record its build".into(),
+                "the kitchen that wrote it, or a newer one".into(),
+            ),
+        };
         bail!(
-            "UNSUPPORTED: {what} uses kitchen format version {version}, but this kitchen reads up to version {newest}; run kitchen update so every kitchen binary is current"
+            "UNSUPPORTED: {what} uses kitchen format version {version}, written by {writer}, but this is kitchen {}, which reads up to version {newest}. Use {needed}. kitchen update helps only if the newest release is at least that new.",
+            crate::update::version()
         );
     }
     serde_json::from_value(value).with_context(|| format!("invalid {what}"))
@@ -283,8 +333,13 @@ pub fn decode_request(line: &str, kitchen: &str) -> Result<Request> {
     let version = version_of(&value, "request")?;
     if version > VERSION {
         let pid = std::process::id();
+        let own = crate::update::version();
+        let sender = match value["build"].as_str() {
+            Some(build) => format!("kitchen {build}"),
+            None => "a kitchen that didn't say its build".into(),
+        };
         bail!(
-            "UNSUPPORTED: this kitchen's supervisor (pid {pid}) runs an older build and reads up to format version {VERSION}, but the request uses version {version}. Restart it with kill {pid}, then kitchen --kitchen-id {kitchen} open --resume."
+            "UNSUPPORTED: this kitchen's supervisor (pid {pid}) runs an older build, kitchen {own}, and reads up to format version {VERSION}, but the request from {sender} uses version {version}. Restart it with kill {pid}, then kitchen --kitchen-id {kitchen} open --resume."
         );
     }
     let op = value.get("op").cloned().unwrap_or(Value::Null);
@@ -301,12 +356,16 @@ pub fn decode_request(line: &str, kitchen: &str) -> Result<Request> {
 
 /// Returns a supervisor response line as JSON, or its error message as an error.
 pub fn decode_response(line: &str) -> Result<Value> {
-    let response: Value = read(
+    let mut response: Value = read(
         serde_json::from_str(line).context("invalid supervisor response")?,
         "supervisor response",
     )?;
     if let Some(error) = response.get("error") {
         bail!("{}", error.as_str().unwrap_or("request failed"));
+    }
+    // Only a version error uses it, and commands print the answer.
+    if let Some(response) = response.as_object_mut() {
+        response.remove("build");
     }
     Ok(response)
 }
@@ -355,6 +414,9 @@ mod tests {
             let mut encoded = stamp(&request).unwrap();
             assert_eq!(encoded["version"], json!(VERSION));
             encoded.as_object_mut().unwrap().remove("version");
+            // The build says who sent it, should the version be refused.
+            assert_eq!(encoded["build"], "0.1.0 (local)");
+            encoded.as_object_mut().unwrap().remove("build");
             assert_eq!(encoded, serde_json::from_str::<Value>(line).unwrap());
         }
     }
@@ -363,13 +425,13 @@ mod tests {
     fn requests_round_trip_with_wire_names_and_defaults() {
         assert_eq!(
             stamp(&Request::ClockOut { name: "eng".into() }).unwrap(),
-            json!({"version":VERSION,"op":"clock-out","name":"eng"})
+            json!({"version":VERSION,"build":"0.1.0 (local)","op":"clock-out","name":"eng"})
         );
         let idle = Request::ClockOutIdle { name: "eng".into() };
         let encoded = stamp(&idle).unwrap();
         assert_eq!(
             encoded,
-            json!({"version":VERSION,"op":"clock-out-idle","name":"eng"})
+            json!({"version":VERSION,"build":"0.1.0 (local)","op":"clock-out-idle","name":"eng"})
         );
         assert_eq!(decode_request(&encoded.to_string(), KITCHEN).unwrap(), idle);
         // Fields an older client never sent fall back to their defaults.
@@ -391,6 +453,11 @@ mod tests {
         );
         for request in [
             Request::Wake,
+            Request::Hold { id: "stop".into() },
+            Request::LiftHold { id: "stop".into() },
+            Request::StartDelivery {
+                attempt: "a1".into(),
+            },
             Request::Open {
                 resume: true,
                 attach: false,
@@ -398,6 +465,7 @@ mod tests {
                 effort: None,
                 cwd: "/w".into(),
                 terminal_pid: Some(42),
+                wait: false,
             },
             Request::Status { full: true },
             Request::StatusMetadata,
@@ -419,6 +487,27 @@ mod tests {
     }
 
     #[test]
+    fn a_version_refusal_names_both_builds() {
+        let refused = |result: Result<()>| format!("{:#}", result.unwrap_err());
+        let request = json!({"version":VERSION + 1,"build":"9.1.0 (77)","op":"wake"});
+        let response = json!({"version":VERSION + 1,"build":"9.1.0 (77)","ok":true});
+        let state = json!({"version":STATE_VERSION + 1,"supervisor":{"build":"9.1.0 (77)"}});
+        for error in [
+            refused(decode_request(&request.to_string(), KITCHEN).map(drop)),
+            refused(decode_response(&response.to_string()).map(drop)),
+            refused(read_state(state, "state file").map(drop)),
+        ] {
+            assert!(error.contains("kitchen 9.1.0 (77)"), "{error}");
+            assert!(error.contains("kitchen 0.1.0 (local)"), "{error}");
+        }
+        // A build that recorded nothing is said to be unknown, and no update is promised.
+        let error =
+            refused(read_state(json!({"version":STATE_VERSION + 1}), "state file").map(drop));
+        assert!(error.contains("didn't record its build"), "{error}");
+        assert!(!error.contains("run kitchen update"), "{error}");
+    }
+
+    #[test]
     fn newer_versions_are_refused_by_name() {
         let next = VERSION + 1;
         let error =
@@ -427,7 +516,7 @@ mod tests {
         assert_eq!(
             format!("{error:#}"),
             format!(
-                "UNSUPPORTED: this kitchen's supervisor (pid {pid}) runs an older build and reads up to format version {VERSION}, but the request uses version {next}. Restart it with kill {pid}, then kitchen --kitchen-id {KITCHEN} open --resume."
+                "UNSUPPORTED: this kitchen's supervisor (pid {pid}) runs an older build, kitchen 0.1.0 (local), and reads up to format version {VERSION}, but the request from a kitchen that didn't say its build uses version {next}. Restart it with kill {pid}, then kitchen --kitchen-id {KITCHEN} open --resume."
             )
         );
         let error = decode_response(&json!({"version":next,"ok":true}).to_string()).unwrap_err();
@@ -548,7 +637,7 @@ mod tests {
             Some("claude-work")
         );
         let saved = stamp_state(&state).unwrap();
-        assert_eq!(saved["version"], json!(13));
+        assert_eq!(saved["version"], json!(14));
         assert_eq!(saved["agents"]["worker"]["account"], "claude-work");
     }
 
@@ -560,7 +649,7 @@ mod tests {
         ));
         let state = read_state(serde_json::from_str(input).unwrap(), "state file").unwrap();
         let saved = stamp_state(&state).unwrap();
-        assert_eq!(saved["version"], json!(13));
+        assert_eq!(saved["version"], json!(14));
         let worker = &saved["agents"]["worker"];
         assert_eq!(worker["account"], "claude-work");
         assert_eq!(
