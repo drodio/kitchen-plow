@@ -398,6 +398,11 @@ working on its current login. If a replacement cannot resume, Kitchen keeps the 
 the failed replacement, and shows the startup error in status. Run `kitchen open --resume` after it exits to restore
 the previous login, or use `kitchen move --cutover` to retry the change or select another login.
 
+`kitchen lead-model opus` restarts the sous on another Claude model in the same way: at once, on its account, with its
+conversation, waiting tickets and unread reports. `kitchen lead-model` alone goes back to Claude Code's default model.
+The model in `kitchen status` changes once Claude checks in; after a failed change, `kitchen open --resume` restores the
+previous one.
+
 Kitchen saves the login each Claude or Codex agent is hired on or moved to, and starts it on that one again whichever
 shell runs `kitchen open`. Your own login for a kitchen is the one its sous was opened on: another `CLAUDE_CONFIG_DIR` or
 `CODEX_HOME` in the shell that starts the supervisor later has no effect, and when Claude keeps your login in its folder,

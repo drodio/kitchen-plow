@@ -87,10 +87,20 @@ pub struct RunsOn {
     pub account: Option<String>,
 }
 
-/// An account change stays separate from the effective account until the new lead checks in.
+/// The model a session runs on; none is Claude Code's own default.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunsModel {
+    pub name: Option<String>,
+}
+
+/// A change of account or model stays separate from the effective one until the new lead checks in.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LeadCutover {
     pub account: Option<String>,
+    /// The model to change to; none keeps the sous's own. A supervisor from before this field drops
+    /// it and restarts the sous on the model it had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<RunsModel>,
     pub phase: CutoverPhase,
     pub interrupted: bool,
     /// This execution belongs to a rejected replacement, even while an explicit retry stops it.
