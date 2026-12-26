@@ -151,7 +151,16 @@ impl Supervisor {
             if opens {
                 self.clear_unfinished_open()?;
             }
-            if opens || matches!(request, Request::Close | Request::Suspend) {
+            // An open that finds the sous up starts nothing, so its cooks go on coming back.
+            let restarts = match request {
+                Request::Open { resume: true, .. } | Request::Close | Request::Suspend => true,
+                Request::Open { .. } => {
+                    let lead = self.state.agents.get("sous").cloned();
+                    !lead.is_some_and(|a| a.handle.alive(&mut *self.host))
+                }
+                _ => false,
+            };
+            if restarts {
                 self.drop_attempt()?;
             }
             return Ok(());

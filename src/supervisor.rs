@@ -1432,6 +1432,7 @@ impl Supervisor {
             Some(pid) => Handle::Terminal(platform::Process::capture(pid)?),
             None => Handle::Hosted(self.host.start(&launch)?),
         };
+        recovery::reached(&self.home, name, "started");
         if let Some(plan) = &mut a.cutover {
             // The new process has not checked in yet. Keep reporting the previous account until
             // Claude confirms it reopened the same conversation on the new launch.
@@ -2935,6 +2936,10 @@ impl Supervisor {
             if s.paused.is_some() || (ended.is_none() && now < s.next_run) {
                 continue;
             }
+            // A run for a cook that is coming back waits for it, rather than being skipped.
+            if self.resumes_later(&s.to) {
+                continue;
+            }
             let mut s = s.clone();
             let counted = ended.map(|(id, status)| count(&mut s, id, &status));
             // Why it pauses, and the notice that tells the sous.
@@ -3410,6 +3415,13 @@ impl Supervisor {
         }
         // Hooks may confirm a send or finish a turn while the supervisor is down.
         self.drain_events()?;
+        // One taken back by a supervisor that ended before it saved that never ran.
+        for a in self.state.agents.values_mut() {
+            let posted = self.state.tickets.iter().find(|t| t.is_posted_to(a));
+            if posted.is_some_and(|t| claude::withdrawn(&self.home, a, &t.delivery_key())) {
+                requeue_unclaimed(&self.home, a, &mut self.state.tickets);
+            }
+        }
         // Only a send without a confirmed prompt has an uncertain outcome. A Claude ticket still
         // posted, or already claimed, stays for the agent's mod to settle. One with nothing in the
         // mailbox may have been sent by a build from before it, so like any other it is reported,

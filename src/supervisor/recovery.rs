@@ -36,6 +36,9 @@ pub(super) struct Attempt {
     permissions: Permissions,
     /// It is being stopped, so it is never saved.
     ending: bool,
+    /// When this supervisor last looked whether it runs.
+    #[serde(skip)]
+    looked: Option<Instant>,
 }
 
 fn read(home: &Path) -> Result<Option<Attempt>> {
@@ -99,7 +102,7 @@ pub fn unsupported(home: &Path) -> Result<Option<Value>> {
 
 /// Where a test can kill the supervisor: `die-at` in the kitchens' root names the agent and point.
 #[cfg(feature = "test-host")]
-fn reached(home: &Path, agent: &str, point: &str) {
+pub(super) fn reached(home: &Path, agent: &str, point: &str) {
     let file = crate::project::kitchen_root(home).map(|root| root.join("die-at"));
     if let Some(file) = file
         && fs::read_to_string(&file).is_ok_and(|named| named == format!("{agent} {point}"))
@@ -110,7 +113,7 @@ fn reached(home: &Path, agent: &str, point: &str) {
     }
 }
 #[cfg(not(feature = "test-host"))]
-fn reached(_: &Path, _: &str, _: &str) {}
+pub(super) fn reached(_: &Path, _: &str, _: &str) {}
 
 fn wait_seconds() -> u64 {
     #[cfg(feature = "test-host")]
@@ -251,6 +254,9 @@ impl Supervisor {
             }
             said["attempt"] = Value::Null;
             return Ok(Some(said));
+        }
+        if let Err(e) = self.not_held() {
+            return Ok(Some(refusal(&e)));
         }
         self.queue_cooks();
         let unreleased = self.state.recovery.as_ref().filter(|r| !r.released);
@@ -404,6 +410,7 @@ impl Supervisor {
             process: None,
             permissions,
             ending: false,
+            looked: None,
         };
         write(&self.home, &attempt)?;
         self.attempt = Some(attempt);
@@ -434,10 +441,7 @@ impl Supervisor {
     fn checked_in(&mut self) -> Result<bool> {
         let attempt = self.attempt.clone().context("no attempt in progress")?;
         let name = &attempt.agent;
-        let saved = self.state.agents.get(name);
-        let Some(saved) = saved.filter(|a| a.execution == attempt.replaces) else {
-            return Err(refuse("busy", format!("{name} was changed meanwhile.")));
-        };
+        let saved = self.state.agents.get(name).context("no such agent")?;
         let mut opened = false;
         for (_, event) in self.waiting_events()? {
             if event["execution"] != attempt.execution
@@ -454,9 +458,11 @@ impl Supervisor {
             opened = true;
         }
         let ready = opened && claude::ready_in(&self.home, &attempt.execution);
-        let look = (self.last_liveness).is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+        let look = (attempt.looked).is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
         if ready || look {
-            self.last_liveness = Some(Instant::now());
+            if let Some(attempt) = &mut self.attempt {
+                attempt.looked = Some(Instant::now());
+            }
             if !attempt.handle.alive(&mut *self.host) {
                 let text = format!("{name}'s Claude exited before it checked in.");
                 return Err(refuse("start_timed_out", text));
@@ -598,7 +604,7 @@ impl Supervisor {
         a.handle = attempt.handle.clone();
         a.permissions = attempt.permissions;
         a.startup_deadline = Some(crate::pause::now() + opening::WAIT);
-        (a.ready, a.busy, a.blocked) = (false, false, None);
+        (a.ready, a.busy, a.blocked, a.restarting) = (false, false, None, false);
         (a.prompt, a.ticket_prompt, a.active, a.released) = (None, None, None, None);
         if name == "sous" {
             let unread = (self.state.reports.iter_mut()).filter(|r| !r.acknowledged);
@@ -675,6 +681,19 @@ impl Supervisor {
         let Some(name) = self.to_resume.front().cloned() else {
             return Ok(());
         };
+        let clocked_out = |t: &Attempt| {
+            let cook = self.state.agents.get(&t.agent);
+            cook.is_none_or(|a| a.execution != t.replaces)
+        };
+        if self.attempt.as_ref().is_some_and(clocked_out) {
+            // Clocked out or hired again meanwhile, so there is nobody to bring back.
+            self.to_resume.pop_front();
+            self.attempt = None;
+            return self.finish_attempt(false).or_else(|e| {
+                eprintln!("{e:#}");
+                Ok(())
+            });
+        }
         let step = if self.attempt.is_some() {
             self.checked_in().and_then(|ready| {
                 if ready {
@@ -682,6 +701,8 @@ impl Supervisor {
                 }
                 Ok(ready)
             })
+        } else if hold::held(&self.home) {
+            return Ok(());
         } else {
             self.begin_cook(&name)
         };

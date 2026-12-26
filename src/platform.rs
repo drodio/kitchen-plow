@@ -507,9 +507,10 @@ fn processes() -> Vec<(u32, Vec<String>, String)> {
         })
         .collect()
 }
-/// Every visible process as its pid and its command line, joined with spaces.
+/// Every visible process as its pid and its command line, joined with spaces, and then, with
+/// `environment`, the variables it was started with.
 #[cfg(target_os = "linux")]
-fn command_lines() -> Result<Vec<(u32, String)>> {
+fn command_lines(environment: bool) -> Result<Vec<(u32, String)>> {
     let mut found = Vec::new();
     for entry in fs::read_dir("/proc")?.flatten() {
         // Other files, and processes that have just exited, have none.
@@ -517,17 +518,21 @@ fn command_lines() -> Result<Vec<(u32, String)>> {
             .file_name()
             .to_str()
             .and_then(|name| name.parse().ok())
-            && let Ok(line) = fs::read(entry.path().join("cmdline"))
+            && let Ok(mut line) = fs::read(entry.path().join("cmdline"))
         {
+            if environment {
+                line.extend(fs::read(entry.path().join("environ")).unwrap_or_default());
+            }
             found.push((pid, String::from_utf8_lossy(&line).replace('\0', " ")));
         }
     }
     Ok(found)
 }
 #[cfg(not(target_os = "linux"))]
-fn command_lines() -> Result<Vec<(u32, String)>> {
+fn command_lines(environment: bool) -> Result<Vec<(u32, String)>> {
+    let list = if environment { "-axwwE" } else { "-axww" };
     let out = Command::new("ps")
-        .args(["-axww", "-o", "pid=,args="])
+        .args([list, "-o", "pid=,args="])
         .output()?;
     if !out.status.success() {
         bail!("kitchen can't list the running processes: ps failed");
@@ -539,10 +544,10 @@ fn command_lines() -> Result<Vec<(u32, String)>> {
     let lines = String::from_utf8_lossy(&out.stdout);
     Ok(lines.lines().filter_map(split).collect())
 }
-/// Every process whose command line names `execution`, this one aside. The shell and the host's
-/// command that start an agent do, as Claude and Antigravity themselves do.
+/// Every process whose command line or environment names `execution`, this one aside: what starts
+/// the agent, the agent, and what it has started.
 pub fn naming(execution: &str) -> Result<Vec<Process>> {
-    let named = command_lines()?
+    let named = command_lines(true)?
         .into_iter()
         .filter(|(pid, line)| *pid != std::process::id() && line.contains(execution));
     // One that has exited since has no start time.
@@ -562,7 +567,10 @@ pub fn agents_of(home: &Path) -> Result<Vec<(u32, String)>> {
         let (execution, _) = rest.split_once("/settings.json")?;
         Some((pid, execution.to_owned()))
     };
-    Ok(command_lines()?.into_iter().filter_map(agent).collect())
+    Ok(command_lines(false)?
+        .into_iter()
+        .filter_map(agent)
+        .collect())
 }
 /// Every visible process as its pid, argv and environment text. ps joins argv with spaces, so
 /// only a command ending in ` supervisor` is split back out; its program path may hold spaces.

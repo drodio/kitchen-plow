@@ -376,12 +376,14 @@ fn ensure_supervisor(
 fn resume_only(home: &std::path::Path) -> Result<Value> {
     use supervisor::recovery::{coded, unsupported};
     let exe = fs::canonicalize(env::current_exe()?)?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let patience = Duration::from_secs(20);
+    let mut deadline = std::time::Instant::now() + patience;
     let mut failures = 0;
     loop {
         if let Some(answer) = unsupported(home)? {
             return Ok(answer);
         }
+        let asked = std::time::Instant::now();
         match ensure_supervisor(home, &exe, supervisor::Start::ResumeOnly) {
             // Longer than its checks and the wait for the check-in can take together.
             Ok(_) => match platform::answer(home, &Request::ResumeOnly, Duration::from_secs(240)) {
@@ -389,8 +391,18 @@ fn resume_only(home: &std::path::Path) -> Result<Value> {
                     return Ok(coded("version_unsupported", format!("{e:#}")));
                 }
                 Some(answer) => return answer,
-                // It was ending as we asked.
-                None => {}
+                // It was ending as we asked, or was killed while we waited for its answer.
+                None if asked.elapsed() < Duration::from_secs(1) => {}
+                None => {
+                    failures += 1;
+                    if failures >= 3 {
+                        bail!(
+                            "kitchen's supervisor ended three times without an answer; see supervisor.log in {}",
+                            home.display()
+                        );
+                    }
+                    deadline = std::time::Instant::now() + patience;
+                }
             },
             Err(e) => {
                 // One that lost the locks to another caller's is no failure.

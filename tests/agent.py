@@ -107,8 +107,9 @@ def hook(event, **fields):
 transcript = root / 'saved-transcript.jsonl'
 transcript.touch()
 hook('SessionStart', transcript_path=str(transcript))
-# A test can hold the check-in, as Claude's first-run screens do, until it removes this file.
-while (fixture / 'first-run').exists():
+# A test can hold the check-in, as Claude's first-run screens do, until it removes this file; the
+# second is for one agent.
+while (fixture / 'first-run').exists() or (fixture / f'first-run-{name}').exists():
     time.sleep(0.05)
 (mailbox / 'ready').write_text('test')
 def deliveries():

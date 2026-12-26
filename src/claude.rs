@@ -883,11 +883,21 @@ pub fn last_check(home: &Path, agent: &Agent) -> Option<String> {
 
 /// Takes back a delivery the mod has not claimed yet; true only if that proves it never will. The
 /// mod claims by renaming the same file, so only one of the two renames can succeed. A file that
-/// is gone, a claim beside it, or any other failure proves nothing.
+/// is gone, a claim beside it, or any other failure proves nothing. One already taken back, by a
+/// supervisor that ended before it saved that, still counts.
 pub fn withdraw(home: &Path, agent: &Agent, key: &str) -> bool {
     let file = |end: &str| mailbox(home, agent).join(format!("{key}.{end}"));
     let untouched = || pickup(home, agent, key) == Pickup::Waiting;
-    untouched() && fs::rename(file("json"), file("withdrawn")).is_ok() && untouched()
+    untouched()
+        && (fs::rename(file("json"), file("withdrawn")).is_ok() || withdrawn(home, agent, key))
+        && untouched()
+}
+/// Whether kitchen took the delivery for `key` back and hasn't posted it again.
+pub fn withdrawn(home: &Path, agent: &Agent, key: &str) -> bool {
+    mailbox(home, agent)
+        .join(format!("{key}.withdrawn"))
+        .exists()
+        && !posted(home, agent, key)
 }
 
 /// Removes the mailbox of an execution that has stopped or been replaced.
