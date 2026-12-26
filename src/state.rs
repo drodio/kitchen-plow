@@ -135,6 +135,9 @@ pub struct LeadSwitch {
     /// The old sous was in a turn when it was stopped.
     #[serde(default)]
     pub interrupted: bool,
+    /// Codex didn't confirm that it stopped that turn.
+    #[serde(default)]
+    pub unstopped: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

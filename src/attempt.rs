@@ -166,6 +166,13 @@ impl Ticket {
             self.status = "queued".into();
         }
     }
+    /// The attempt just prepared never went out, so the ticket waits with it.
+    pub fn not_sent(&mut self) {
+        if let Some(a) = self.attempts.last_mut() {
+            (a.outcome, a.execution, a.prepared_at) = (Outcome::Queued, None, None);
+        }
+        self.status = "queued".into();
+    }
     /// Whether the runtime didn't submit the attempt before the latest either.
     pub fn not_submitted_before(&self) -> bool {
         let mut sent = (self.attempts.iter().rev()).filter(|a| a.execution.is_some());

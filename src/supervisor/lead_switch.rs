@@ -18,8 +18,25 @@ const FILE: &str = "sous-handoff.md";
 const QUOTED: usize = 16;
 const QUOTED_CHARS: usize = 3000;
 
+/// How long to leave Codex alone after it refused the sous a turn.
+const RETRY: Duration = Duration::from_secs(10);
+
+/// What this supervisor knows of a sous on its way between backends, or on Codex, beyond the saved
+/// state.
+#[derive(Default)]
+pub(super) struct Progress {
+    stop: Option<Stop>,
+    /// Why the new sous won't start.
+    problem: Option<String>,
+    /// When the new sous's process was last looked for.
+    looked: Option<Instant>,
+    /// The old sous is being resumed after the new one failed.
+    pub(super) restoring: bool,
+    /// When Codex last refused the sous a turn.
+    pub(super) refused: Option<Instant>,
+}
 /// The old sous was told to stop, and its process hadn't exited yet.
-pub(super) struct Stop {
+struct Stop {
     process: Option<platform::Process>,
     since: Instant,
 }
@@ -87,8 +104,15 @@ impl Supervisor {
                 None => bail!("the sous already runs on {}", title(backend)),
             };
         }
-        let pending = (old.cutover.as_ref()).is_some_and(|p| p.phase != CutoverPhase::Failed);
-        if pending || old.moving || old.carry || self.awaits_relaunch(old) || self.relaunching() {
+        let old = old.clone();
+        let pending = (old.cutover.as_ref()).is_some_and(|p| p.phase != CutoverPhase::Failed)
+            || old.moving
+            || old.carry
+            || old.restarting
+            || self.relaunching()
+            // One that has exited has no mailbox either, but nothing is going to restart it.
+            || (self.awaits_relaunch(&old) && old.handle.alive(&mut *self.host));
+        if pending {
             bail!("the sous already has a restart or a change of account or model pending");
         }
         if !old.cwd.is_dir() {
@@ -135,13 +159,18 @@ impl Supervisor {
             phase: SwitchPhase::Stopping,
             other: Box::new(new),
             interrupted: false,
+            unstopped: false,
         });
+        // A kitchen whose resume failed is still marked suspended, and does nothing until it isn't.
+        let was = (self.state.suspended, self.state.run_state);
+        (self.state.suspended, self.state.run_state) = (false, Some(RunState::Running));
         if let Err(error) = self.save() {
             self.state.lead_switch = None;
+            (self.state.suspended, self.state.run_state) = was;
             return Err(error);
         }
-        self.lead_stop = None;
-        self.lead_problem = None;
+        self.lead.stop = None;
+        self.lead.problem = None;
         Ok(told)
     }
     /// Takes a switch in progress one step further.
@@ -156,7 +185,7 @@ impl Supervisor {
         }
     }
     fn stop_old_lead(&mut self) -> Result<()> {
-        let Some(stop) = &self.lead_stop else {
+        let Some(stop) = &self.lead.stop else {
             let old = self.state.agents["sous"].clone();
             let interrupted = old.prompt.is_some()
                 || old.released.is_some()
@@ -165,8 +194,11 @@ impl Supervisor {
             self.save()?;
             // A Codex turn goes on without its window. One that can't be reached doesn't hold the
             // switch up: this may be the way off a Codex that no longer answers.
-            for warning in self.codex.interrupt(&old) {
-                eprintln!("moving the sous: {warning}");
+            let warnings = self.codex.interrupt(&old);
+            if !warnings.is_empty() {
+                eprintln!("moving the sous: {}", warnings.join("; "));
+                self.state.lead_switch.as_mut().unwrap().unstopped = true;
+                self.save()?;
             }
             let process = old.handle.process(&*self.host);
             if let Err(error) = old.handle.stop(&mut *self.host)
@@ -174,7 +206,7 @@ impl Supervisor {
             {
                 return self.keep_lead(&format!("it could not be stopped: {error:#}"));
             }
-            self.lead_stop = Some(Stop {
+            self.lead.stop = Some(Stop {
                 process,
                 since: Instant::now(),
             });
@@ -192,12 +224,12 @@ impl Supervisor {
             }
             return self.keep_lead("its process did not exit");
         }
-        self.lead_stop = None;
+        self.lead.stop = None;
         self.replace_old_lead()
     }
     /// Gives a switch up before the old sous has stopped.
     fn keep_lead(&mut self, why: &str) -> Result<()> {
-        self.lead_stop = None;
+        self.lead.stop = None;
         let switch = self.state.lead_switch.take().context("no switch")?;
         self.state.untracked(
             "sous",
@@ -214,6 +246,7 @@ impl Supervisor {
     fn replace_old_lead(&mut self) -> Result<()> {
         self.drain_events()?;
         let reason = "the sous was stopped to move it to another backend";
+        let turn = self.state.agents["sous"].prompt.clone();
         if self.state.agents["sous"].backend == Backend::Claude {
             self.settle("sous", reason);
         } else {
@@ -225,7 +258,9 @@ impl Supervisor {
         let switch = self.state.lead_switch.as_mut().context("no switch")?;
         let old = self.state.agents.get_mut("sous").unwrap();
         (old.ready, old.startup_deadline, old.blocked) = (false, None, None);
-        (old.prompt, old.released) = (None, None);
+        // A Codex turn that couldn't be stopped stays on record, to be stopped when Codex answers.
+        let turn = turn.filter(|_| switch.unstopped);
+        (old.busy, old.prompt, old.released) = (turn.is_some(), turn, None);
         std::mem::swap(old, &mut switch.other);
         switch.phase = SwitchPhase::Starting;
         // No longer the old sous, but the new one, which hasn't started.
@@ -272,7 +307,7 @@ impl Supervisor {
     }
     /// Why the new sous won't take over, if it won't.
     fn new_lead_problem(&mut self) -> Option<String> {
-        if let Some(problem) = self.lead_problem.take() {
+        if let Some(problem) = self.lead.problem.take() {
             return Some(problem);
         }
         let new = &self.state.agents["sous"];
@@ -283,10 +318,10 @@ impl Supervisor {
             });
         }
         if !matches!(new.handle, Handle::Starting) {
-            if (self.lead_looked).is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            if (self.lead.looked).is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
                 return None;
             }
-            self.lead_looked = Some(Instant::now());
+            self.lead.looked = Some(Instant::now());
             return (!new.handle.alive(&mut *self.host))
                 .then(|| "It exited before it checked in.".into());
         }
@@ -297,13 +332,13 @@ impl Supervisor {
     pub(super) fn lead_failed(&mut self, why: &str) -> bool {
         let starting = self.starting_lead();
         if starting {
-            self.lead_problem = Some(why.into());
+            self.lead.problem = Some(why.into());
         }
         starting
     }
     /// Stops the new sous and puts the old one back on record, still stopped.
     fn drop_new_lead(&mut self) -> Result<Agent> {
-        self.lead_problem = None;
+        self.lead.problem = None;
         let new = self.state.agents["sous"].clone();
         let process = new.handle.process(&*self.host);
         let _ = self.codex.retire(&new);
@@ -331,7 +366,7 @@ impl Supervisor {
         if let Err(error) = self.drop_new_lead() {
             // Never two at once. The switch stays, and this is tried again.
             eprintln!("moving the sous back: {error:#}");
-            self.lead_problem = Some(why.into());
+            self.lead.problem = Some(why.into());
             return Ok(());
         }
         self.save()?;
@@ -342,7 +377,14 @@ impl Supervisor {
             plan.model = None;
         }
         eprintln!("the sous could not move to {to}: {why}");
-        match self.resume_checked("sous", None, None) {
+        self.lead.restoring = true;
+        let resumed = self.resume_checked("sous", None, None);
+        self.lead.restoring = false;
+        match resumed {
+            Ok(result) if result["resumed"] != true => self.tell_lead(format!(
+                "You are this kitchen's new sous, on {from}. Kitchen could not start one on {to}, and then could not reopen the old sous's conversation on {from} either. Tell the head chef. Read {} first: it says what was in progress. Then go on from there, and check what already happened before repeating any action. Waiting tickets and unread reports follow as messages.\nWhat went wrong on {to}: {why}",
+                self.home.join("notes").join(FILE).display(),
+            )),
             Ok(_) => self.tell_lead(format!(
                 "Kitchen could not start the sous on {to}, so you are still the sous, on {from}, in this conversation. Tell the head chef. Then continue any work the attempt interrupted, and check what already happened before repeating any action.\nWhat went wrong: {why}"
             )),
@@ -357,7 +399,7 @@ impl Supervisor {
     }
     /// Ends a switch because the kitchen is stopping, leaving the old sous on record.
     pub(super) fn abandon_lead_switch(&mut self) -> Result<()> {
-        self.lead_stop = None;
+        self.lead.stop = None;
         if self.starting_lead() {
             self.drop_new_lead()?;
         }
@@ -369,18 +411,27 @@ impl Supervisor {
         if !self.starting_lead() {
             return;
         }
-        let old = *self.state.lead_switch.take().unwrap().other;
-        self.lead_problem = None;
+        let switch = self.state.lead_switch.take().unwrap();
+        let old = *switch.other;
+        self.lead.problem = None;
         let new = self.state.agents["sous"].clone();
         self.keep_own_login(&new);
+        let archived = if old.backend == Backend::Codex {
+            self.codex.archive(&self.home, &self.state, &old)
+        } else {
+            Ok(())
+        };
+        let still_running = if switch.unstopped && archived.is_err() {
+            " Kitchen could not stop its last turn, which may still be running on Codex."
+        } else {
+            ""
+        };
         self.tell_lead(format!(
-            "You have just taken over as this kitchen's sous. Until now the sous ran on {}, in a conversation that can't be opened here. Read {} first: it says what was in progress. Then go on from there, and check what already happened before repeating any action. Waiting tickets and unread reports follow as messages.",
+            "You have just taken over as this kitchen's sous. Until now the sous ran on {}, in a conversation that can't be opened here.{still_running} Read {} first: it says what was in progress. Then go on from there, and check what already happened before repeating any action. Waiting tickets and unread reports follow as messages.",
             title(old.backend),
             self.home.join("notes").join(FILE).display(),
         ));
-        if old.backend == Backend::Codex
-            && let Err(error) = self.codex.archive(&self.home, &self.state, &old)
-        {
+        if let Err(error) = archived {
             eprintln!("archiving the old sous's conversation: {error:#}");
         }
         self.state.lead_before = Some(LeadProfile {
@@ -389,6 +440,10 @@ impl Supervisor {
             model: old.model,
             effort: old.effort,
         });
+    }
+    /// Whether a Codex sous can't be handed anything now: it isn't connected, or it just refused.
+    pub(super) fn codex_lead_waits(&mut self, sous: &Agent) -> bool {
+        self.lead.refused.is_some_and(|t| t.elapsed() < RETRY) || !self.codex.connected(sous)
     }
     /// Queues a message from kitchen that the sous gets ahead of its other tickets.
     pub(super) fn tell_lead(&mut self, text: String) {
@@ -426,6 +481,12 @@ impl Supervisor {
         } else {
             writeln!(out, "\nThe old sous was idle when it was stopped.")
         };
+        if switch.unstopped {
+            let _ = writeln!(
+                out,
+                "\nCodex didn't confirm that it stopped that turn, so it may have gone on for a while."
+            );
+        }
         let own = self.home.join("notes/handoff.md");
         if own.is_file() {
             let _ = writeln!(

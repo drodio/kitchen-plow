@@ -84,12 +84,7 @@ pub struct Supervisor {
     last_prune: Option<std::time::Instant>,
     /// A plain open in progress, while nothing is saved.
     opening: Option<opening::Opening>,
-    /// The old sous, stopped to be replaced by one on another backend.
-    lead_stop: Option<lead_switch::Stop>,
-    /// Why the sous that replaces it won't start.
-    lead_problem: Option<String>,
-    /// When its process was last looked for.
-    lead_looked: Option<std::time::Instant>,
+    lead: lead_switch::Progress,
 }
 /// How often a running supervisor moves finished work out of the saved state.
 const PRUNE_EVERY: Duration = Duration::from_secs(600);
@@ -253,6 +248,16 @@ pub fn load(home: &Path) -> Result<State> {
         &format!("state file {}", path.display()),
     )
 }
+/// Kitchen's own message to the sous about a restart or a move, which goes ahead of its tickets.
+fn is_continuation(t: &Ticket) -> bool {
+    t.notice && t.from.as_deref() == Some(CUTOVER_NOTICE_SENDER)
+}
+/// Puts a message back that may have arrived. Reading it twice does no harm, and missing it does.
+fn send_again(t: &mut Ticket) {
+    t.settle(Outcome::Unknown);
+    t.add_attempt();
+    t.status = "queued".into();
+}
 /// A new agent that hasn't started, in a conversation of its own.
 fn new_agent(name: &str, role: &str, cwd: PathBuf, profile: Profile) -> Result<Agent> {
     let Profile {
@@ -323,9 +328,7 @@ impl Supervisor {
             runs: HashMap::new(),
             last_prune: None,
             opening: None,
-            lead_stop: None,
-            lead_problem: None,
-            lead_looked: None,
+            lead: lead_switch::Progress::default(),
             changes: Changes {
                 epoch: crate::state::short_id(),
                 ..Changes::default()
@@ -1004,6 +1007,11 @@ impl Supervisor {
             .agents
             .get(name)
             .with_context(|| self.unknown_agent(name))?;
+        if name == "sous" && a.backend != Backend::Claude {
+            bail!(
+                "only a sous on Claude has an account to move; kitchen lead-model --backend claude moves it there"
+            );
+        }
         if a.backend != Backend::Claude {
             bail!(
                 "kitchen move is for Claude cooks; clock {name} out and hire it again on the other account"
@@ -1192,6 +1200,9 @@ impl Supervisor {
     /// whose login changed on purpose.
     fn confirm_account(&mut self, name: &str) -> Result<Value> {
         let a = (self.state.agents.get(name)).with_context(|| self.unknown_agent(name))?;
+        if name == "sous" && a.backend != Backend::Claude {
+            bail!("only a sous on Claude has a login to confirm");
+        }
         if a.backend != Backend::Claude {
             bail!(
                 "kitchen confirm-account is for Claude agents; clock {name} out and hire it again on the login you want"
@@ -1223,7 +1234,18 @@ impl Supervisor {
     /// Saves the login the sous runs on as this kitchen's own, unless it is a named account's.
     fn keep_own_login(&mut self, sous: &Agent) {
         let login = sous.binding.as_ref().filter(|b| b.account.is_none());
-        if let Some(login) = login.filter(|_| sous.backend == Backend::Claude)
+        if sous.backend == Backend::Codex {
+            // The Claude login is then the one of the shell that opened the kitchen, unless a
+            // Claude sous had its own.
+            if let (None, Some(login)) = (&self.state.own_login, login) {
+                self.state.own_login = Some(crate::binding::OwnLogin {
+                    claude: claude::own_login_folder(),
+                    in_folder: false,
+                    endpoint: false,
+                    codex_home: login.folder.path.clone(),
+                });
+            }
+        } else if let Some(login) = login
             && let Ok(codex_home) = codex::codex_home()
         {
             self.state.own_login = Some(crate::binding::OwnLogin {
@@ -1556,10 +1578,14 @@ impl Supervisor {
         );
         match fresh {
             Ok(result) => {
-                self.interrupt(
-                    name,
-                    "saved conversation could not resume; tickets were not resent",
-                );
+                // A sous put back after a failed move was settled when it stopped, so what is left
+                // was never sent.
+                if !self.lead.restoring {
+                    self.interrupt(
+                        name,
+                        "saved conversation could not resume; tickets were not resent",
+                    );
+                }
                 self.state.untracked(name, format!("{}:resume", old.execution), format!(
                     "Could not resume {name} conversation {}: {reason}. Started a fresh conversation.",
                     old.session.as_deref().unwrap_or("unknown")
@@ -1652,7 +1678,7 @@ impl Supervisor {
             } => {
                 if self.switching_lead() {
                     bail!(
-                        "the sous is still moving to another backend; try again in a minute, with kitchen open --resume"
+                        "the sous is still moving to another backend; run kitchen open --resume in a minute, which also lets a move that was cut off go on"
                     );
                 }
                 // A broken settings file refuses the open, even when every agent resumes.
@@ -2283,6 +2309,8 @@ impl Supervisor {
             Request::Close | Request::Suspend => {
                 let suspend = *request == Request::Suspend;
                 self.runs.clear();
+                // Connects to Codex, which a move given up on may need.
+                self.drain_events()?;
                 self.abandon_lead_switch()?;
                 self.drain_events()?;
                 // Saved before any agent stops, so a supervisor that dies partway doesn't leave a
@@ -3363,6 +3391,10 @@ impl Supervisor {
             {
                 continue;
             }
+            let codex_lead = name == "sous" && a.backend == Backend::Codex;
+            if codex_lead && self.codex_lead_waits(&a) {
+                continue;
+            }
             if !adapter(
                 &mut self.claude,
                 &mut self.codex,
@@ -3386,8 +3418,6 @@ impl Supervisor {
             };
             // Resume the interrupted lead turn before opening another ticket. The history stays
             // append-only so status cursors continue to name the same records.
-            let is_continuation =
-                |t: &Ticket| t.notice && t.from.as_deref() == Some(CUTOVER_NOTICE_SENDER);
             let index = if name == "sous" && !is_continuation(ticket) {
                 pending
                     .find(|(_, t)| is_continuation(t))
@@ -3449,9 +3479,19 @@ impl Supervisor {
                 }
                 // The runtime may have taken it before the error.
                 Err(e) => {
-                    self.state.tickets[index].settle(Outcome::Unknown);
-                    self.state
-                        .report(&t.id, format!("delivery interrupted: {e}"), "interrupted");
+                    let ticket = &mut self.state.tickets[index];
+                    if codex_lead && codex::refused(&e) {
+                        // Nobody else would hear that it didn't arrive.
+                        eprintln!("handing the sous a ticket: {e:#}");
+                        ticket.not_sent();
+                        self.lead.refused = Some(std::time::Instant::now());
+                    } else if codex_lead && is_continuation(ticket) {
+                        send_again(ticket);
+                    } else {
+                        ticket.settle(Outcome::Unknown);
+                        let text = format!("delivery interrupted: {e}");
+                        self.state.report(&t.id, text, "interrupted");
+                    }
                     let a = self.state.agents.get_mut(&name).unwrap();
                     a.active = None;
                     a.busy = false;
@@ -3541,9 +3581,7 @@ impl Supervisor {
         let session = sous.session.clone().unwrap_or(sous.execution.clone());
         let next = self.state.reports.iter().position(|r| {
             let sent = r.sent_to.as_deref();
-            !r.acknowledged
-                && sent != Some(&session)
-                && !sent.is_some_and(|s| s.starts_with("refused"))
+            !r.acknowledged && sent != Some(&session)
         });
         let Some(index) = next else {
             return Ok(());
@@ -3552,6 +3590,7 @@ impl Supervisor {
             || sous.active.is_some()
             || sous.paused.is_some()
             || !hold::delivering(&self.home, &self.state)
+            || self.codex_lead_waits(sous)
         {
             return Ok(());
         }
@@ -3563,14 +3602,23 @@ impl Supervisor {
                 (a.busy, a.prompt) = (true, Some(turn.clone()));
                 a.last_observed_turn = Some(turn);
             }
-            // As with Claude, not offered again in this conversation; kitchen reports shows why.
             Err(error) if codex::refused(&error) => {
-                self.state.reports[index].sent_to = Some(format!("refused by Codex: {error:#}"));
+                eprintln!("handing the sous a report: {error:#}");
+                self.lead.refused = Some(std::time::Instant::now());
+                return Ok(());
             }
-            // Codex can't be reached, so it goes out once it can.
+            // Codex may have started the turn, and acting on a report twice can do harm. It stays
+            // unread, so the sous is pointed to it instead.
             Err(error) => {
                 eprintln!("handing the sous a report: {error:#}");
-                return Ok(());
+                let shown = crate::state::shown_ids(&self.state.reports)[index];
+                let id = self.state.reports[index].id.chars().take(shown);
+                let id = id.collect::<String>();
+                let text = format!(
+                    "Kitchen lost its connection while handing you report {id}, so it may not have arrived. If you haven't seen it, it is in kitchen reports."
+                );
+                self.state.reports[index].sent_to = Some(session);
+                self.tell_lead(text);
             }
         }
         self.save()
@@ -3619,6 +3667,17 @@ impl Supervisor {
                     || claude::pickup(&self.home, a, &key) != claude::Pickup::Waiting
             };
             if claude.is_some_and(kept) {
+                continue;
+            }
+            let lead = self.state.agents.get("sous");
+            if lead.is_some_and(|a| {
+                a.backend == Backend::Codex && a.active.as_deref() == Some(id.as_str())
+            }) && let Some(t) = self.state.tickets.iter_mut().find(|t| t.id == id)
+                && is_continuation(t)
+            {
+                send_again(t);
+                let a = self.state.agents.get_mut("sous").unwrap();
+                (a.active, a.busy) = (None, a.prompt.is_some());
                 continue;
             }
             let text = format!(

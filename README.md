@@ -411,7 +411,9 @@ no usage left to: `sous-handoff.md` in the kitchen's notes lists the cooks, the 
 of the old conversation, and the new sous is told to read it first. Waiting tickets and unread reports then reach it as
 usual. Kitchen first checks that the other backend is signed in and answers. Then it stops the old sous, interrupting any
 turn, and starts the new one; `lead_switch` in `kitchen status` shows the move until the new sous has checked in. If it
-can't start, Kitchen resumes the old sous in its own conversation and tells it why.
+can't start, Kitchen resumes the old sous in its own conversation and tells it why. The new sous runs in the background,
+even if the old one had a terminal: `kitchen attach sous` shows it. In a suspended kitchen whose sous can't resume, the
+move brings back the sous alone, and `kitchen open --resume` then restarts the cooks.
 
 A new kitchen can start on Codex: `kitchen open --backend codex`. A Codex sous gets its tickets and reports as turns, one
 at a time, and `kitchen open --resume` reopens its conversation. Its sandbox has network access, which a command needs to

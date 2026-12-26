@@ -669,6 +669,10 @@ impl Runtime {
         }
         Ok(())
     }
+    /// Whether an agent's Codex can be asked for anything now.
+    pub fn connected(&mut self, agent: &Agent) -> bool {
+        self.existing(agent).is_ok_and(|r| r.client.is_some())
+    }
     /// Starts a turn with `text` that isn't a ticket, and returns its id.
     pub fn tell(&mut self, home: &Path, agent: &Agent, text: &str) -> Result<String> {
         let dirs = session::shared_dirs(home)?;

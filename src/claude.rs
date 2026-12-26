@@ -1212,6 +1212,10 @@ fn own_folder(set: Option<PathBuf>) -> Folder {
         .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".claude"));
     Folder { set, path }
 }
+/// The folder of the user's own Claude login, as this process's environment names it.
+pub fn own_login_folder() -> Folder {
+    own_folder(env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
+}
 pub fn own_config_dir() -> PathBuf {
     own_folder(env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from)).path
 }
