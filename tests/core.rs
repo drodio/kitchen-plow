@@ -476,7 +476,8 @@ fn hook_ignores_state_from_a_newer_kitchen() {
         (13, true),
         (14, true),
         (15, true),
-        (16, false),
+        (16, true),
+        (17, false),
         (0, false),
     ] {
         let home = k.home.path().join(format!("kitchens/v{version}"));
@@ -1507,6 +1508,331 @@ fn an_account_change_after_a_failed_model_change_drops_the_model_and_is_told_as_
     k.wait(|_| fs::read_to_string(&received).is_ok_and(|r| r.contains("Your account changed")));
 }
 
+/// Every text turn asked of `thread`, the role turn first.
+fn codex_turns(mock: &codex_mock::Server, thread: &Value) -> Vec<Value> {
+    let requests = mock.requests().into_iter();
+    requests
+        .filter(|r| r["method"] == "turn/start" && r["params"]["threadId"] == *thread)
+        .map(|r| r["params"].clone())
+        .collect()
+}
+fn turn_text(turn: &Value) -> &str {
+    turn["input"][0]["text"].as_str().unwrap()
+}
+/// Whether the sous leads on `backend`, with no switch left.
+fn leads_on(s: &Value, backend: &str) -> bool {
+    let sous = agent(s, "sous");
+    s["lead_switch"].is_null() && sous["backend"] == backend && sous["ready"] == true
+}
+fn received_by_sous(k: &Kitchen, s: &Value) -> String {
+    let execution = agent(s, "sous")["execution"].as_str().unwrap();
+    let path = k
+        .instance()
+        .join(format!("agents/{execution}/received.jsonl"));
+    fs::read_to_string(path).unwrap_or_default()
+}
+#[test]
+fn a_sous_moves_to_codex_and_back_with_its_queue_its_reports_and_a_handoff() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let lead = open_on_work_account(&k);
+    let said = [
+        json!({"type":"user","timestamp":"2026-01-01T00:00:00Z","message":{"content":"SHIP_THE_BLUE_BUTTON"}}),
+        json!({"type":"assistant","timestamp":"2026-01-01T00:00:01Z","message":{"content":[{"type":"text","text":"I asked eng to paint it."}]}}),
+    ];
+    let transcript = lead["transcript"].as_str().unwrap();
+    fs::write(transcript, format!("{}\n{}\n", said[0], said[1])).unwrap();
+    k.call(&["hire", "eng"]);
+    fs::write(k.home.path().join("hold-sous-turn"), "").unwrap();
+    k.call(&["ticket", "sous", "HOLD_SOUS_TURN"]);
+    k.wait(|s| agent(s, "sous")["busy"] == true);
+    let waiting = k.call(&["ticket", "sous", "SENT_TO_THE_CLAUDE_SOUS"])["ticket"].clone();
+    k.call(&["ticket", "eng", "PAINT_IT"]);
+    k.wait(|s| !s["reports"].as_array().unwrap().is_empty());
+
+    // The Claude sous never runs another turn: its usage may be why it is replaced.
+    let told = k.call(&["lead-model", "--backend", "codex", "sol"]);
+    assert_eq!(
+        (&told["from"], &told["to"]),
+        (&json!("claude"), &json!("codex"))
+    );
+    let on_codex = k.wait(|s| {
+        leads_on(s, "codex")
+            && ticket_status(s, &waiting) == "completed"
+            && !s["reports"][0]["sent_to"].is_null()
+            && agent(s, "sous")["busy"] == false
+    });
+    let sous = agent(&on_codex, "sous").clone();
+    assert_eq!(
+        (&sous["model"], &sous["account"]),
+        (&json!("sol"), &Value::Null)
+    );
+    let turns = codex_turns(&mock, &sous["session"]);
+    let texts: Vec<_> = turns.iter().map(turn_text).collect();
+    assert!(
+        texts[0].starts_with("You are the Sous Chef."),
+        "{}",
+        texts[0]
+    );
+    assert!(texts[0].contains("kitchen reports --ack"), "{}", texts[0]);
+    let handoff = k.instance().join("notes/sous-handoff.md");
+    assert!(texts[1].contains(handoff.to_str().unwrap()), "{}", texts[1]);
+    assert!(
+        texts[2].contains("From: outside\nSENT_TO_THE_CLAUDE_SOUS"),
+        "{}",
+        texts[2]
+    );
+    assert!(
+        texts[3].contains("Cook eng") && texts[3].contains("PAINT_IT"),
+        "{}",
+        texts[3]
+    );
+    assert_eq!(texts.len(), 4, "{texts:?}");
+    // Without network access its commands can't reach kitchen's socket.
+    assert!(
+        turns
+            .iter()
+            .all(|t| t["sandboxPolicy"]["networkAccess"] == true)
+    );
+    let written = fs::read_to_string(&handoff).unwrap();
+    for part in [
+        "moved from Claude to Codex",
+        "in the middle of a turn",
+        "SHIP_THE_BLUE_BUTTON",
+        "I asked eng to paint it.",
+        "SENT_TO_THE_CLAUDE_SOUS",
+        "`eng`: role _default, on Claude",
+    ] {
+        assert!(written.contains(part), "no {part:?} in {written}");
+    }
+    let reports = on_codex["reports"].as_array().unwrap();
+    assert!(reports.iter().all(|r| r["cook"] == "eng"), "{reports:?}");
+
+    // And back, from the middle of a turn.
+    let session = sous["session"].as_str().unwrap();
+    let day = k.home.path().join(".codex/sessions/2026/01/01");
+    fs::create_dir_all(&day).unwrap();
+    let item = json!({"type":"event_msg","timestamp":"2026-01-01T00:00:02Z","payload":{"type":"item_completed","item":{"type":"AgentMessage","content":[{"type":"Text","text":"SAID_ON_CODEX"}]}}});
+    fs::write(
+        day.join(format!("rollout-1-{session}.jsonl")),
+        format!("{item}\n"),
+    )
+    .unwrap();
+    k.call(&["ticket", "sous", "LONG_TURN sleep=5"]);
+    k.wait(|s| agent(s, "sous")["busy"] == true);
+    let later = k.call(&["ticket", "sous", "SENT_TO_THE_CODEX_SOUS"])["ticket"].clone();
+    k.call(&["lead-model", "--backend", "claude"]);
+    let back = k.wait(|s| {
+        leads_on(s, "claude")
+            && ticket_status(s, &later) == "completed"
+            && received_by_sous(&k, s).contains("PAINT_IT")
+    });
+    let sous = agent(&back, "sous");
+    assert_eq!(sous["account"], "work", "as it was before Codex");
+    assert_ne!(sous["session"], lead["session"]);
+    let received = received_by_sous(&k, &back);
+    assert!(received.contains(handoff.to_str().unwrap()), "{received}");
+    assert!(received.contains("SENT_TO_THE_CODEX_SOUS"), "{received}");
+    let written = fs::read_to_string(&handoff).unwrap();
+    for part in [
+        "moved from Codex to Claude",
+        "in the middle of a turn",
+        "SAID_ON_CODEX",
+    ] {
+        assert!(written.contains(part), "no {part:?} in {written}");
+    }
+    let requests = mock.requests();
+    let asked = |method: &str| {
+        requests
+            .iter()
+            .any(|r| r["method"] == method && r["params"]["threadId"] == session)
+    };
+    assert!(asked("turn/interrupt") && asked("thread/archive"));
+}
+
+#[test]
+fn a_codex_sous_that_cannot_start_leaves_the_claude_one_leading() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let lead = open_on_work_account(&k);
+    // Codex answers, so the old sous is stopped, and then it won't take the role.
+    mock.reject(&["turn/start"]);
+    k.call(&["lead-model", "--backend", "codex"]);
+    let back = k.wait(|s| {
+        leads_on(s, "claude")
+            && received_by_sous(&k, s).contains("could not start the sous on Codex")
+    });
+    let sous = agent(&back, "sous");
+    assert_eq!(
+        (&sous["session"], &sous["account"]),
+        (&lead["session"], &json!("work"))
+    );
+    assert_ne!(sous["execution"], lead["execution"]);
+    let received = received_by_sous(&k, &back);
+    assert!(received.contains("rejected turn/start"), "{received}");
+    k.call(&["ticket", "sous", "STILL_LEADING"]);
+    k.wait(|s| received_by_sous(&k, s).contains("STILL_LEADING"));
+}
+
+#[test]
+fn a_move_to_a_codex_that_does_not_answer_is_refused_before_the_sous_stops() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let lead = open_on_work_account(&k);
+    mock.reject(&["model/list"]);
+    let refused = |args: &[&str], why: &str| {
+        let out = k.command().args(args).output().unwrap();
+        let error = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success() && error.contains(why), "{error}");
+    };
+    refused(
+        &["lead-model", "--backend", "codex", "sol"],
+        "rejected model/list",
+    );
+    refused(&["lead-model", "--backend", "agy"], "claude or codex");
+    refused(
+        &["lead-model", "--backend", "claude"],
+        "already runs on Claude",
+    );
+    refused(
+        &["lead-model", "--backend", "codex", "opus"],
+        "other backend",
+    );
+    let after = k.call(&["status", "--full"]);
+    assert!(after["lead_switch"].is_null());
+    assert_eq!(agent(&after, "sous")["execution"], lead["execution"]);
+}
+
+#[test]
+fn a_claude_sous_that_cannot_start_leaves_the_codex_one_leading() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    k.call(&["open", "--backend", "codex", "--detach"]);
+    let lead = agent(&k.wait(|s| leads_on(s, "codex")), "sous").clone();
+    fs::write(k.home.path().join("exit-start"), "").unwrap();
+    // The stand-in Codex window is the same program, so it may start again only once Claude failed.
+    k.call(&["lead-model", "--backend", "claude"]);
+    k.wait(|s| s["lead_switch"]["phase"] == "starting");
+    fs::remove_file(k.home.path().join("exit-start")).unwrap();
+    let back = k.wait(|s| {
+        leads_on(s, "codex") && agent(s, "sous")["execution"] != lead["execution"]
+            || leads_on(s, "claude")
+    });
+    if leads_on(&back, "claude") {
+        return; // It started after the file was gone.
+    }
+    assert_eq!(agent(&back, "sous")["session"], lead["session"]);
+    k.wait(|_| {
+        codex_turns(&mock, &lead["session"])
+            .iter()
+            .any(|t| turn_text(t).contains("could not start the sous on Claude"))
+    });
+}
+
+#[test]
+fn a_kitchen_opens_on_codex_and_resumes_the_same_conversation() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    k.call(&["open", "--backend", "codex", "--model", "sol", "--detach"]);
+    // The command returns once the sous can take tickets.
+    let lead = agent(&k.call(&["status", "--full"]), "sous").clone();
+    assert_eq!(
+        (&lead["ready"], &lead["backend"]),
+        (&json!(true), &json!("codex"))
+    );
+    k.call(&["ticket", "sous", "BEFORE"]);
+    k.wait(|s| agent(s, "sous")["busy"] == false && ticket_done(s, "BEFORE"));
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    let listed = k.call(&["ls"]);
+    assert_eq!(listed["kitchens"][0]["resumable"], true, "{listed}");
+    k.call(&["open", "--resume", "--detach"]);
+    let resumed = k.wait(|s| leads_on(s, "codex"));
+    assert_eq!(agent(&resumed, "sous")["session"], lead["session"]);
+    k.call(&["ticket", "sous", "AFTER"]);
+    k.wait(|s| ticket_done(s, "AFTER"));
+    let turns = codex_turns(&mock, &lead["session"]);
+    assert!(turn_text(turns.last().unwrap()).ends_with("AFTER"));
+    assert!(resumed["reports"].as_array().unwrap().is_empty());
+
+    // Another model needs no restart: Codex takes one with each turn.
+    let out = k.command().args(["lead-model", "opus"]).output().unwrap();
+    assert!(!out.status.success());
+    k.call(&["lead-model", "gpt-6-astra"]);
+    k.call(&["ticket", "sous", "ON_ASTRA"]);
+    k.wait(|s| ticket_done(s, "ON_ASTRA"));
+    let turns = codex_turns(&mock, &lead["session"]);
+    assert_eq!(turns.last().unwrap()["model"], "gpt-6-astra");
+
+    let out = (k.command().args(["open", "--backend", "codex", "--detach"]))
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("already has a sous"), "{error}");
+}
+fn ticket_done(s: &Value, text: &str) -> bool {
+    let mut tickets = s["tickets"].as_array().unwrap().iter();
+    tickets.any(|t| t["text"] == text && t["status"] == "completed")
+}
+
+#[test]
+fn a_supervisor_killed_while_the_sous_moves_leaves_one_sous_and_the_queue() {
+    for phase in ["stopping", "starting"] {
+        let k = Kitchen::new();
+        let _mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+        let lead = open_on_work_account(&k);
+        let pid = |s: &Value| {
+            let execution = agent(s, "sous")["execution"].as_str().unwrap();
+            fs::read_to_string(k.instance().join(format!("agents/{execution}/sous-pid")))
+                .ok()
+                .and_then(|p| p.parse::<i32>().ok())
+        };
+        let before = k.call(&["status", "--full"]);
+        let old = pid(&before).unwrap();
+        fs::write(k.instance().join("slow-exit"), "1").unwrap();
+        k.call(&["lead-model", "--backend", "codex"]);
+        let seen = k.wait(|s| s["lead_switch"]["phase"] == phase || leads_on(s, "codex"));
+        let queued = k.call(&["ticket", "sous", "QUEUED_MIDWAY"])["ticket"].clone();
+        let supervisor = seen["supervisor_pid"].as_i64().unwrap() as i32;
+        unsafe { libc::kill(supervisor, libc::SIGKILL) };
+        let started = Instant::now();
+        while unsafe { libc::kill(supervisor, 0) } == 0 {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(10));
+        }
+        // It starts a supervisor, which goes on with the move; one that is under way refuses it.
+        let _ = k
+            .command()
+            .args(["open", "--resume", "--detach"])
+            .output()
+            .unwrap();
+        // A check-in that nobody was there to hear is given up on after 30 seconds, and then the
+        // old sous leads again.
+        let started = Instant::now();
+        let after = loop {
+            let s = k.call(&["status", "--full"]);
+            let leads = leads_on(&s, "codex") || leads_on(&s, "claude");
+            // One that was just being handed over may have run, so it is reported, not sent again.
+            let mut reports = s["reports"].as_array().unwrap().iter();
+            let told = reports.any(|r| r["ticket"] == queued && r["outcome"] == "interrupted");
+            if leads && (told || ticket_status(&s, &queued) == "completed") {
+                break s;
+            }
+            assert!(started.elapsed() < Duration::from_secs(50), "{phase}: {s}");
+            thread::sleep(Duration::from_millis(100));
+        };
+        assert_ne!(
+            unsafe { libc::kill(old, 0) },
+            0,
+            "{phase}: the old sous still runs"
+        );
+        let sous = agent(&after, "sous");
+        if sous["backend"] == "claude" {
+            assert_eq!(sous["session"], lead["session"], "{phase}");
+        }
+    }
+}
+
 #[test]
 fn a_wrong_session_cutover_stops_the_replacement_and_can_recover_on_the_original_account() {
     recover_from_wrong_session_cutover(&["move", "--cutover", "--", "sous"]);
@@ -2078,7 +2404,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     assert_eq!(k.call(&["status"])["version"], 8);
     let state_path = k.instance().join("state.json");
     let state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(state["version"], 15);
+    assert_eq!(state["version"], 16);
     let send = |line: &str| {
         let mut stream =
             UnixStream::connect(runtime::socket_path(&k.instance(), "control.sock").unwrap())
@@ -2160,7 +2486,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     let saved = fs::read(&state_path).unwrap();
     close_keeping_record(&k);
     let mut state: Value = serde_json::from_slice(&saved).unwrap();
-    state["version"] = json!(16);
+    state["version"] = json!(17);
     state["supervisor"]["build"] = json!("9.1.0 (77)");
     let newer = serde_json::to_vec(&state).unwrap();
     fs::write(&state_path, &newer).unwrap();
@@ -2171,7 +2497,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
         for part in [
             "the kitchen was not opened or changed",
             "UNSUPPORTED: state file",
-            "uses kitchen format version 16",
+            "uses kitchen format version 17",
             "kitchen 9.1.0 (77)",
             "kitchen 0.1.0 (local)",
         ] {
@@ -7125,8 +7451,8 @@ fn ls_tells_a_crashed_kitchen_from_a_suspended_one() {
         version.trim(),
         format!("kitchen {}", supervisor["build"].as_str().unwrap())
     );
-    assert_eq!(supervisor["formats"], json!({"request": 8, "state": 15}));
-    assert_eq!(running["state_format"], 15);
+    assert_eq!(supervisor["formats"], json!({"request": 8, "state": 16}));
+    assert_eq!(running["state_format"], 16);
 
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     wait_for_exit(pid);
@@ -7219,7 +7545,7 @@ fn ls_lists_this_builds_formats_and_commands_even_without_a_kitchen() {
     let k = Kitchen::new();
     let listed = k.call(&["ls"]);
     assert_eq!(listed["kitchens"], json!([]));
-    assert_eq!(listed["formats"], json!({"request": 8, "state": 15}));
+    assert_eq!(listed["formats"], json!({"request": 8, "state": 16}));
     let operations = listed["operations"].as_array().unwrap();
     for name in [
         "open",
@@ -7462,7 +7788,7 @@ fn older_state_resumes_its_claude_accounts_and_codex_cooks(version: u64) {
     assert!(agent(&resumed, "coder")["account"].is_null());
     assert_eq!(resumed["lifecycle"], json!([]));
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved["version"], 15);
+    assert_eq!(saved["version"], 16);
 }
 
 #[test]
@@ -7515,7 +7841,7 @@ fn release_state_from_version_1_resumes_its_agents_as_auto() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 15);
+    assert_eq!(saved["version"], 16);
 }
 
 fn wait_for_exit(pid: i64) {
@@ -7670,7 +7996,7 @@ fn release_state_from_version_2_resumes_its_agents() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 15);
+    assert_eq!(saved["version"], 16);
 }
 
 #[test]
@@ -9441,7 +9767,7 @@ fn state_from_version_12_sends_only_the_ticket_that_never_went_out() {
         [0, 0, 1]
     );
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved["version"], 15);
+    assert_eq!(saved["version"], 16);
 }
 
 /// What the agent's delivery mod was handed, over its whole life.

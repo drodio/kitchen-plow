@@ -25,6 +25,10 @@ impl std::fmt::Display for Refusal {
     }
 }
 impl std::error::Error for Refusal {}
+/// Whether Codex answered a request with an error, so what was asked did not start.
+pub fn refused(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Refusal>().is_some()
+}
 
 pub struct Client {
     home: PathBuf,
@@ -239,7 +243,7 @@ impl Client {
             "model": if tier(agent).is_some() { None } else { agent.model.as_deref() },
             "effort": agent.effort,
         });
-        for (key, value) in turn_access(agent.permissions, writable) {
+        for (key, value) in turn_access(agent.permissions, writable, agent.name == "sous") {
             params[key] = value;
         }
         let response = self.request("turn/start", params)?;
@@ -324,10 +328,12 @@ fn thread_access(permissions: Permissions) -> Vec<(&'static str, Value)> {
         ],
     }
 }
-/// Approval and sandbox fields for `turn/start`; `writable` only matters inside the sandbox.
+/// Approval and sandbox fields for `turn/start`; `writable` and `network` only matter inside the
+/// sandbox. Without network access a command can't reach kitchen's socket either.
 fn turn_access(
     permissions: Permissions,
     writable: &[std::path::PathBuf],
+    network: bool,
 ) -> Vec<(&'static str, Value)> {
     match permissions {
         Permissions::Auto => vec![
@@ -335,7 +341,7 @@ fn turn_access(
             ("approvalsReviewer", json!("auto_review")),
             (
                 "sandboxPolicy",
-                json!({"type": "workspaceWrite", "networkAccess": false, "writableRoots": writable}),
+                json!({"type": "workspaceWrite", "networkAccess": network, "writableRoots": writable}),
             ),
         ],
         Permissions::Yolo => vec![
@@ -391,6 +397,10 @@ fn environment(home: &Path, agent: &Agent, directory: &Path) -> Result<Value> {
             "shell_environment_policy.exclude": if agent.account.is_some() { vec!["REX_*", "OSC7577_*", "TERM_PROGRAM*", "OPENAI_*", "CODEX_*"] } else { vec!["REX_*", "OSC7577_*", "TERM_PROGRAM*"] },
         }),
     );
+    if agent.name == "sous" {
+        // Turns typed in its window take the thread's sandbox, not the last ticket's.
+        config["sandbox_workspace_write.network_access"] = json!(true);
+    }
     Ok(config)
 }
 /// The cooks.codex block of the kitchen.json files as thread config, read once at hire.
@@ -631,6 +641,43 @@ impl Runtime {
                 "{}: {error:#}; remote thread was not archived",
                 agent.name
             )],
+        }
+    }
+    /// Checks that a new agent could start: signed in, Codex answering, its model listed.
+    pub fn preflight(&mut self, home: &Path, state: &State, agent: &Agent) -> Result<()> {
+        self.for_agent(home, agent)?;
+        let directory = self.bindings[&agent.execution].clone();
+        let group = self.group(state, &directory);
+        let runtime = self.accounts.get_mut(&directory).unwrap();
+        runtime.check_login()?;
+        runtime.connect(home, &group)?;
+        if let Some(tier) = tier(agent) {
+            runtime.client()?.newest_model(tier)?;
+        }
+        Ok(())
+    }
+    /// Archives the conversation of an agent that is no longer in `state`.
+    pub fn archive(&mut self, home: &Path, state: &State, agent: &Agent) -> Result<()> {
+        self.for_agent(home, agent)?;
+        let directory = self.bindings[&agent.execution].clone();
+        let group = self.group(state, &directory);
+        let runtime = self.accounts.get_mut(&directory).unwrap();
+        runtime.connect(home, &group)?;
+        let warnings = runtime.retire(agent);
+        if !warnings.is_empty() {
+            bail!("{}", warnings.join("; "));
+        }
+        Ok(())
+    }
+    /// Starts a turn with `text` that isn't a ticket, and returns its id.
+    pub fn tell(&mut self, home: &Path, agent: &Agent, text: &str) -> Result<String> {
+        let dirs = session::shared_dirs(home)?;
+        (self.for_agent(home, agent)?.client()?).start_turn(agent, text, &dirs)
+    }
+    /// The model an agent's next turn runs on has changed.
+    pub fn model_changed(&mut self, agent: &Agent) {
+        if let Ok(client) = self.existing(agent).and_then(AccountRuntime::client) {
+            client.current.remove(&agent.name);
         }
     }
     pub fn failed(&mut self, agent: &Agent, text: String) -> Lifecycle<'static> {
@@ -993,10 +1040,14 @@ impl AccountRuntime {
             ),
         };
         Lifecycle::RecoveryFailed {
-            text: format!(
-                "{text}\nClock out and rehire {} to continue; the turn was not resent.",
-                agent.name
-            ),
+            text: if agent.name == "sous" {
+                format!("{text}\nThe turn was not resent.")
+            } else {
+                format!(
+                    "{text}\nClock out and rehire {} to continue; the turn was not resent.",
+                    agent.name
+                )
+            },
             interrupted: interrupted.is_ok(),
         }
     }
@@ -1134,11 +1185,11 @@ impl AccountRuntime {
 
 impl Adapter for AccountRuntime {
     fn hire(&mut self, home: &Path, state: &State, agent: &mut Agent) -> Result<Option<Launch>> {
-        if agent.name == "sous" {
-            bail!("the sous must use Claude");
-        }
         self.check_login()?;
-        if agent.overlay.is_null() {
+        // The cooks' block of kitchen.json isn't the sous's.
+        if agent.overlay.is_null() && agent.name == "sous" {
+            agent.overlay = json!({});
+        } else if agent.overlay.is_null() {
             agent.overlay = overlay(home, &self.directory)?;
         }
         self.connect(home, state)?;
@@ -1175,7 +1226,11 @@ impl Adapter for AccountRuntime {
     }
     fn deliver(&mut self, home: &Path, agent: &Agent, t: &Ticket) -> Result<Option<String>> {
         let dirs = session::shared_dirs(home)?;
-        let text = format!("Kitchen ticket {}\n{}{}", t.id, t.sent_again_note(), t.text);
+        let text = if agent.name == "sous" {
+            crate::claude::envelope(agent, t)
+        } else {
+            format!("Kitchen ticket {}\n{}{}", t.id, t.sent_again_note(), t.text)
+        };
         self.client()?.start_turn(agent, &text, &dirs).map(Some)
     }
     fn poll(&mut self, home: &Path, state: &State) -> Result<Events<'static>> {
@@ -1190,6 +1245,14 @@ fn tier(agent: &Agent) -> Option<&str> {
 }
 
 fn role(home: &Path, role: &str) -> Result<String> {
+    if role == "sous" {
+        // Codex loads none of kitchen's plugin, so the skill the instructions name comes along.
+        return Ok(format!(
+            "{}\n\n# The using-kitchen skill\n\n{}\n\nWhen a sandbox restriction blocks work you need to do, request the native permission escalation with a concrete justification. Kitchen sends you tickets and cooks' reports as messages, so end your turn instead of waiting for one. Acknowledge these standing instructions briefly, then wait for the first message. Do no work yet.",
+            crate::claude::write_sous_role(home)?,
+            include_str!("../plugin/skills/using-kitchen/SKILL.md"),
+        ));
+    }
     let role = std::fs::read_to_string(session::role_prompt_path(home, role))?;
     Ok(format!(
         "{role}\nWhen a sandbox restriction blocks work required by your ticket (network or writing outside the folder), request the native permission escalation with a concrete justification; do not report failure without requesting it. Acknowledge these standing instructions briefly, then wait for your first ticket. Do no work yet."

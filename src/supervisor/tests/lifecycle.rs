@@ -230,11 +230,17 @@ fn only_a_sous_with_a_saved_conversation_is_listed_as_resumable() {
     let (home, mut s, _mock) = fixture();
     let transcript = home.root.path().join("sous.jsonl");
     let sous = s.state.agents.get_mut("sous").unwrap();
+    sous.backend = Backend::Claude;
     sous.session = Some("saved".into());
     sous.transcript = Some(transcript.clone());
     s.save().unwrap();
     assert_eq!(listed(&home)["resumable"], false, "its file is missing");
     std::fs::write(&transcript, "{}\n").unwrap();
+    assert_eq!(listed(&home)["resumable"], true);
+    // Codex keeps its own conversations, so there is no file to look for.
+    std::fs::remove_file(&transcript).unwrap();
+    s.state.agents.get_mut("sous").unwrap().backend = Backend::Codex;
+    s.save().unwrap();
     assert_eq!(listed(&home)["resumable"], true);
     s.state.agents.get_mut("sous").unwrap().session = None;
     s.save().unwrap();

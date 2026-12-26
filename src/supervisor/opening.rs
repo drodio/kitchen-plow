@@ -296,6 +296,7 @@ impl Supervisor {
         } else if replaced {
             self.drain_events()?;
         }
+        let replaced_lead = (self.state.agents.get("sous").cloned()).filter(|_| replaced);
         if replaced {
             self.interrupt("sous", "agent replaced before completing its tickets");
         }
@@ -306,6 +307,11 @@ impl Supervisor {
         if let Err(e) = self.save() {
             self.opening = Some(opening);
             return Err(e);
+        }
+        if let Some(old) = replaced_lead.filter(|a| a.backend == Backend::Codex)
+            && let Err(error) = self.codex.archive(&self.home, &self.state, &old)
+        {
+            eprintln!("archiving the old sous's conversation: {error:#}");
         }
         let taken = opening.taken.into_iter();
         for path in taken.chain([self.home.join(FILE)]) {

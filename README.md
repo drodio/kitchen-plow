@@ -107,7 +107,7 @@ For each kitchen, from its saved state, with no supervisor asked:
   or was killed.
 - `supervisor`: the last one that served the kitchen: an `id` made at each start, its `pid`, `started` and `boot`
   (compare these, don't read them as times), its `build` and `formats`, and whether that same process is `alive`.
-- `resumable`: whether `kitchen open --resume` has a sous conversation to bring back, its transcript file included; `null`
+- `resumable`: whether `kitchen open --resume` has a sous conversation to bring back, for Claude its transcript file included; `null`
   when the state can't be read.
 - `delivery`: whether work is handed out (`delivering`), the `holds` that keep it from being (`null` when they can't be
   read, which also holds), and the recovery whose release it waits for (`awaiting_release`).
@@ -376,8 +376,8 @@ The account name stays on the cook across resume and supervisor restart; keep a 
 folder rather than retargeting it to a different account. A cook without `--account` keeps the normal Codex login.
 
 Accounts support Claude and Codex cooks; agy and Hermes cooks refuse `--account`. Only the private global `kitchen.json` may
-name accounts. This build writes state format 15, which an older build refuses, since it would start agents on whichever
-login its shell had. Keep a full state backup before upgrading; reverting only the binary is insufficient.
+name accounts. This build writes state format 16, which an older build refuses, since it can't run a sous on
+Codex. Keep a full state backup before upgrading; reverting only the binary is insufficient.
 
 `kitchen move eng --account work` moves a running Claude cook to another account, for example when its account reaches
 a plan limit. Once its current turn ends, before any waiting ticket starts, kitchen stops the cook, copies its conversation into the new account's
@@ -402,6 +402,20 @@ the previous login, or use `kitchen move --cutover` to retry the change or selec
 conversation, waiting tickets and unread reports. `kitchen lead-model default` goes back to Claude Code's default model.
 The model in `kitchen status` changes once Claude checks in; after a failed change, `kitchen open --resume` restores the
 previous one.
+
+`kitchen lead-model --backend codex` moves the sous to Codex, and `kitchen lead-model --backend claude` moves it back, for
+example when one of them reaches a usage limit. Add a model (`kitchen lead-model --backend codex sol`) or `--effort`, or
+leave them out for what the sous last had there; Claude also goes back to the account it had. Neither can open the
+other's conversation, so the new sous starts a fresh one. Kitchen itself writes its handoff, since the old sous may have
+no usage left to: `sous-handoff.md` in the kitchen's notes lists the cooks, the unfinished tickets and the last messages
+of the old conversation, and the new sous is told to read it first. Waiting tickets and unread reports then reach it as
+usual. Kitchen first checks that the other backend is signed in and answers. Then it stops the old sous, interrupting any
+turn, and starts the new one; `lead_switch` in `kitchen status` shows the move until the new sous has checked in. If it
+can't start, Kitchen resumes the old sous in its own conversation and tells it why.
+
+A new kitchen can start on Codex: `kitchen open --backend codex`. A Codex sous gets its tickets and reports as turns, one
+at a time, and `kitchen open --resume` reopens its conversation. Its sandbox has network access, which a command needs to
+reach Kitchen's socket. `kitchen lead-model gpt-6-sol` changes its model from the next turn, without a restart.
 
 Kitchen saves the login each Claude or Codex agent is hired on or moved to, and starts it on that one again whichever
 shell runs `kitchen open`. Your own login for a kitchen is the one its sous was opened on: another `CLAUDE_CONFIG_DIR` or
