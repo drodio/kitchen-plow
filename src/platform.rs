@@ -439,31 +439,27 @@ pub fn supervisor_pids(home: &Path) -> Vec<u32> {
     let Ok(home) = fs::canonicalize(home) else {
         return Vec::new();
     };
-    processes()
+    // ps escapes the letters its locale doesn't have, so its list only narrows the search: the
+    // command and the folder are read as they were given.
+    command_lines(false)
+        .unwrap_or_default()
         .into_iter()
-        .filter(|(pid, argv, env)| {
+        .filter(|(pid, line)| {
             *pid != std::process::id()
-                && is_supervisor_command(argv)
-                && instances(env).any(|instance| instance == home)
+                && line.trim_end().ends_with(" supervisor")
+                && process_args(*pid).is_some_and(|argv| is_supervisor_command(&argv))
+                && process_env(*pid).is_some_and(|env| names_instance(&env, &home))
         })
-        .map(|(pid, _, _)| pid)
+        .map(|(pid, _)| pid)
         .collect()
 }
-/// The canonical KITCHEN_INSTANCE folders in `env`, whose variables are separated by
-/// ENV_SEPARATOR. Where that is a space a value may contain it too, so the value is the longest
-/// text up to a separator that names an existing folder.
-fn instances(env: &str) -> impl Iterator<Item = PathBuf> + '_ {
-    const NAME: &str = "KITCHEN_INSTANCE=";
-    env.match_indices(NAME)
-        .filter(move |(at, _)| *at == 0 || env[..*at].ends_with(ENV_SEPARATOR))
-        .filter_map(move |(at, _)| {
-            let rest = &env[at + NAME.len()..];
-            let ends = rest.match_indices(ENV_SEPARATOR).map(|(end, _)| end);
-            ends.chain(std::iter::once(rest.len()))
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .find_map(|end| fs::canonicalize(&rest[..end]).ok())
+/// Whether a KITCHEN_INSTANCE in `env` names the canonical folder `home`.
+fn names_instance(env: &[std::ffi::OsString], home: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    env.iter()
+        .filter_map(|variable| variable.as_bytes().strip_prefix(b"KITCHEN_INSTANCE="))
+        .any(|value| {
+            fs::canonicalize(std::ffi::OsStr::from_bytes(value)).is_ok_and(|path| path == home)
         })
 }
 /// Names a kitchen binary runs under: installed, or as downloaded from a release (release.yml).
@@ -474,38 +470,9 @@ const PROGRAM_NAMES: &[&str] = &[
     "kitchen-linux-x86_64",
     "kitchen-linux-aarch64",
 ];
-fn is_supervisor_command(argv: &[String]) -> bool {
+fn is_supervisor_command(argv: &[std::ffi::OsString]) -> bool {
     matches!(argv, [program, command] if command == "supervisor"
         && Path::new(program).file_name().is_some_and(|name| PROGRAM_NAMES.iter().any(|n| name == *n)))
-}
-#[cfg(target_os = "linux")]
-const ENV_SEPARATOR: char = '\0';
-#[cfg(not(target_os = "linux"))]
-const ENV_SEPARATOR: char = ' ';
-/// Every visible process as its pid, argv and environment text.
-#[cfg(target_os = "linux")]
-fn processes() -> Vec<(u32, Vec<String>, String)> {
-    let split = |bytes: Vec<u8>| -> Vec<String> {
-        bytes
-            .split(|b| *b == 0)
-            .filter(|part| !part.is_empty())
-            .map(|part| String::from_utf8_lossy(part).into_owned())
-            .collect()
-    };
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let pid = entry.file_name().to_str()?.parse().ok()?;
-            let argv = split(fs::read(entry.path().join("cmdline")).ok()?);
-            let env = String::from_utf8_lossy(&fs::read(entry.path().join("environ")).ok()?)
-                .trim_end_matches('\0')
-                .to_owned();
-            Some((pid, argv, env))
-        })
-        .collect()
 }
 /// Every visible process as its pid and its command line, joined with spaces, and then, with
 /// `environment`, the variables it was started with.
@@ -557,14 +524,23 @@ pub fn naming(execution: &str) -> Result<Vec<Process>> {
 }
 /// The running agents of kitchen `home` whose command line names their execution, by pid.
 pub fn agents_of(home: &Path) -> Result<Vec<(u32, String)>> {
+    const FILE: &str = "/settings.json";
     let settings = format!("--settings {}/agents/", home.display());
     let agent = |(pid, line): (u32, String)| {
+        if !line.contains(FILE) {
+            return None;
+        }
+        // ps escapes the letters its locale doesn't have, so the folder is compared as it was given.
+        let line = match process_args(pid) {
+            Some(args) => args.join(" ".as_ref()).to_string_lossy().into_owned(),
+            None => line,
+        };
         // What starts an agent carries its whole launch script, and a host can outlive the agent.
         if line.contains("KITCHEN_EXECUTION=") {
             return None;
         }
         let (_, rest) = line.split_once(&settings)?;
-        let (execution, _) = rest.split_once("/settings.json")?;
+        let (execution, _) = rest.split_once(FILE)?;
         Some((pid, execution.to_owned()))
     };
     Ok(command_lines(false)?
@@ -579,34 +555,6 @@ pub fn running_as(home: &Path, execution: &str) -> Result<Vec<Process>> {
     Ok(own
         .filter_map(|(pid, _)| Process::capture(pid).ok())
         .collect())
-}
-/// Every visible process as its pid, argv and environment text. ps joins argv with spaces, so
-/// only a command ending in ` supervisor` is split back out; its program path may hold spaces.
-#[cfg(not(target_os = "linux"))]
-fn processes() -> Vec<(u32, Vec<String>, String)> {
-    let ps = |args: &[&str]| {
-        Command::new("ps")
-            .args(args)
-            .output()
-            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-            .unwrap_or_default()
-    };
-    ps(&["-axww", "-o", "pid=,args="])
-        .lines()
-        .filter_map(|line| {
-            let (pid, args) = line.trim_start().split_once(' ')?;
-            let pid: u32 = pid.parse().ok()?;
-            let program = args.trim_end().strip_suffix(" supervisor")?;
-            // With -E, ps appends the environment to the same args, separated by spaces.
-            let full = ps(&["-E", "-ww", "-o", "args=", "-p", &pid.to_string()]);
-            let env = full.trim_end().strip_prefix(args.trim_end())?.trim_start();
-            Some((
-                pid,
-                vec![program.to_owned(), "supervisor".to_owned()],
-                env.to_owned(),
-            ))
-        })
-        .collect()
 }
 impl Drop for Endpoint {
     fn drop(&mut self) {
@@ -844,6 +792,16 @@ pub fn process_parent(pid: u32) -> Option<u32> {
 }
 #[cfg(target_os = "macos")]
 fn process_args(pid: u32) -> Option<Vec<std::ffi::OsString>> {
+    Some(process_strings(pid)?.0)
+}
+#[cfg(target_os = "macos")]
+fn process_env(pid: u32) -> Option<Vec<std::ffi::OsString>> {
+    Some(process_strings(pid)?.1)
+}
+/// The arguments and the environment `pid` was started with. The system adds a few strings of its
+/// own after the environment, and leaves the environment out for its own programs.
+#[cfg(target_os = "macos")]
+fn process_strings(pid: u32) -> Option<(Vec<std::ffi::OsString>, Vec<std::ffi::OsString>)> {
     use std::os::unix::ffi::OsStringExt;
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
     let mut size: libc::size_t = 0;
@@ -878,18 +836,31 @@ fn process_args(pid: u32) -> Option<Vec<std::ffi::OsString>> {
         return None;
     }
     bytes.truncate(size);
-    // An argument count, the executable's path, NUL padding, then each argument NUL-terminated.
+    // An argument count, the executable's path, NUL padding, then each argument and
+    // each variable NUL-terminated.
     let argc = i32::from_ne_bytes(bytes[..4].try_into().ok()?);
     let mut rest = bytes[4..].splitn(2, |b| *b == 0).nth(1)?;
     while let [0, tail @ ..] = rest {
         rest = tail;
     }
-    let args: Vec<_> = rest
+    let argc = usize::try_from(argc).ok()?;
+    let mut args: Vec<_> = rest
         .split(|b| *b == 0)
-        .take(usize::try_from(argc).ok()?)
         .map(|a| std::ffi::OsString::from_vec(a.to_vec()))
         .collect();
-    (args.len() == argc as usize).then_some(args)
+    let env = (args.len() >= argc).then(|| args.split_off(argc))?;
+    Some((args, env))
+}
+#[cfg(target_os = "linux")]
+fn process_env(pid: u32) -> Option<Vec<std::ffi::OsString>> {
+    use std::os::unix::ffi::OsStringExt;
+    let bytes = fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let variables = bytes.split(|b| *b == 0);
+    Some(
+        variables
+            .map(|v| std::ffi::OsString::from_vec(v.to_vec()))
+            .collect(),
+    )
 }
 #[cfg(target_os = "linux")]
 fn process_args(pid: u32) -> Option<Vec<std::ffi::OsString>> {
@@ -968,16 +939,16 @@ mod tests {
         fs::create_dir(&short).unwrap();
         fs::create_dir(&spaced).unwrap();
         let canonical = |p: &Path| fs::canonicalize(p).unwrap();
-        let sep = ENV_SEPARATOR;
-        let env = format!("A=1{sep}KITCHEN_INSTANCE={}{sep}B=2", spaced.display());
-        assert_eq!(instances(&env).collect::<Vec<_>>(), [canonical(&spaced)]);
-        let env = format!("KITCHEN_INSTANCE={}", short.display());
-        assert_eq!(instances(&env).collect::<Vec<_>>(), [canonical(&short)]);
-        assert_eq!(instances("XKITCHEN_INSTANCE=/").count(), 0);
+        let env = |text: String| [std::ffi::OsString::from("A=1"), text.into()];
+        let named = env(format!("KITCHEN_INSTANCE={}", spaced.display()));
+        assert!(names_instance(&named, &canonical(&spaced)));
+        assert!(!names_instance(&named, &canonical(&short)));
+        let other = env(format!("XKITCHEN_INSTANCE={}", short.display()));
+        assert!(!names_instance(&other, &canonical(&short)));
     }
     #[test]
     fn only_a_kitchen_supervisor_command_counts() {
-        let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let argv = |words: &[&str]| words.iter().map(Into::into).collect::<Vec<_>>();
         assert!(is_supervisor_command(&argv(&[
             "/opt/my tools/kitchen",
             "supervisor"
@@ -1166,6 +1137,25 @@ mod tests {
         sleeper.kill().unwrap();
         sleeper.wait().unwrap();
         assert_eq!(args, Some(vec!["sleep".into(), "30".into(), " 0".into()]));
+    }
+    #[test]
+    fn finds_an_agent_whose_kitchen_folder_ps_escapes() {
+        // ps escapes the emoji in every locale, and the letter where there is no UTF-8 one.
+        let home = Path::new("/no/such/Zoë 🧑‍🍳/kitchens/one");
+        let mut agent = Command::new("sh")
+            .args(["-c", "sleep 30; :", "claude", "--settings"])
+            .arg(home.join("agents/an-execution/settings.json"))
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        // It names its arguments once its exec has finished.
+        let found = (0..50).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            Some(agents_of(home).unwrap()).filter(|found| !found.is_empty())
+        });
+        let _ = kill_group(&mut agent);
+        assert_eq!(found, Some(vec![(agent.id(), "an-execution".to_owned())]));
+        assert_eq!(agents_of(Path::new("/no/such")).unwrap(), vec![]);
     }
     #[test]
     fn pids_that_name_a_group_or_every_process_are_never_signalled() {

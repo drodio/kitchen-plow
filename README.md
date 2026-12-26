@@ -148,18 +148,18 @@ cook that is still coming back wait for it.
 
 | `code` | Meaning |
 |---|---|
-| `resumed`, `already_running` | The sous is back, or never stopped. `cooks` lists the stopped cooks that now follow, one at a time. |
-| `starting` | The sous is starting already. If another call is bringing it back, `attempt` names that one. Ask again to learn how it went. |
+| `resumed`, `already_running` | The sous is back, or never stopped. `cooks` lists the stopped cooks that now follow, one at a time. With `already_running`, `attempt` is `null` when the kitchen isn't waiting for a release: work is going out already, and those cooks get their tickets as soon as they are back. |
+| `starting` | The sous is starting already, or Kitchen is restarting it. If another call is bringing it back, `attempt` names that one. Ask again to learn how it went. |
 | `busy` | A `kitchen open`, or something that gives no answer, is using the kitchen. |
 | `stopped`, `suspended`, `closed` | A `kitchen hold` is in place (cooks still to follow wait until it is lifted), or the kitchen was suspended or closed meanwhile. A suspended kitchen itself can be resumed. |
 | `nothing_saved` | There is no saved sous. |
 | `folder_missing`, `runtime_missing` | Its folder can't be opened, or Claude Code isn't found. |
 | `conversation_missing`, `conversation_unreadable` | The saved conversation isn't there, can't be read, or Claude opened another one. |
-| `not_signed_in`, `binding_mismatch`, `binding_unknown` | Its login is signed out, is someone else's now, or can't be compared with the one it ran on. |
+| `not_signed_in`, `binding_mismatch`, `binding_unknown` | Its login is signed out, is someone else's now, or can't be compared with the one it ran on. Or a change of its account or model wasn't finished. |
 | `version_unsupported` | The saved kitchen, or its running supervisor, is from another build that this one can't work with. |
 | `survivor_unknown` | A Claude of this kitchen still runs, and Kitchen can't match it to a saved agent. |
 | `start_timed_out` | Claude exited, or didn't check in in time. |
-| `still_exiting` | A process Kitchen started can't be confirmed gone yet. Nothing else starts until it is. |
+| `still_exiting` | A process Kitchen started can't be confirmed gone yet. Nothing else starts until it is. If Kitchen was restarting the sous when its supervisor died, `text` says that `kitchen open --resume` finishes it. |
 
 - Any other failure is an ordinary error, and also leaves the saved kitchen as it was. So is a sous on Codex, or one that
   was still moving between Claude and Codex: `kitchen open --resume` brings those back.
@@ -445,14 +445,15 @@ no usage left to: `sous-handoff.md` in the kitchen's notes lists the cooks, the 
 of the old conversation, and the new sous is told to read it first. Waiting tickets and unread reports then reach it as
 usual. Kitchen first checks that the other backend is signed in and answers. Then it stops the old sous, interrupting any
 turn, and starts the new one; `lead_switch` in `kitchen status` shows the move until the new sous has checked in. If it
-can't start, Kitchen resumes the old sous in its own conversation and tells it why. While Codex refuses
-a sous its messages, `kitchen status` shows it blocked with the reason, and Kitchen keeps them and tries again. The new sous runs in the background,
-even if the old one had a terminal: `kitchen attach sous` shows it. In a suspended kitchen whose sous can't resume, the
-move brings back the sous alone, and `kitchen open --resume` then restarts the cooks.
+can't start, Kitchen resumes the old sous in its own conversation and tells it why. The new
+sous runs in the background, even if the old one had a terminal: `kitchen attach sous` shows it. In a suspended kitchen
+whose sous can't resume, the move brings back the sous alone, and `kitchen open --resume` then restarts the cooks.
 
 A new kitchen can start on Codex: `kitchen open --backend codex`. A Codex sous gets its tickets and reports as turns, one
 at a time, and `kitchen open --resume` reopens its conversation. Its sandbox has network access, which a command needs to
 reach Kitchen's socket. `kitchen lead-model gpt-6-sol` changes its model from the next turn, without a restart.
+While Codex refuses its messages, `kitchen status` shows the sous blocked with the reason, and Kitchen keeps them and
+tries again. A message Codex refuses while it takes others is given up on, and the sous is told.
 
 Kitchen saves the login each Claude or Codex agent is hired on or moved to, and starts it on that one again whichever
 shell runs `kitchen open`. Your own login for a kitchen is the one its sous was opened on: another `CLAUDE_CONFIG_DIR` or
