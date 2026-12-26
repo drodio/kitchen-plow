@@ -208,6 +208,13 @@ fn public_agent(a: &Agent) -> Agent {
     }
     a
 }
+/// An agent's state for `status`, where a stopped cook in `returning` is on its way back.
+fn state_of(a: &Agent, alive: bool, returning: &VecDeque<String>) -> &'static str {
+    if returning.contains(&a.name) {
+        return "starting";
+    }
+    a.state(alive)
+}
 /// Whether a move chose the account its next launch uses.
 fn moved(a: &Agent) -> bool {
     a.moving || a.carry || *target(a) != a.account
@@ -1532,7 +1539,8 @@ impl Supervisor {
             .agents
             .values()
             .map(|a| {
-                let state = a.state(a.handle.alive_in(living.as_ref(), &mut *self.host));
+                let alive = a.handle.alive_in(living.as_ref(), &mut *self.host);
+                let state = state_of(a, alive, &self.to_resume);
                 let own_sous = if a.name == "sous" { None } else { sous.clone() };
                 json!({"name": a.name, "role": a.role, "state": state, "busy": state == "busy", "sous": own_sous})
             })
@@ -1755,6 +1763,7 @@ impl Supervisor {
                     .as_ref()
                     .is_some_and(|p| p.phase != CutoverPhase::Failed);
                 if !lead_moving
+                    && !self.resumes_later(name)
                     && !matches!(a.handle, Handle::Starting)
                     && !a.handle.alive(&mut *self.host)
                 {
@@ -1898,7 +1907,7 @@ impl Supervisor {
                     let living = self.living();
                     let agents:Vec<_>=self.state.agents.values().map(|a| {
                         let alive=a.handle.alive_in(living.as_ref(), &mut *self.host);
-                        let mut row = json!({"name":a.name,"role":a.role,"backend":a.backend,"model":a.model,"effort":a.effort,"state":a.state(alive),"active":a.active.as_deref().map(crate::state::short),"queued":self.state.tickets.iter().filter(|t|t.cook==a.name && t.status=="queued").count(),"unread":self.state.reports.iter().filter(|r|r.cook==a.name && !r.acknowledged).count(),"ctx_percent":a.context.as_ref().and_then(|c|c.percent),"blocked":a.blocked,"ready":a.ready});
+                        let mut row = json!({"name":a.name,"role":a.role,"backend":a.backend,"model":a.model,"effort":a.effort,"state":state_of(a, alive, &self.to_resume),"active":a.active.as_deref().map(crate::state::short),"queued":self.state.tickets.iter().filter(|t|t.cook==a.name && t.status=="queued").count(),"unread":self.state.reports.iter().filter(|r|r.cook==a.name && !r.acknowledged).count(),"ctx_percent":a.context.as_ref().and_then(|c|c.percent),"blocked":a.blocked,"ready":a.ready});
                         let active = self.state.tickets.iter().find(|t| a.active.as_ref() == Some(&t.id));
                         if let Some(at) = active.and_then(|t| t.queued_at) {
                             row["active_seconds"] = json!(crate::pause::now().saturating_sub(at));

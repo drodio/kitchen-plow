@@ -2706,6 +2706,21 @@ fn a_plain_open_leaves_the_cooks_that_are_coming_back_alone() {
 }
 
 #[test]
+fn a_ticket_for_a_cook_that_is_coming_back_waits_for_it() {
+    let c = while_the_cook_comes_back(|c| {
+        let s = c.k.call(&["status"]);
+        let mut agents = s["agents"].as_array().unwrap().iter();
+        let worker = agents.find(|a| a["name"] == "worker").unwrap();
+        assert_eq!(worker["state"], "starting", "{worker}");
+        c.k.call(&["ticket", "worker", "sent meanwhile"]);
+    });
+    let after = c.assert_back("with a ticket");
+    let attempt = after["delivery"]["awaiting_release"].as_str().unwrap();
+    c.k.call(&["start-delivery", attempt]);
+    c.k.wait_up_to(30, |_| times_given(&c.k, "sent meanwhile") == 1);
+}
+
+#[test]
 fn a_close_stops_the_cook_that_is_coming_back() {
     let mut pids = Vec::new();
     while_the_cook_comes_back(|c| {

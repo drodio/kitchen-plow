@@ -143,7 +143,8 @@ is held, which leaves the hold and delivers nothing later either; or `unknown_at
 sous comes back on its saved conversation, or the saved kitchen stays exactly as it was. Its new process is saved only
 once it has checked in, within 60 seconds, on that conversation. If it exits, takes longer or opens another one, Kitchen stops it. The
 answer is JSON with a `code`, a `text` for people and, once the sous is back, an `attempt`. No ticket, report or
-scheduled run goes out until `kitchen start-delivery ATTEMPT`. A run due for a cook that is still coming back waits for it.
+scheduled run goes out until `kitchen start-delivery ATTEMPT`, also after a later `kitchen open`. Runs and tickets for a
+cook that is still coming back wait for it.
 
 | `code` | Meaning |
 |---|---|
@@ -156,7 +157,7 @@ scheduled run goes out until `kitchen start-delivery ATTEMPT`. A run due for a c
 | `conversation_missing`, `conversation_unreadable` | The saved conversation isn't there, can't be read, or Claude opened another one. |
 | `not_signed_in`, `binding_mismatch`, `binding_unknown` | Its login is signed out, is someone else's now, or can't be compared with the one it ran on. |
 | `version_unsupported` | The saved kitchen, or its running supervisor, is from another build that this one can't work with. |
-| `survivor_unknown` | An agent of this kitchen still runs, and Kitchen can't match it to a saved one. |
+| `survivor_unknown` | A Claude of this kitchen still runs, and Kitchen can't match it to a saved agent. |
 | `start_timed_out` | Claude exited, or didn't check in in time. |
 | `still_exiting` | A process Kitchen started can't be confirmed gone yet. Nothing else starts until it is. |
 
