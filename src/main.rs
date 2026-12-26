@@ -143,8 +143,11 @@ enum Action {
         cutover: bool,
     },
     /// Restart the sous on MODEL now, interrupting any active turn and keeping its conversation,
-    /// account, waiting tickets and unread reports. Without MODEL it runs on Claude Code's default.
-    LeadModel { model: Option<String> },
+    /// account, waiting tickets and unread reports.
+    LeadModel {
+        /// A model Claude Code takes, such as opus; default is its own default.
+        model: String,
+    },
     /// Save the Claude login an agent's account is signed in to now as the agent's own. Kitchen
     /// then refuses to start it on any other login.
     ConfirmAccount { name: String },

@@ -7,8 +7,8 @@ use crate::{
     session::{Adapter, Backend, Handle, Host, Lifecycle, Living, Taken},
     settings::{self, Permissions},
     state::{
-        Agent, BlockKind, CutoverPhase, LeadCutover, LifecycleKind, RunState, RunsModel, RunsOn,
-        State, SupervisorIdentity, Ticket, short,
+        Agent, BlockKind, CutoverPhase, LeadCutover, LifecycleKind, RunState, RunsOn, State,
+        SupervisorIdentity, Ticket, short,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -183,6 +183,11 @@ const LOAD_MOD: &str = "Once kitchen peek shows no dialog open in it, run /reloa
 /// An account as people read it; none is the user's own login.
 fn login_name(account: &Option<String>) -> &str {
     account.as_deref().unwrap_or("your own login")
+}
+/// The model to name when putting an agent back on its own: resumed without `--model`, Claude would
+/// stay on the one the conversation last ran on.
+fn model_or_default(model: &Option<String>) -> String {
+    model.clone().unwrap_or_else(|| "default".into())
 }
 /// The account an agent's next launch uses.
 fn target(a: &Agent) -> &Option<String> {
@@ -1055,16 +1060,15 @@ impl Supervisor {
         }
         self.replace_lead(Some(account), None)
     }
-    fn change_lead_model(&mut self, model: Option<&str>) -> Result<Value> {
-        let name = Backend::Claude.model(model)?;
-        self.replace_lead(None, Some(RunsModel { name }))
+    fn change_lead_model(&mut self, model: &str) -> Result<Value> {
+        self.replace_lead(None, Backend::Claude.model(Some(model))?)
     }
     /// Asks for the sous to be restarted now on another account or model, resuming its
     /// conversation. None keeps the one it runs on.
     fn replace_lead(
         &mut self,
         account: Option<Option<String>>,
-        model: Option<RunsModel>,
+        mut model: Option<String>,
     ) -> Result<Value> {
         let name = "sous";
         self.drain_events()?;
@@ -1092,7 +1096,7 @@ impl Supervisor {
         if failed.is_none() && changes_account && a.account == account {
             bail!("the sous already runs on that account");
         }
-        if failed.is_none() && model.as_ref().is_some_and(|m| m.name == a.model) {
+        if failed.is_none() && model.is_some() && model == a.model {
             bail!("the sous already runs on that model");
         }
         if failed.is_none()
@@ -1120,10 +1124,13 @@ impl Supervisor {
         }
         let mut told = json!({"agent": name, "status": "pending"});
         let (from, to) = match &model {
-            Some(to) => (&a.model, &to.name),
+            Some(_) => (&a.model, &model),
             None => (&a.account, &account),
         };
         (told["from"], told["to"]) = (json!(from), json!(to));
+        if model.is_none() && failed.is_some_and(|p| p.model.is_some()) {
+            model = Some(model_or_default(&a.model));
+        }
         let interrupted = failed.is_some_and(|p| p.interrupted);
         let failed_replacement = failed.is_some_and(|p| p.failed_replacement);
         let previous = self
@@ -1211,11 +1218,7 @@ impl Supervisor {
     fn fail_lead_cutover(&mut self, mut reason: String) {
         let lead = self.state.agents.get_mut("sous").unwrap();
         let plan = lead.cutover.as_mut().unwrap();
-        let what = if plan.model.is_some() {
-            "model"
-        } else {
-            "account"
-        };
+        let what = plan.changes();
         if plan.phase == CutoverPhase::Requested
             && !plan.failed_replacement
             && lead.handle.alive(&mut *self.host)
@@ -1332,7 +1335,9 @@ impl Supervisor {
         }
         if let Some(plan) = lead.cutover.as_mut().filter(|_| restoring) {
             plan.account.clone_from(&lead.account);
-            plan.model = None;
+            if plan.model.is_some() {
+                plan.model = Some(model_or_default(&lead.model));
+            }
         }
         let checked =
             claude::check_binding(&self.home, lead, target(lead), moved(lead), self.login);
@@ -1419,8 +1424,8 @@ impl Supervisor {
         a.startup_deadline = Some(crate::pause::now() + 30);
         if let Some(plan) = &mut a.cutover {
             a.account = plan.account.clone();
-            if let Some(model) = &plan.model {
-                a.model = model.name.clone();
+            if plan.model.is_some() {
+                a.model.clone_from(&plan.model);
             }
             a.context = None;
             a.paused = None;
@@ -2142,7 +2147,7 @@ impl Supervisor {
             }
             Request::Move { name, account } => self.move_agent(name, account.clone()),
             Request::LeadModel { model } => self
-                .change_lead_model(model.as_deref())
+                .change_lead_model(model)
                 .context("lead model change refused"),
             Request::ConfirmAccount { name } => self.confirm_account(name),
             Request::Cutover { name, account } => self
@@ -2336,14 +2341,10 @@ impl Supervisor {
                 return;
             }
             let plan = a.cutover.take().unwrap();
+            let what = plan.changes();
             (a.account, a.binding) = (plan.account, plan.binding);
-            let what = if plan.model.is_some() {
-                "model"
-            } else {
-                "account"
-            };
-            if let Some(model) = plan.model {
-                a.model = model.name;
+            if plan.model.is_some() {
+                a.model = plan.model;
             }
             if plan.interrupted {
                 let ticket = Ticket {
@@ -3127,11 +3128,11 @@ impl Supervisor {
         let changed = !overdue.is_empty();
         for name in overdue {
             let a = self.state.agents.get_mut(&name).unwrap();
-            if a.cutover.is_some() {
-                self.fail_lead_cutover(
-                    "The sous did not check in on the saved conversation after changing accounts."
-                        .into(),
-                );
+            if let Some(plan) = &a.cutover {
+                let what = plan.changes();
+                self.fail_lead_cutover(format!(
+                    "The sous did not check in on the saved conversation after its change of {what}."
+                ));
                 continue;
             }
             let reason = match a.backend {

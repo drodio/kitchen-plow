@@ -120,11 +120,9 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<String>,
     },
-    /// Relaunch the lead on another model (none: Claude Code's default) without waiting for its
-    /// current turn. It keeps its account.
+    /// Relaunch the lead on another model without waiting for its current turn. It keeps its account.
     LeadModel {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        model: Option<String>,
+        model: String,
     },
     /// Save the login signed in now as the one an agent belongs to.
     ConfirmAccount {

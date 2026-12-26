@@ -399,7 +399,7 @@ the failed replacement, and shows the startup error in status. Run `kitchen open
 the previous login, or use `kitchen move --cutover` to retry the change or select another login.
 
 `kitchen lead-model opus` restarts the sous on another Claude model in the same way: at once, on its account, with its
-conversation, waiting tickets and unread reports. `kitchen lead-model` alone goes back to Claude Code's default model.
+conversation, waiting tickets and unread reports. `kitchen lead-model default` goes back to Claude Code's default model.
 The model in `kitchen status` changes once Claude checks in; after a failed change, `kitchen open --resume` restores the
 previous one.
 

@@ -1422,15 +1422,17 @@ fn a_busy_sous_changes_model_and_back_keeping_its_account_conversation_and_queue
     let error = String::from_utf8_lossy(&again.stderr);
     assert!(error.contains("already runs on that model"), "{error}");
 
-    // Changing the account keeps the model, and no model goes back to Claude Code's default.
+    // Changing the account keeps the model, and `default` is saved, so later resumes name it too.
     k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "sous")["busy"] == false);
     k.call(&["move", "--cutover", "--", "sous"]);
     let own =
         k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "sous")["account"].is_null());
     assert_eq!(lead_model_flag(&k, &own).as_deref(), Some("opus"));
-    k.call(&["lead-model"]);
-    let back = k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "sous")["model"].is_null());
-    assert_eq!(lead_model_flag(&k, &back), None);
+    k.call(&["lead-model", "default"]);
+    let back =
+        k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "sous")["model"] == "default");
+    // Resumed without the flag, Claude would stay on opus.
+    assert_eq!(lead_model_flag(&k, &back).as_deref(), Some("default"));
     assert_eq!(agent(&back, "sous")["session"], lead["session"]);
 }
 
@@ -1466,11 +1468,14 @@ fn a_model_change_that_loses_the_conversation_is_undone_by_open_resume() {
         tickets.any(|t| t["full_id"] == queued && t["status"] == "completed")
     });
     let sous = agent(&resumed, "sous");
-    assert!(
-        sous["model"].is_null() && sous["cutover"].is_null(),
-        "{sous}"
-    );
-    assert_eq!(lead_model_flag(&k, &resumed), None);
+    assert!(sous["cutover"].is_null(), "{sous}");
+    assert_eq!(lead_model_flag(&k, &resumed).as_deref(), Some("default"));
+    let received = k.instance().join(format!(
+        "agents/{}/received.jsonl",
+        sous["execution"].as_str().unwrap()
+    ));
+    let received = fs::read_to_string(received).unwrap();
+    assert!(received.contains("Your model changed"), "{received}");
     assert_eq!(
         (&sous["account"], &sous["session"]),
         (&json!("work"), &lead["session"])
