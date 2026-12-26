@@ -97,6 +97,10 @@ enum Action {
         /// The ID given to `kitchen hold`.
         id: String,
     },
+    /// Bring a stopped kitchen's agents back with their own conversations, or change nothing.
+    ///
+    /// Never starts a new conversation. The answer's `code` says how it went. Work waits until `kitchen start-delivery` names the answer's `attempt`.
+    ResumeOnly,
     /// Hand out the work that waited for a recovery's release. Refused, with a code, while the kitchen is held or if another recovery came since.
     StartDelivery {
         /// The recovery's attempt ID, `awaiting_release` in `kitchen ls`.
@@ -291,9 +295,35 @@ fn lock_stopped(
     };
     Ok(platform::lock_supervisor(home)?.map(|own| (lifecycle, own)))
 }
-/// Starts kitchen `home`'s supervisor if none answers, and says whether it did. One started for a
-/// plain open (`opening`) saves nothing until that open has succeeded.
-fn ensure_supervisor(home: &std::path::Path, exe: &std::path::Path, opening: bool) -> Result<bool> {
+/// What a supervisor started by `kitchen resume-only` keeps of its caller's environment: enough to
+/// find the agents' programs and the person's own files. Logins come from the saved kitchen.
+const KEPT_VARS: &[&str] = &[
+    "HOME",
+    "PATH",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TZ",
+    "SSH_AUTH_SOCK",
+    "KITCHEN_HOME",
+    "KITCHEN_RUNTIME_DIR",
+];
+fn kept(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    KEPT_VARS.contains(&name.as_ref())
+        || (cfg!(feature = "test-host") && name.starts_with("KITCHEN_TEST_"))
+}
+/// Starts kitchen `home`'s supervisor for `start` if none answers, and says whether it did.
+fn ensure_supervisor(
+    home: &std::path::Path,
+    exe: &std::path::Path,
+    start: supervisor::Start,
+) -> Result<bool> {
     crate::runtime::socket_path(home, "control.sock")?;
     if platform::answers(home) {
         return Ok(false);
@@ -303,6 +333,11 @@ fn ensure_supervisor(home: &std::path::Path, exe: &std::path::Path, opening: boo
         .append(true)
         .open(home.join("supervisor.log"))?;
     let mut command = Command::new(exe);
+    if start == supervisor::Start::ResumeOnly {
+        command
+            .env_clear()
+            .envs(env::vars_os().filter(|(name, _)| kept(name)));
+    }
     for name in session::inherited_vars() {
         command.env_remove(name);
     }
@@ -312,8 +347,8 @@ fn ensure_supervisor(home: &std::path::Path, exe: &std::path::Path, opening: boo
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
-    if opening {
-        command.env(supervisor::opening::ENV, "1");
+    if let Some(name) = start.name() {
+        command.env(supervisor::Start::ENV, name);
     }
     platform::detach(&mut command);
     let mut child = command.spawn()?;
@@ -334,6 +369,42 @@ fn ensure_supervisor(home: &std::path::Path, exe: &std::path::Path, opening: boo
         "supervisor did not start; see {}/supervisor.log",
         home.display()
     )
+}
+/// Runs `kitchen resume-only` on kitchen `home`. Several may run at once: one supervisor takes the
+/// kitchen's locks, and the others' callers ask that one.
+fn resume_only(home: &std::path::Path) -> Result<Value> {
+    use supervisor::recovery::{coded, unsupported};
+    let exe = fs::canonicalize(env::current_exe()?)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut failures = 0;
+    loop {
+        if let Some(answer) = unsupported(home)? {
+            return Ok(answer);
+        }
+        match ensure_supervisor(home, &exe, supervisor::Start::ResumeOnly) {
+            // Longer than its checks and the wait for the check-in can take together.
+            Ok(_) => match platform::answer(home, &Request::ResumeOnly, Duration::from_secs(240)) {
+                Some(Err(e)) if format!("{e:#}").contains("UNSUPPORTED") => {
+                    return Ok(coded("version_unsupported", format!("{e:#}")));
+                }
+                Some(answer) => return answer,
+                // It was ending as we asked.
+                None => {}
+            },
+            Err(e) => {
+                // One that lost the locks to another caller's is no failure.
+                failures += u32::from(platform::lock_kitchen(home, Duration::ZERO).is_ok());
+                if failures >= 3 {
+                    return Err(e);
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            let text = "Something else is using this kitchen and gave no answer.";
+            return Ok(coded("busy", text));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 /// The roles `kitchen roles` lists: the built-in ones, and kitchen `home`'s custom ones.
 fn roles(catalog: bool, home: Option<&std::path::Path>) -> Result<Value> {
@@ -374,11 +445,11 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
         return output(&update::run(&root, restart_supervisors)?);
     }
     if matches!(cli.command, Action::Supervisor) {
-        let opening = env::var_os(supervisor::opening::ENV).is_some();
+        let start = supervisor::Start::named(env::var_os(supervisor::Start::ENV));
         // Its agents are given kitchen's variables, and this one is only for it.
         // SAFETY: no other thread exists yet to read the environment concurrently.
-        unsafe { env::remove_var(supervisor::opening::ENV) };
-        return supervisor::run(&PathBuf::from(env::var("KITCHEN_INSTANCE")?), opening);
+        unsafe { env::remove_var(supervisor::Start::ENV) };
+        return supervisor::run(&PathBuf::from(env::var("KITCHEN_INSTANCE")?), start);
     }
     let (home, created) = match &cli.command {
         Action::Open {
@@ -416,6 +487,9 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
     }
     if matches!(cli.command, Action::Config) {
         return output(&serde_json::to_value(settings::for_kitchen(&home)?)?);
+    }
+    if matches!(cli.command, Action::ResumeOnly) {
+        return output(&resume_only(&home)?);
     }
     let mut warnings = Vec::new();
     let mut extra = serde_json::Map::new();
@@ -462,7 +536,12 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
                 extra.insert("wiki_created".into(), json!(wiki));
             }
             drop(lock);
-            started = ensure_supervisor(&home, &fs::canonicalize(env::current_exe()?)?, !resume)?;
+            let start = if resume {
+                supervisor::Start::Usual
+            } else {
+                supervisor::Start::Open
+            };
+            started = ensure_supervisor(&home, &fs::canonicalize(env::current_exe()?)?, start)?;
             // From a terminal, a kitchen that is already running shows its sous instead of an answer.
             let attach = !detach && std::io::stdin().is_terminal();
             Request::Open {
@@ -642,6 +721,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
         | Action::Supervisor
         | Action::Roles { .. }
         | Action::Ls
+        | Action::ResumeOnly
         | Action::Update { .. }
         | Action::Config => {
             unreachable!()

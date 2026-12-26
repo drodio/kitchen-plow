@@ -40,6 +40,7 @@ cook, sends the ticket and reads the report.
 | `kitchen open --detach --no-wait` | Same, but returns as soon as the sous starts, without waiting for it to take tickets, so you can click through Claude's first-run screens with `kitchen attach sous`. `kitchen status` shows when it is ready. |
 | `kitchen attach` | Shows every cook, and lets you switch between them. Press Ctrl-b, then d, to leave. |
 | `kitchen suspend` | Stops the kitchen and saves every conversation and queued ticket. `kitchen open --resume` brings it back. |
+| `kitchen resume-only` | For programs: brings a stopped kitchen's agents back with their own conversations, or changes nothing. See [Bringing agents back from a program](#bringing-agents-back-from-a-program). |
 | `kitchen hold ID` | Hands out no more work, while agents keep running and new tickets queue. The answer names the tickets that had already gone out. See [Holding deliveries](#holding-deliveries). |
 | `kitchen lift-hold ID` | Removes that hold. |
 | `kitchen close` | Stops the kitchen and deletes its cooks, notes, tickets and reports; it can't be resumed. Your project files and the wiki are kept. Works on a stopped kitchen too. |
@@ -131,6 +132,36 @@ named every hold's ID. A report the sous hasn't taken yet waits too. It works wh
 `kitchen start-delivery ATTEMPT` hands out the work of a kitchen brought back by a recovery, whose `delivery` in
 `kitchen ls` names the attempt it waits for as `awaiting_release`. Its `code` is `released`; `stopped` while the kitchen
 is held, which leaves the hold and delivers nothing later either; or `unknown_attempt` for any other recovery.
+
+### Bringing agents back from a program
+
+`kitchen open --resume` starts a fresh conversation for an agent it can't resume. `kitchen resume-only` never does: the
+sous comes back on its saved conversation, or the saved kitchen stays exactly as it was. Its new process is saved only
+once it has checked in, within 60 seconds, on that conversation. If it exits, takes longer or opens another one, Kitchen stops it. The
+answer is JSON with a `code`, a `text` for people and, once the sous is back, an `attempt`. No ticket, report or
+scheduled run goes out until `kitchen start-delivery ATTEMPT`.
+
+| `code` | Meaning |
+|---|---|
+| `resumed`, `already_running` | The sous is back, or never stopped. `cooks` lists the stopped cooks that now follow, one at a time. |
+| `starting` | Another call is bringing it back; `attempt` names that one. Ask again to learn how it went. |
+| `busy` | A `kitchen open`, or something that gives no answer, is using the kitchen. |
+| `stopped`, `suspended`, `closed` | A `kitchen hold` is in place, or the kitchen was suspended or closed meanwhile. A suspended kitchen itself can be resumed. |
+| `nothing_saved` | There is no saved sous. |
+| `folder_missing`, `runtime_missing` | Its folder can't be opened, or Claude Code isn't found. |
+| `conversation_missing`, `conversation_unreadable` | The saved conversation isn't there, can't be read, or Claude opened another one. |
+| `not_signed_in`, `binding_mismatch`, `binding_unknown` | Its login is signed out, is someone else's now, or can't be compared with the one it ran on. |
+| `version_unsupported` | The saved kitchen, or its running supervisor, is from another build that this one can't work with. |
+| `survivor_unknown` | An agent of this kitchen still runs, and Kitchen can't match it to a saved one. |
+| `start_timed_out` | Claude exited, or didn't check in in time. |
+| `still_exiting` | A process Kitchen started can't be confirmed gone yet. Nothing else starts until it is. |
+
+- Any other failure is an ordinary error, and also leaves the saved kitchen as it was.
+- A cook that can't come back keeps its record and tickets, and the sous gets a report saying why.
+- If the supervisor dies partway, run it again: it goes on with the sous that is starting, or stops it first. Any other
+  start stops it first too, so there are never two.
+- The supervisor it starts gets only a few of your shell's variables, such as `PATH` and `HOME`. Each agent's login comes from
+  the saved kitchen.
 
 ## When a ticket is cut off
 

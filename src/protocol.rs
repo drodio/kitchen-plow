@@ -86,6 +86,9 @@ pub enum Request {
     StartDelivery {
         attempt: String,
     },
+    /// Brings the saved agents back with their own conversations, or changes nothing. An operation
+    /// of its own: an older supervisor refuses it, and would have ignored a field of `Open`.
+    ResumeOnly,
     Hire {
         #[serde(default)]
         backend: Backend,
@@ -458,6 +461,7 @@ mod tests {
             Request::StartDelivery {
                 attempt: "a1".into(),
             },
+            Request::ResumeOnly,
             Request::Open {
                 resume: true,
                 attach: false,

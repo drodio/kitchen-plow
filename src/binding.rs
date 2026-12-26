@@ -72,7 +72,7 @@ pub struct OwnLogin {
 #[derive(Debug)]
 pub struct Refusal {
     pub code: &'static str,
-    text: String,
+    pub text: String,
 }
 impl Refusal {
     pub fn mismatch(text: String) -> anyhow::Error {
@@ -84,7 +84,7 @@ impl Refusal {
     pub fn signed_out(text: String) -> anyhow::Error {
         Self::error("not_signed_in", text)
     }
-    fn error(code: &'static str, text: String) -> anyhow::Error {
+    pub fn error(code: &'static str, text: String) -> anyhow::Error {
         Self { code, text }.into()
     }
 }
@@ -105,6 +105,11 @@ pub const LOGIN_VARS: &[&str] = &[
 ];
 /// The variables that choose where Claude sends its login, whichever one that is.
 pub const ENDPOINT_VARS: &[&str] = &["ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS"];
+
+/// Whether this process was given an endpoint of the user's own.
+pub fn has_endpoint() -> bool {
+    ENDPOINT_VARS.iter().any(|v| env::var_os(v).is_some())
+}
 
 /// Hashes `parts` with this kitchen's own random key. Only a hash that is about to be saved may
 /// `create` the key: without it, nothing saved can be compared.

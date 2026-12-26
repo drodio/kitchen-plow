@@ -46,8 +46,21 @@ name = os.environ['KITCHEN_AGENT']
 if name == 'sous' and (fixture / 'exit-start').exists():
     sys.exit(1)
 root = home / 'agents' / execution
+(root / f'{name}-pid').write_text(str(os.getpid()))
+# A test looks for this file: no agent may ever have two processes.
+for other in home.glob(f'agents/*/{name}-pid'):
+    try:
+        pid = int(other.read_text())
+        if pid != os.getpid():
+            os.kill(pid, 0)
+            (fixture / f'two-{name}').touch()
+    except (ValueError, ProcessLookupError):
+        pass
 if name == 'sous':
-    (root / 'sous-pid').write_text(str(os.getpid()))
+    if "--resume" in sys.argv and (fixture / 'other-session').exists():
+        session = str(uuid.uuid4())
+    if (fixture / 'exit-after').exists():
+        threading.Timer(float((fixture / 'exit-after').read_text()), os._exit, [1]).start()
 if sys.argv[1:2] == ['resume']:
     # A real Codex UI takes a moment to start before it opens its thread.
     time.sleep(0.3)
