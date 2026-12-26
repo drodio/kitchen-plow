@@ -459,7 +459,7 @@ fn restart_supervisors(root: &Path, exe: &Path) -> Result<Pass> {
             not_restarted.push(name);
             continue;
         }
-        if let Err(err) = crate::ensure_supervisor(&home, exe, false) {
+        if let Err(err) = crate::ensure_supervisor(&home, exe, crate::supervisor::Start::Usual) {
             warnings.push(format!("{name}: {err:#}. {}", if_stopped(root, exe)));
             not_restarted.push(name);
             continue;

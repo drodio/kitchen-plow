@@ -19,6 +19,7 @@ struct State {
     complete_on_interrupt: bool,
     empty_completion_items: bool,
     rejected: Vec<String>,
+    drop_answer: Option<String>,
     archived: Vec<String>,
     archived_error: Option<Value>,
     threads: HashMap<String, Vec<Value>>,
@@ -84,6 +85,10 @@ impl Server {
     /// Answers archiving an already archived thread with `error` instead of Codex's own.
     pub fn archived_error(&self, error: Value) {
         self.state.lock().unwrap().archived_error = Some(error);
+    }
+    /// Starts the next turn whose text contains `text`, then drops the connection unanswered.
+    pub fn drop_answer(&self, text: &str) {
+        self.state.lock().unwrap().drop_answer = Some(text.into());
     }
     pub fn reject(&self, methods: &[&str]) {
         self.state.lock().unwrap().rejected = methods.iter().map(|m| m.to_string()).collect();
@@ -217,6 +222,16 @@ fn serve(stream: UnixStream, state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, di
                 let role = turns.is_empty();
                 let turn = json!({"id":id,"status":if role{"completed"}else{"inProgress"},"items":[{"type":"agentMessage","phase":"final_answer","text":format!("DONE: {text}")}]});
                 turns.push(turn.clone());
+                if state
+                    .drop_answer
+                    .as_ref()
+                    .is_some_and(|d| text.contains(d.as_str()))
+                {
+                    state.drop_answer = None;
+                    let t = state.threads.get_mut(tid).unwrap().last_mut().unwrap();
+                    t["status"] = json!("completed");
+                    return;
+                }
                 send(
                     &mut ws,
                     json!({"method":"turn/started","params":{"threadId":tid,"turn":{"id":id}}}),

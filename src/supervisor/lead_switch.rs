@@ -378,7 +378,7 @@ impl Supervisor {
         }
         eprintln!("the sous could not move to {to}: {why}");
         self.lead.restoring = true;
-        let resumed = self.resume_checked("sous", None, None);
+        let resumed = self.resume_checked("sous", None, None, false);
         self.lead.restoring = false;
         match resumed {
             Ok(result) if result["resumed"] != true => self.tell_lead(format!(

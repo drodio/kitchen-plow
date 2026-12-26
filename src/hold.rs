@@ -44,8 +44,12 @@ fn write(home: &Path, holds: &[Hold]) -> Result<()> {
 
 /// Whether work may be handed out now. A hold file that can't be read holds.
 pub fn delivering(home: &Path, state: &State) -> bool {
-    state.recovery.as_ref().is_none_or(|r| r.released)
-        && read(home).is_ok_and(|holds| holds.is_empty())
+    state.recovery.as_ref().is_none_or(|r| r.released) && !held(home)
+}
+
+/// Whether a stop holds the kitchen, whatever a recovery waits for.
+pub fn held(home: &Path) -> bool {
+    !read(home).is_ok_and(|holds| holds.is_empty())
 }
 
 /// What status and `kitchen ls` say about it. `holds` is null when the file can't be read.

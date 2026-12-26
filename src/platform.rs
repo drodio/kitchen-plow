@@ -243,6 +243,11 @@ pub fn kill_group(child: &mut std::process::Child) -> std::io::Result<std::proce
 pub fn request(home: &Path, request: &Request) -> Result<Value> {
     request_timeout(home, request, Duration::from_secs(20))
 }
+/// The supervisor's answer, or None when none was there to give one, or it went away first.
+pub fn answer(home: &Path, request: &Request, timeout: Duration) -> Option<Result<Value>> {
+    let line = exchange(home, request, timeout).ok()?;
+    (!line.is_empty()).then(|| crate::protocol::decode_response(&line))
+}
 pub fn request_timeout(home: &Path, request: &Request, timeout: Duration) -> Result<Value> {
     crate::protocol::decode_response(&exchange(home, request, timeout)?)
 }
@@ -501,6 +506,79 @@ fn processes() -> Vec<(u32, Vec<String>, String)> {
             Some((pid, argv, env))
         })
         .collect()
+}
+/// Every visible process as its pid and its command line, joined with spaces, and then, with
+/// `environment`, the variables it was started with.
+#[cfg(target_os = "linux")]
+fn command_lines(environment: bool) -> Result<Vec<(u32, String)>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir("/proc")?.flatten() {
+        // Other files, and processes that have just exited, have none.
+        if let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+            && let Ok(mut line) = fs::read(entry.path().join("cmdline"))
+        {
+            if environment {
+                line.extend(fs::read(entry.path().join("environ")).unwrap_or_default());
+            }
+            found.push((pid, String::from_utf8_lossy(&line).replace('\0', " ")));
+        }
+    }
+    Ok(found)
+}
+#[cfg(not(target_os = "linux"))]
+fn command_lines(environment: bool) -> Result<Vec<(u32, String)>> {
+    let list = if environment { "-axwwE" } else { "-axww" };
+    let out = Command::new("ps")
+        .args([list, "-o", "pid=,args="])
+        .output()?;
+    if !out.status.success() {
+        bail!("kitchen can't list the running processes: ps failed");
+    }
+    let split = |line: &str| {
+        let (pid, args) = line.trim_start().split_once(' ')?;
+        Some((pid.parse().ok()?, args.to_owned()))
+    };
+    let lines = String::from_utf8_lossy(&out.stdout);
+    Ok(lines.lines().filter_map(split).collect())
+}
+/// Every process whose command line or environment names `execution`, this one aside: what starts
+/// the agent, the agent, and what it has started.
+pub fn naming(execution: &str) -> Result<Vec<Process>> {
+    let named = command_lines(true)?
+        .into_iter()
+        .filter(|(pid, line)| *pid != std::process::id() && line.contains(execution));
+    // One that has exited since has no start time.
+    Ok(named
+        .filter_map(|(pid, _)| Process::capture(pid).ok())
+        .collect())
+}
+/// The running agents of kitchen `home` whose command line names their execution, by pid.
+pub fn agents_of(home: &Path) -> Result<Vec<(u32, String)>> {
+    let settings = format!("--settings {}/agents/", home.display());
+    let agent = |(pid, line): (u32, String)| {
+        // What starts an agent carries its whole launch script, and a host can outlive the agent.
+        if line.contains("KITCHEN_EXECUTION=") {
+            return None;
+        }
+        let (_, rest) = line.split_once(&settings)?;
+        let (execution, _) = rest.split_once("/settings.json")?;
+        Some((pid, execution.to_owned()))
+    };
+    Ok(command_lines(false)?
+        .into_iter()
+        .filter_map(agent)
+        .collect())
+}
+/// The processes agent `execution` of kitchen `home` runs as.
+pub fn running_as(home: &Path, execution: &str) -> Result<Vec<Process>> {
+    let agents = agents_of(home)?.into_iter();
+    let own = agents.filter(|(_, named)| named == execution);
+    Ok(own
+        .filter_map(|(pid, _)| Process::capture(pid).ok())
+        .collect())
 }
 /// Every visible process as its pid, argv and environment text. ps joins argv with spaces, so
 /// only a command ending in ` supervisor` is split back out; its program path may hold spaces.
