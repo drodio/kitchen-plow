@@ -15,8 +15,10 @@ pub(super) const WAIT: u64 = 30;
 pub(super) struct Opening {
     /// This open started the supervisor, whose startup work waits for the sous too.
     pub(super) fresh: bool,
-    /// It is for `kitchen resume-only`, which starts no new sous.
+    /// It is for `kitchen resume-only` or `kitchen start-over`, which never replace a running sous.
     pub(super) resumes: bool,
+    /// The sous it brings back starts a new conversation: `kitchen start-over`.
+    pub(super) starts_over: bool,
     /// Since when that waits for a sous that outlived its supervisor.
     pub(super) survivor: Option<Instant>,
     pub(super) since: Instant,
@@ -37,6 +39,7 @@ impl Opening {
         Ok(Self {
             fresh,
             resumes: false,
+            starts_over: false,
             survivor: None,
             since: Instant::now(),
             before: serde_json::to_value(state)?,
@@ -99,6 +102,10 @@ fn stop(agent: &Agent, host: &mut dyn Host) -> Result<()> {
         bail!("{}", running.join("; "));
     }
     Ok(())
+}
+/// Brings the saved agents back as an attempt, and answers with a code whatever is in its way.
+pub(super) fn recovers(request: &Request) -> bool {
+    matches!(request, Request::ResumeOnly | Request::StartOver)
 }
 /// Only looks at the kitchen, or at the screen of a sous waiting for an answer before it can start,
 /// or changes a hold, which has a file of its own: a stop never waits for an open.
@@ -169,7 +176,7 @@ impl Supervisor {
             return self.admit_resuming(request);
         }
         // A resume is told that this open is in its way.
-        if leaves_state_alone(request) || *request == Request::ResumeOnly {
+        if leaves_state_alone(request) || recovers(request) {
             return Ok(());
         }
         let fresh = opening.fresh;
@@ -328,7 +335,6 @@ impl Supervisor {
         } else if replaced {
             self.drain_events()?;
         }
-        let replaced_lead = (self.state.agents.get("sous").cloned()).filter(|_| replaced);
         if replaced {
             self.interrupt("sous", "agent replaced before completing its tickets");
         }
@@ -339,11 +345,6 @@ impl Supervisor {
         if let Err(e) = self.save() {
             self.opening = Some(opening);
             return Err(e);
-        }
-        if let Some(old) = replaced_lead.filter(|a| a.backend == Backend::Codex)
-            && let Err(error) = self.codex.archive(&self.home, &self.state, &old)
-        {
-            eprintln!("archiving the old sous's conversation: {error:#}");
         }
         let taken = opening.taken.into_iter();
         for path in taken.chain([self.home.join(FILE)]) {

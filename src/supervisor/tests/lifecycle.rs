@@ -109,17 +109,6 @@ fn a_supervisor_stopped_during_a_bootstrap_leaves_the_cook_with_its_hire() {
 }
 
 #[test]
-fn resume_recovery_is_not_an_explicit_new_hire() {
-    let (home, mut s, _mock) = fixture();
-    s.command(&hire(&home, "flash")).unwrap();
-    let before = s.state.lifecycle.clone();
-    s.fresh_after_resume_failure("flash", None, "fake missing saved session")
-        .unwrap();
-    assert_eq!(s.state.lifecycle, before);
-    assert_eq!(load(home.path()).unwrap().lifecycle, before);
-}
-
-#[test]
 fn partial_cursor_returns_only_later_roster_changes() {
     let (home, mut s, _mock) = fixture();
     s.command(&hire(&home, "flash")).unwrap();

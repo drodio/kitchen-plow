@@ -27,8 +27,6 @@ pub(super) struct Progress {
     problem: Option<String>,
     /// When the new sous's process was last looked for.
     looked: Option<Instant>,
-    /// The old sous is being resumed after the new one failed.
-    pub(super) restoring: bool,
     pub(super) mail: codex_mail::Mail,
 }
 /// The old sous was told to stop, and its process hadn't exited yet.
@@ -134,7 +132,6 @@ impl Supervisor {
                 model,
                 effort: effort.map(String::from).or(last_effort),
                 permissions: settings::for_kitchen(&self.home)?.permissions,
-                overlay: Value::Null,
                 account,
                 record_lifecycle: false,
             },
@@ -380,12 +377,15 @@ impl Supervisor {
             plan.model = None;
         }
         eprintln!("the sous could not move to {to}: {why}");
-        self.lead.restoring = true;
-        let resumed = self.resume_checked("sous", None, None, false);
-        self.lead.restoring = false;
-        match resumed {
+        let other = if old.backend == Backend::Claude {
+            "kitchen start-over to start a new conversation"
+        } else {
+            "kitchen lead-model --backend claude to try the move again"
+        };
+        match self.resume_checked("sous", None, None, false) {
+            // It never had a turn, so there was no conversation to go back to.
             Ok(result) if result["resumed"] != true => self.tell_lead(format!(
-                "You are this kitchen's new sous, on {from}. Kitchen could not start one on {to}, and then could not reopen the old sous's conversation on {from} either. Tell the head chef. Read {} first: it says what was in progress. Then go on from there, and check what already happened before repeating any action. Waiting tickets and unread reports follow as messages.\nWhat went wrong on {to}: {why}",
+                "You are this kitchen's sous, on {from}. Kitchen tried to move the sous to {to}, and could not start it there. Tell the head chef. Read {} first: it says what was in progress. Then go on from there, and check what already happened before repeating any action. Waiting tickets and unread reports follow as messages.\nWhat went wrong on {to}: {why}",
                 self.home.join("notes").join(FILE).display(),
             )),
             Ok(_) => self.tell_lead(format!(
@@ -393,7 +393,7 @@ impl Supervisor {
             )),
             Err(error) => {
                 let reason = format!(
-                    "The sous could not start on {to}: {why}\nKitchen could not bring it back on {from} either: {error:#}\nIts conversation, tickets and reports are kept. Run kitchen open --resume to try again."
+                    "The sous could not start on {to}: {why}\nKitchen could not bring it back on {from} either: {error:#}\nIts conversation, tickets and reports are kept. Run kitchen open --resume to try again, or {other}."
                 );
                 (self.state).block("sous", BlockKind::Startup, "startup".into(), reason);
             }
