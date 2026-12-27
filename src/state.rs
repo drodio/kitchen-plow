@@ -360,6 +360,14 @@ pub struct State {
     #[serde(default)]
     pub schedules: Vec<crate::schedule::Schedule>,
 }
+impl Agent {
+    /// Whether it ever opened a conversation. One that never got past its first start has none to
+    /// lose, so starting it again may begin one.
+    pub fn has_conversation(&self) -> bool {
+        self.transcript.is_some()
+            || (self.session.as_ref()).is_some_and(|session| *session != self.execution)
+    }
+}
 impl State {
     pub fn record_lifecycle(&mut self, agent: &Agent, kind: LifecycleKind, reason: &str) {
         self.lifecycle.push(LifecycleRecord {

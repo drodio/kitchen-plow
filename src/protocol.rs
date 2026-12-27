@@ -91,6 +91,8 @@ pub enum Request {
     /// Brings the saved agents back with their own conversations, or changes nothing. An operation
     /// of its own: an older supervisor refuses it, and would have ignored a field of `Open`.
     ResumeOnly,
+    /// The same, with the sous on a new conversation. Only for a person who asked for that.
+    StartOver,
     Hire {
         #[serde(default)]
         backend: Backend,
@@ -468,6 +470,7 @@ mod tests {
                 attempt: "a1".into(),
             },
             Request::ResumeOnly,
+            Request::StartOver,
             Request::Open {
                 resume: true,
                 attach: false,

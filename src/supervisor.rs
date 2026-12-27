@@ -219,6 +219,7 @@ fn state_of(a: &Agent, alive: bool, returning: &VecDeque<String>) -> &'static st
 fn moved(a: &Agent) -> bool {
     a.moving || a.carry || *target(a) != a.account
 }
+const LOST_LEAD: &str = "the sous's saved conversation can't be opened: its transcript file is missing. The saved kitchen is kept. If the file is on a disk that isn't connected, connect it and try again; kitchen start-over starts a new conversation instead and keeps a record of the old one.";
 fn restart_failed(name: &str, e: &anyhow::Error) -> String {
     format!(
         "{name}'s Claude was stopped to restart it on kitchen's delivery mod, but the restart failed: {e:#}. Run kitchen open --resume to start it again with its conversation."
@@ -345,17 +346,25 @@ impl Supervisor {
         if lines.is_empty() {
             return Ok(());
         }
+        self.archive(&lines)?;
+        let pruned = self.state.prune(now);
+        self.changes.retain(&pruned);
+        self.save()
+    }
+    fn archive(&self, lines: &[u8]) -> Result<()> {
         let path = self.home.join("archive.jsonl");
         let mut archive = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)?;
-        std::io::Write::write_all(&mut archive, &lines)
+        std::io::Write::write_all(&mut archive, lines)
             .and_then(|()| archive.sync_data())
-            .with_context(|| format!("archiving finished work to {}", path.display()))?;
-        let pruned = self.state.prune(now);
-        self.changes.retain(&pruned);
-        self.save()
+            .with_context(|| format!("writing to {}", path.display()))
+    }
+    /// Keeps a record of an agent whose conversation is about to be replaced.
+    fn archive_agent(&self, agent: &Agent) -> Result<()> {
+        let record = json!({"archived_at": crate::pause::now(), "agent": public_agent(agent)});
+        self.archive(format!("{record}\n").as_bytes())
     }
     fn attach_command(&mut self) -> Option<String> {
         self.host.attach_kitchen().ok().map(|args| {
@@ -865,7 +874,6 @@ impl Supervisor {
             model,
             effort,
             permissions,
-            overlay,
             account,
             record_lifecycle,
         } = profile;
@@ -903,7 +911,7 @@ impl Supervisor {
             restarting: false,
             carry: false,
             cutover: None,
-            overlay,
+            overlay: Value::Null,
             account,
             binding: None,
         };
@@ -1273,7 +1281,7 @@ impl Supervisor {
     /// Copies a moved cook's transcript into its new account's config folder, where `--resume`
     /// looks for it, and points the cook at the copy. Run once the old session has exited, so
     /// nothing more is written to the original. A transcript that is gone is left for the resume
-    /// to find missing, which starts a fresh conversation.
+    /// to find missing.
     fn carry_transcript(
         &mut self,
         name: &str,
@@ -1329,8 +1337,8 @@ impl Supervisor {
         }
         result
     }
-    /// Checks the login of a sous about to be resumed, so that one that is refused leaves its
-    /// cooks stopped too. None when there is no sous to resume.
+    /// Checks the login and the conversation of a sous about to be resumed, so that one that is
+    /// refused leaves its cooks stopped too. None when there is no sous to resume.
     fn check_lead(&mut self) -> Result<Option<claude::Checked>> {
         self.drain_events()?;
         let restoring = self.restoring_lead();
@@ -1347,19 +1355,26 @@ impl Supervisor {
         }
         let checked =
             claude::check_binding(&self.home, lead, target(lead), moved(lead), self.login);
+        let checked = match checked {
+            Ok(_) if lead.has_conversation() && !claude::can_resume(lead) => {
+                Err(anyhow::anyhow!(LOST_LEAD))
+            }
+            checked => checked,
+        };
         self.lead_restored(restoring, checked).map(Some)
     }
     fn resume_agent(&mut self, name: &str, terminal: Option<u32>) -> Result<Value> {
         self.resume_checked(name, terminal, None, false)
     }
-    /// Resumes an agent whose login its caller may have `checked` just before. With `only`, one
-    /// whose conversation can't be reopened is left as it is instead of started afresh.
+    /// Resumes an agent whose login its caller may have `checked` just before. One whose
+    /// conversation can't be reopened is left as it is. With `attempt`, its new process belongs to
+    /// an attempt until it is saved.
     fn resume_checked(
         &mut self,
         name: &str,
         terminal: Option<u32>,
         checked: Option<claude::Checked>,
-        only: bool,
+        attempt: bool,
     ) -> Result<Value> {
         self.drain_events()?;
         let agent = &self.state.agents[name];
@@ -1369,7 +1384,7 @@ impl Supervisor {
             bail!("the sous's previous process has not exited");
         }
         // An agent on another login than its own is refused here, before anything is changed or
-        // started: a failed reopen below starts a fresh conversation.
+        // started.
         let binding = match agent.backend {
             Backend::Claude => {
                 let (account, moved) = (target(agent), moved(agent));
@@ -1399,22 +1414,17 @@ impl Supervisor {
             claude::write_role(&self.home, &saved.role)?;
         }
         let backend = saved.backend;
-        let reopened = adapter(
-            &mut self.claude,
-            &mut self.codex,
-            &mut self.agy,
-            &mut self.hermes,
-            backend,
-        )
-        .reopen(&self.home, &self.state, saved);
-        if let Err(error) = reopened {
-            if saved.cutover.is_some() {
-                return Err(error.context("could not resume the sous's saved conversation"));
-            }
-            if only {
-                return Err(error);
-            }
-            return self.fresh_after_resume_failure(name, terminal, &format!("{error:#}"));
+        let resumes = saved.has_conversation();
+        if resumes {
+            adapter(
+                &mut self.claude,
+                &mut self.codex,
+                &mut self.agy,
+                &mut self.hermes,
+                backend,
+            )
+            .reopen(&self.home, &self.state, saved)
+            .with_context(|| format!("could not resume {name}'s saved conversation"))?;
         }
         // Reconnecting may have reconciled the saved turn.
         self.drain_events()?;
@@ -1424,6 +1434,9 @@ impl Supervisor {
         let old = self.state.agents[name].clone();
         let mut a = old.clone();
         a.execution = uuid::Uuid::new_v4().to_string();
+        if !resumes {
+            a.session = Some(a.execution.clone());
+        }
         a.ready = false;
         a.blocked = None;
         // Whichever restart this is, it launches on the account a move chose, where the limit that
@@ -1452,7 +1465,7 @@ impl Supervisor {
             &mut self.hermes,
             backend,
         );
-        let launch = adapter.launch(&self.home, &a, true);
+        let launch = adapter.launch(&self.home, &a, resumes);
         let turns_outlive_ui = adapter.turns_outlive_ui();
         let launch = launch?;
         if !turns_outlive_ui {
@@ -1469,7 +1482,7 @@ impl Supervisor {
             a.busy = false;
             a.released = None;
         }
-        if only {
+        if attempt {
             self.record_attempt(&old, &a.execution, a.permissions)?;
         }
         a.handle = match terminal {
@@ -1483,7 +1496,7 @@ impl Supervisor {
             (a.account, a.model) = (old.account.clone(), old.model.clone());
             plan.binding = std::mem::replace(&mut a.binding, old.binding.clone());
         }
-        let result = json!({"agent":name,"execution":a.execution,"session":a.session,"resumed":true,"view":a.handle.view(&*self.host),"launch":terminal.map(|_| launch)});
+        let result = json!({"agent":name,"execution":a.execution,"session":a.session,"resumed":resumes,"view":a.handle.view(&*self.host),"launch":terminal.map(|_| launch)});
         self.state.agents.insert(name.into(), a);
         if name == "sous" {
             for report in &mut self.state.reports {
@@ -1493,62 +1506,11 @@ impl Supervisor {
             }
         }
         self.save()?;
-        if only {
+        if attempt {
             self.end_attempt()?;
         }
         claude::retire(&self.home, &old);
         Ok(result)
-    }
-    fn fresh_after_resume_failure(
-        &mut self,
-        name: &str,
-        terminal: Option<u32>,
-        reason: &str,
-    ) -> Result<Value> {
-        self.drain_events()?;
-        let old = self.state.agents[name].clone();
-        self.codex.retire(&old);
-        self.hermes.retire(&old);
-        self.drain_events()?;
-        let old = self.state.agents[name].clone();
-        old.handle.stop(&mut *self.host)?;
-        self.state.agents.remove(name);
-        let fresh = self.add(
-            name,
-            &old.role,
-            old.cwd.clone(),
-            terminal,
-            Profile {
-                backend: old.backend,
-                model: old.model.clone(),
-                effort: old.effort.clone(),
-                permissions: old.permissions,
-                overlay: old.overlay.clone(),
-                account: old.account.clone(),
-                record_lifecycle: false,
-            },
-        );
-        match fresh {
-            Ok(result) => {
-                self.interrupt(
-                    name,
-                    "saved conversation could not resume; tickets were not resent",
-                );
-                self.state.untracked(name, format!("{}:resume", old.execution), format!(
-                    "Could not resume {name} conversation {}: {reason}. Started a fresh conversation.",
-                    old.session.as_deref().unwrap_or("unknown")
-                ), "warning");
-                self.save()?;
-                Ok(result)
-            }
-            Err(error) => {
-                self.state.agents.insert(name.into(), old);
-                self.save()?;
-                Err(error.context(format!(
-                    "Could not resume {name}: {reason}; fresh launch also failed"
-                )))
-            }
-        }
     }
     fn opened(&mut self, result: Value) -> Result<Value> {
         self.state.suspended = false;
@@ -1650,7 +1612,7 @@ impl Supervisor {
                             && let Err(error) = self.resume_agent(&name, None)
                         {
                             let message = format!(
-                                "Could not restore cook {name}: {error:#}. Saved conversation retained; retry kitchen open --resume."
+                                "Could not restore cook {name}: {error:#}. Its saved conversation and tickets are kept. Retry kitchen open --resume, or hire {name} again to start a new conversation."
                             );
                             self.state.untracked(
                                 &name,
@@ -1718,6 +1680,11 @@ impl Supervisor {
                         "the sous has a saved change of account or model; use kitchen open --resume"
                     );
                 }
+                if (self.state.agents.get("sous")).is_some_and(Agent::has_conversation) {
+                    bail!(
+                        "this kitchen's sous has a saved conversation, and kitchen open doesn't replace it. Run kitchen open --resume to go on with it, or kitchen start-over to start a new one and keep a record of the old one."
+                    );
+                }
                 let result = self.add(
                     "sous",
                     "sous",
@@ -1728,7 +1695,6 @@ impl Supervisor {
                         model: model.clone(),
                         effort: effort.clone(),
                         permissions,
-                        overlay: Value::Null,
                         account: None,
                         record_lifecycle: false,
                     },
@@ -1777,7 +1743,6 @@ impl Supervisor {
                         model: model.clone(),
                         effort: effort.clone(),
                         permissions: settings::for_kitchen(&self.home)?.permissions,
-                        overlay: Value::Null,
                         account: account.clone(),
                         record_lifecycle: true,
                     },
@@ -2206,7 +2171,8 @@ impl Supervisor {
             }
             Request::Hold { id } => hold::add(&self.home, id, Some(&self.state)),
             Request::LiftHold { id } => hold::lift(&self.home, id),
-            Request::ResumeOnly => self.resume_only(),
+            Request::ResumeOnly => self.recover(false),
+            Request::StartOver => self.recover(true),
             Request::StartDelivery { attempt } => {
                 let answer = hold::release(&self.home, &mut self.state, attempt)?;
                 self.save()?;
@@ -3571,10 +3537,9 @@ impl Supervisor {
                         BufReader::new(&stream).read_line(&mut line)?;
                         let request = protocol::decode_request(&line, &kitchen)?;
                         let result = self.command(&request)?;
-                        waits = matches!(
-                            request,
-                            Request::Open { resume: false, .. } | Request::ResumeOnly
-                        ) && self.answers_later(&stream, &result)?;
+                        waits = (matches!(request, Request::Open { resume: false, .. })
+                            || opening::recovers(&request))
+                            && self.answers_later(&stream, &result)?;
                         Ok(result)
                     })();
                     let response = match result {
@@ -3649,8 +3614,6 @@ struct Profile {
     model: Option<String>,
     effort: Option<String>,
     permissions: Permissions,
-    /// A replacement thread keeps the saved cook's `.kitchen.json` overlay; a hire reads the file.
-    overlay: Value,
     account: Option<String>,
     /// Only an explicit roster addition records a hire, not open or resume recovery.
     record_lifecycle: bool,
@@ -3690,7 +3653,7 @@ pub enum Start {
     Usual,
     /// A plain open, which holds its startup back until its sous has checked in.
     Open,
-    /// `kitchen resume-only`, which does none of it until the saved sous is back.
+    /// `kitchen resume-only` or `kitchen start-over`, which does none of it until the sous is up.
     ResumeOnly,
 }
 impl Start {

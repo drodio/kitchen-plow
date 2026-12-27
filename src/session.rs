@@ -446,7 +446,7 @@ pub trait Adapter {
     fn bootstrap(&mut self, _home: &Path, _agent: &Agent) -> Result<String> {
         bail!("invariant: only an agent hired without a UI is bootstrapped")
     }
-    /// Reattaches a saved conversation. An error means it cannot resume and a fresh one starts.
+    /// Reattaches a saved conversation. An error means it can't be resumed.
     fn reopen(&mut self, home: &Path, state: &crate::state::State, agent: &Agent) -> Result<()>;
     /// The UI launch for an agent whose conversation already exists.
     fn launch(&mut self, home: &Path, agent: &Agent, resume: bool) -> Result<Launch>;

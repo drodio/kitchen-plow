@@ -41,6 +41,7 @@ cook, sends the ticket and reads the report.
 | `kitchen attach` | Shows every cook, and lets you switch between them. Press Ctrl-b, then d, to leave. |
 | `kitchen suspend` | Stops the kitchen and saves every conversation and queued ticket. `kitchen open --resume` brings it back. |
 | `kitchen resume-only` | For programs: brings a stopped kitchen's agents back with their own conversations, or changes nothing. See [Bringing agents back from a program](#bringing-agents-back-from-a-program). |
+| `kitchen start-over` | Starts the sous of a stopped kitchen on a new conversation, when you want one or the old one is lost. See [Starting over](#starting-over). |
 | `kitchen hold ID` | Hands out no more work, while agents keep running and new tickets queue. The answer names the tickets that had already gone out. See [Holding deliveries](#holding-deliveries). |
 | `kitchen lift-hold ID` | Removes that hold. |
 | `kitchen close` | Stops the kitchen and deletes its cooks, notes, tickets and reports; it can't be resumed. Your project files and the wiki are kept. Works on a stopped kitchen too. |
@@ -51,9 +52,9 @@ inside it, so `web/` in `myapp` is `myapp-web`, and `web/admin` is `myapp-web-ad
 Kitchens in one repository share its wiki and keep their own notes. To get back to a kitchen, run `kitchen open`
 in the folder it was opened in; in a subfolder it opens that subfolder's own kitchen.
 
-Over a kitchen that stopped without closing, `kitchen open` starts a new sous. It is saved only once it has checked
-in: if the open fails before that, the saved kitchen stays exactly as it was, and you can open it again or use
-`kitchen open --resume`.
+Over a kitchen that stopped without closing, `kitchen open` refuses once the sous has had a conversation, and changes
+nothing: `kitchen open --resume` goes on with that conversation, and [`kitchen start-over`](#starting-over) starts a new
+one. A sous that never got past Claude's first-run screens is simply started again.
 
 From a shell, other commands work on the nearest kitchen at or above the folder you run them in. In a Git
 repository the search stops at the checkout's top folder. Outside Git, it is only the current folder's own kitchen.
@@ -139,18 +140,18 @@ is held, which leaves the hold and delivers nothing later either; or `unknown_at
 
 ### Bringing agents back from a program
 
-`kitchen open --resume` starts a fresh conversation for an agent it can't resume. `kitchen resume-only` never does: the
-sous comes back on its saved conversation, or the saved kitchen stays exactly as it was. Its new process is saved only
-once it has checked in, within 60 seconds, on that conversation. If it exits, takes longer or opens another one, Kitchen stops it. The
-answer is JSON with a `code`, a `text` for people and, once the sous is back, an `attempt`. No ticket, report or
-scheduled run goes out until `kitchen start-delivery ATTEMPT`, also after a later `kitchen open`. Runs and tickets for a
-cook that is still coming back wait for it.
+Neither `kitchen open --resume` nor `kitchen resume-only` replaces a conversation it can't resume. `resume-only` also
+changes nothing when it fails: the sous comes back on its saved conversation, or the saved kitchen stays exactly as it
+was. Its new process is saved only once it has checked in, within 60 seconds, on that conversation. If it exits, takes
+longer or opens another one, Kitchen stops it. The answer is JSON with a `code`, a `text` for people and, once the
+sous is back, an `attempt`. No ticket, report or scheduled run goes out until `kitchen start-delivery ATTEMPT`, also
+after a later `kitchen open`. Runs and tickets for a cook that is still coming back wait for it.
 
 | `code` | Meaning |
 |---|---|
 | `resumed`, `already_running` | The sous is back, or never stopped. `cooks` lists the stopped cooks that now follow, one at a time. With `already_running`, `attempt` is `null` when the kitchen isn't waiting for a release: work is going out already, and those cooks get their tickets as soon as they are back. |
 | `starting` | The sous is starting already, or Kitchen is restarting it. If another call is bringing it back, `attempt` names that one. Ask again to learn how it went. |
-| `busy` | A `kitchen open`, or something that gives no answer, is using the kitchen. |
+| `busy` | A `kitchen open`, a `kitchen start-over`, or something that gives no answer, is using the kitchen. |
 | `stopped`, `suspended`, `closed` | A `kitchen hold` is in place (cooks still to follow wait until it is lifted), or the kitchen was suspended or closed meanwhile. A suspended kitchen itself can be resumed. |
 | `nothing_saved` | There is no saved sous. |
 | `folder_missing`, `runtime_missing` | Its folder can't be opened, or Claude Code isn't found. |
@@ -168,6 +169,25 @@ cook that is still coming back wait for it.
   start stops it first too, so there are never two.
 - The supervisor it starts gets only a few of your shell's variables, such as `PATH` and `HOME`. Each agent's login comes from
   the saved kitchen.
+
+### Starting over
+
+`kitchen start-over` starts the sous of a stopped kitchen on a new conversation. It is for a person to decide: programs
+and agents don't run it on their own, because the sous forgets the old conversation and Kitchen can't go back to it. A
+missing conversation can also be on a disk that isn't connected, so look for it first.
+
+It goes as `resume-only` does, with the same codes, and stops the new sous and changes nothing if that doesn't check in.
+It uses the login, model and effort the sous had. What differs:
+
+- `started_over` means it worked. `replaced` gives the old `session` and `transcript`, and `archive.jsonl` in the
+  kitchen's folder gets the old sous's record. The transcript file itself isn't touched.
+- `already_running` means the sous is still up, and nothing was changed.
+- Cooks, notes and waiting tickets stay. `uncertain` lists the tickets that may already have run, which are
+  [never sent again by themselves](#when-a-ticket-is-cut-off).
+- Work goes out after `kitchen start-delivery ATTEMPT`, as after `resume-only`.
+
+A cook that can't be resumed keeps its record and tickets. Hiring it again under the same name starts it on a new
+conversation, and marks its unfinished tickets interrupted.
 
 ## When a ticket is cut off
 
@@ -471,7 +491,7 @@ hire with its departure by `agent` and order, not by `execution`.
 The history is saved with the roster in `state.json`, so it includes cooks hired and gone between two status reads, and
 a restarted supervisor returns the same IDs and times. `--since` returns only new records, and `--tickets` and
 `--latest` return none.
-A failed hire, a resume, and a fresh conversation after a failed resume aren't hires. The history starts when a kitchen
+A failed hire, a resume, and a `kitchen start-over` aren't hires. The history starts when a kitchen
 first runs on a build that keeps it, and `kitchen close` deletes it with the rest of the kitchen.
 
 ## Code review
