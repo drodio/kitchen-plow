@@ -11001,6 +11001,39 @@ fn a_ticket_cut_off_by_a_crash_runs_again_only_when_asked_and_then_once() {
 }
 
 #[test]
+fn a_ticket_withdrawn_from_the_queue_never_reaches_its_cook_even_after_a_restart() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+    let send = |text| k.call(&["ticket", "worker", text])["ticket"].clone();
+    let running = send("sleep=60 RUNNING");
+    let running = running.as_str().unwrap();
+    k.wait(|s| ticket(s, running)["status"] == "delivered");
+    let reminder = send("REMINDER");
+    let reminder = reminder.as_str().unwrap();
+    let withdrawn = k.call(&["withdraw", reminder]);
+    assert_eq!(withdrawn["withdrawn"], reminder);
+    let refused = k.command().args(["withdraw", running]).output().unwrap();
+    assert!(!refused.status.success());
+    let why = String::from_utf8_lossy(&refused.stderr);
+    assert!(why.contains("already gone to worker"), "{why}");
+
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    k.call(&["open", "--resume", "--detach"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+    let after = send("AFTERWARDS");
+    let state = k.wait(|s| ticket(s, after.as_str().unwrap())["standing"] == "finished");
+    let sent = ticket(&state, reminder);
+    assert_eq!(sent["standing"], "failed", "{state}");
+    assert_eq!(sent["attempts"][0]["outcome"], "withdrawn", "{state}");
+    let reports = state["reports"].as_array().unwrap();
+    assert!(!reports.iter().any(|r| r["ticket"] == reminder), "{state}");
+    assert!(!prompts(&k).iter().any(|p| p.contains("REMINDER")));
+}
+
+#[test]
 fn state_from_version_12_sends_only_the_ticket_that_never_went_out() {
     let k = Kitchen::new();
     k.open();
