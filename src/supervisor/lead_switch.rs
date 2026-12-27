@@ -396,6 +396,13 @@ impl Supervisor {
                     "The sous could not start on {to}: {why}\nKitchen could not bring it back on {from} either: {error:#}\nIts conversation, tickets and reports are kept. Run kitchen open --resume to try again, or {other}."
                 );
                 (self.state).block("sous", BlockKind::Startup, "startup".into(), reason);
+                // For whichever sous comes next, the old one or a new one.
+                (self.state.tickets)
+                    .retain(|t| !(t.cook == "sous" && t.status == "queued" && is_continuation(t)));
+                self.tell_lead(format!(
+                    "Kitchen tried to move this kitchen's sous from {from} to {to}. That failed, and the sous was stopped until now. Tell the head chef. If you don't remember this kitchen's work, you are its new sous: read {} first, which says what was in progress. Then go on from there, and check what already happened before repeating any action.\nWhat went wrong on {to}: {why}",
+                    self.home.join("notes").join(FILE).display(),
+                ));
             }
         }
         self.save()

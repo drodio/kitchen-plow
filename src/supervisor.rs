@@ -222,6 +222,9 @@ fn state_of(a: &Agent, alive: bool, returning: &VecDeque<String>) -> &'static st
 fn moved(a: &Agent) -> bool {
     a.moving || a.carry || *target(a) != a.account
 }
+/// How to leave a sous on Codex behind. Moving it takes a running kitchen, which even a resume that
+/// fails leaves.
+const OFF_CODEX: &str = "to move the sous to Claude on a new conversation, run kitchen open --resume and then, even if that fails, kitchen lead-model --backend claude";
 const LOST_LEAD: &str = "the sous's saved conversation can't be opened: its transcript file is missing. The saved kitchen is kept. If the file is on a disk that isn't connected, connect it and try again; kitchen start-over starts a new conversation instead and keeps a record of the old one.";
 fn restart_failed(name: &str, e: &anyhow::Error) -> String {
     format!(
@@ -1753,6 +1756,11 @@ impl Supervisor {
                     };
                     let restoring = self.restoring_lead();
                     let result = self.resume_checked("sous", *terminal_pid, lead, false);
+                    let result = if self.state.agents["sous"].backend == Backend::Codex {
+                        result.context("the sous on Codex did not come back. Its conversation and tickets are kept. Try again, or run kitchen lead-model --backend claude to move it to Claude on a new conversation")
+                    } else {
+                        result
+                    };
                     let mut result = self.lead_restored(restoring, result)?;
                     result["warnings"] = json!(warnings);
                     return self.opened(result);
@@ -1772,7 +1780,7 @@ impl Supervisor {
                     let other = if lead.backend == Backend::Claude {
                         "kitchen start-over to start a new one and keep a record of the old one"
                     } else {
-                        "kitchen lead-model --backend claude to move the sous to Claude"
+                        OFF_CODEX
                     };
                     bail!(
                         "this kitchen's sous has a saved conversation, and kitchen open doesn't replace it. Run kitchen open --resume to go on with it, or {other}."

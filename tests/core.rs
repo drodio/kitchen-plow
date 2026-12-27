@@ -1930,8 +1930,32 @@ fn a_sous_whose_conversation_is_gone_keeps_its_queue_after_a_failed_move() {
             k.wait(|s| leads_on(s, "claude") && ticket_status(s, &waiting) == "completed")
         };
         assert_ne!(agent(&s, "sous")["session"], lead["session"], "{from}");
-        assert!(received_by_sous(&k, &s).contains("NEVER_SENT"), "{from}");
+        let received = received_by_sous(&k, &s);
+        assert!(received.contains("NEVER_SENT"), "{received}");
+        assert!(received.contains("sous-handoff.md"), "{received}");
     }
+}
+
+#[test]
+fn a_stopped_kitchen_whose_codex_conversation_is_gone_moves_to_claude_as_it_says() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let lead = open_on_codex(&k);
+    suspend(&k);
+    mock.reject(&["thread/resume"]);
+    for args in [&["open", "--detach"][..], &["start-over"]] {
+        let said = refusal_of(&k, args);
+        let (first, then) = (
+            said.find("kitchen open --resume"),
+            said.find("kitchen lead-model --backend claude"),
+        );
+        assert!(first.is_some() && first < then, "{said}");
+    }
+    let said = refusal_of(&k, &["open", "--resume", "--detach"]);
+    assert!(said.contains("lead-model --backend claude"), "{said}");
+    k.call(&["lead-model", "--backend", "claude"]);
+    let s = k.wait(|s| leads_on(s, "claude"));
+    assert_ne!(agent(&s, "sous")["session"], lead["session"]);
 }
 
 #[test]
@@ -2257,7 +2281,7 @@ fn resume_only_leaves_a_codex_sous_as_it_was_saved() {
 fn a_supervisor_killed_while_the_sous_moves_leaves_one_sous_and_the_queue() {
     for phase in ["stopping", "starting"] {
         let k = Kitchen::new();
-        let _mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+        let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
         let mut open = k.command();
         open.env("KITCHEN_TEST_SLOW_STOP", "1")
             .args(["open", "--detach"]);
@@ -2274,9 +2298,8 @@ fn a_supervisor_killed_while_the_sous_moves_leaves_one_sous_and_the_queue() {
         let before = k.call(&["status", "--full"]);
         let old = pid(&before).unwrap();
         fs::write(k.instance().join("slow-exit"), "3").unwrap();
-        // Neither phase ends before the kill, however slowly the test looks.
-        let slow_window = k.home.path().join("slow-window");
-        fs::write(&slow_window, "").unwrap();
+        // The new sous doesn't check in before the kill, however slowly the test looks.
+        mock.hold_check_ins(true);
         k.call(&["lead-model", "--backend", "codex"]);
         let seen = k.wait(|s| s["lead_switch"]["phase"] == phase);
         let queued = k.call(&["ticket", "sous", "QUEUED_MIDWAY"])["ticket"].clone();
@@ -2287,7 +2310,8 @@ fn a_supervisor_killed_while_the_sous_moves_leaves_one_sous_and_the_queue() {
             assert!(started.elapsed() < Duration::from_secs(5));
             thread::sleep(Duration::from_millis(10));
         }
-        fs::remove_file(&slow_window).unwrap();
+        assert_eq!(saved_state(&k)["lead_switch"]["phase"], phase);
+        mock.hold_check_ins(false);
         // It starts a supervisor, which goes on with the move; one that is under way refuses it.
         let _ = k
             .command()

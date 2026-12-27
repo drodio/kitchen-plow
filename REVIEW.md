@@ -12,7 +12,7 @@ Fix at the cause; never with a workaround that leaves the cause in place. A guar
 ## Product context
 
 **What it is.** `kitchen`, one Rust binary that runs a team of coding agents
-on one machine. A **sous** (always Claude) takes work from a person (the head
+on one machine. A **sous** (on Claude or Codex) takes work from a person (the head
 chef) and dispatches it as **tickets** to **cooks** (Claude, Codex,
 Antigravity or Hermes sessions it hires); each cook's finished turn comes back to the
 sous as a **report**. Agents live in a **session host** (tmux first), where a

@@ -409,9 +409,7 @@ impl Supervisor {
         }
         if lead.backend != Backend::Claude {
             if self.starting_over() {
-                bail!(
-                    "kitchen start-over can't start a sous on Codex yet. kitchen lead-model --backend claude moves it to Claude, on a new conversation"
-                );
+                bail!("kitchen start-over can't start a sous on Codex yet; {OFF_CODEX}");
             }
             bail!(
                 "kitchen resume-only can't bring back a sous on Codex yet; use kitchen open --resume"

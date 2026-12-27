@@ -23,6 +23,7 @@ struct State {
     reject_text: Option<String>,
     stall: Option<(String, Duration)>,
     no_models: bool,
+    hold_check_ins: bool,
     ignored: Option<String>,
     archived: Vec<String>,
     archived_error: Option<Value>,
@@ -106,6 +107,10 @@ impl Server {
     pub fn no_models(&self, none: bool) {
         self.state.lock().unwrap().no_models = none;
     }
+    /// Whether windows wait with their check-in until this is off again.
+    pub fn hold_check_ins(&self, hold: bool) {
+        self.state.lock().unwrap().hold_check_ins = hold;
+    }
     /// Starts the next turn whose text contains `text`, then drops the connection unanswered.
     pub fn drop_answer(&self, text: &str) {
         self.state.lock().unwrap().drop_answer = Some(text.into());
@@ -164,7 +169,7 @@ fn serve(stream: UnixStream, state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, di
             false
         });
         checkins.retain(|(at,tid)| {
-            if Instant::now() < *at { return true; }
+            if Instant::now() < *at || state.lock().unwrap().hold_check_ins { return true; }
             send(&mut ws,json!({"method":"thread/readState/changed","params":{"threadId":tid,"readState":{"firstUnread":null,"revision":"ui-read"}}}));
             false
         });

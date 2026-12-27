@@ -151,7 +151,7 @@ after a later `kitchen open`. Runs and tickets for a cook that is still coming b
 |---|---|
 | `resumed`, `already_running` | The sous is back, or never stopped. `cooks` lists the stopped cooks that now follow, one at a time. With `already_running`, `attempt` is `null` when the kitchen isn't waiting for a release: work is going out already, and those cooks get their tickets as soon as they are back. |
 | `starting` | The sous is starting already, or Kitchen is restarting it. If another call is bringing it back, `attempt` names that one. Ask again to learn how it went. |
-| `busy` | A `kitchen open`, a `kitchen start-over`, or something that gives no answer, is using the kitchen. |
+| `busy` | A `kitchen open`, a `kitchen start-over`, or something that gives no answer, is using the kitchen. For `start-over`, also a sous that is moving between Claude and Codex. |
 | `stopped`, `suspended`, `closed` | A `kitchen hold` is in place (cooks still to follow wait until it is lifted), or the kitchen was suspended or closed meanwhile. A suspended kitchen itself can be resumed. |
 | `nothing_saved` | There is no saved sous. |
 | `folder_missing`, `runtime_missing` | Its folder can't be opened, or Claude Code isn't found. |
@@ -185,7 +185,8 @@ differs:
   kitchen's folder gets the old sous's record. The transcript file itself isn't touched.
 - `already_running` means the sous is still up, and nothing was changed.
 - A supervisor it starts takes your shell's variables, as `kitchen open` does, so a login or API address set there works.
-- A sous on Codex can't start over yet: `kitchen lead-model --backend claude` moves it to Claude, on a new conversation.
+- A sous on Codex can't start over yet. To move it to Claude on a new conversation, run `kitchen open --resume` and then,
+  even if that fails, `kitchen lead-model --backend claude`.
 - Cooks, notes and waiting tickets stay. `uncertain` lists the tickets that may already have run, which are
   [never sent again by themselves](#when-a-ticket-is-cut-off).
 - Work goes out after `kitchen start-delivery ATTEMPT`, as after `resume-only`.

@@ -106,7 +106,7 @@ enum Action {
     ResumeOnly,
     /// Start the sous of a stopped kitchen on a new conversation, for a person who asked for one.
     ///
-    /// The old conversation can't be gone back to afterwards; its record is kept in archive.jsonl. Notes, cooks and waiting tickets stay. If the new sous doesn't start, nothing changes. Programs and agents never run this on their own. The answer is like that of `kitchen resume-only`.
+    /// The old conversation can't be gone back to afterwards; its record is kept in archive.jsonl. Notes, cooks and waiting tickets stay. If the new sous doesn't start, nothing changes. A sous on Codex can't start over yet. Programs and agents never run this on their own. The answer is like that of `kitchen resume-only`.
     StartOver,
     /// Hand out the work that waited for a recovery's release. Refused, with a code, while the kitchen is held or if another recovery came since.
     StartDelivery {
