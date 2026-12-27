@@ -73,9 +73,9 @@ pub struct Supervisor {
     /// Whether Claude is installed and signed in, so a relaunch can start; tests replace it.
     login: fn() -> Result<()>,
     relaunch: Option<Relaunch>,
-    /// Agents `kitchen restart` was asked for while their unseen turn may still run, by name with
-    /// their execution. Not saved: a supervisor that dies first leaves them held, to ask again.
-    asked: HashMap<String, String>,
+    /// Agents `kitchen restart` was asked for while their unseen turn may still run: by name, their
+    /// execution and that turn. Not saved: a supervisor that dies first leaves them held, to ask again.
+    asked: HashMap<String, (String, String)>,
     claude: claude::Claude,
     codex: codex::Runtime,
     agy: agy::Agy,
@@ -186,11 +186,10 @@ fn cant_restart(name: &str, e: &anyhow::Error) -> String {
         "{name}'s Claude started before kitchen's delivery mod, and kitchen left it running because it can't restart it: {e:#}. {LOAD_MOD}"
     )
 }
-/// A restart a person asked for that failed before the old session was stopped.
-fn restart_not_begun(name: &str, e: &anyhow::Error) -> String {
-    format!(
-        "{name}'s Claude has a turn that was released or interrupted, and kitchen hasn't seen it end. Kitchen left it running because it couldn't restart it: {e:#}. Once that is fixed, run kitchen restart {name} again."
-    )
+/// Whether a `kitchen restart` was asked for this session with its unseen turn as it is now: a turn
+/// released since isn't the one someone chose to end.
+fn is_for((execution, turn): &(String, String), a: &Agent) -> bool {
+    a.execution == *execution && a.released.as_ref() == Some(turn)
 }
 /// Typed into an open dialog, its Enter would answer that instead.
 const LOAD_MOD: &str = "Once kitchen peek shows no dialog open in it, run /reload-plugins there so it can take tickets.";
@@ -507,10 +506,8 @@ impl Supervisor {
     fn relaunch_without_mod(&mut self) -> Result<()> {
         // Once the turn has ended, or the session was replaced, nothing is left of the request.
         let agents = &self.state.agents;
-        self.asked.retain(|name, execution| {
-            let a = agents.get(name);
-            a.is_some_and(|a| a.execution == *execution && a.released.is_some())
-        });
+        self.asked
+            .retain(|name, asked| agents.get(name).is_some_and(|a| is_for(asked, a)));
         let Some(mut r) = self.relaunch.take() else {
             return match self.next_relaunch()? {
                 Some((name, why)) => {
@@ -620,16 +617,7 @@ impl Supervisor {
                     if cutover {
                         cant_restart(&r.name, &e)
                     } else if asked {
-                        // Still held as before, so it can be asked for again.
-                        self.asked.remove(&r.name);
-                        let _ = fs::remove_dir(claude::mailbox(
-                            &self.home,
-                            &self.state.agents[&r.name],
-                        ));
-                        match self.state.agents[&r.name].moving {
-                            true => self.left_running(&r.name, &e),
-                            false => restart_not_begun(&r.name, &e),
-                        }
+                        self.restart_not_begun(&r.name, &e)
                     } else {
                         self.left_running(&r.name, &e)
                     }
@@ -674,6 +662,7 @@ impl Supervisor {
             self.fail_lead_cutover(why);
             return self.save();
         }
+        self.asked.remove(&r.name);
         // One attempt per move: a relaunch that fails blocks the cook instead of retrying.
         if let Some(a) = self.state.agents.get_mut(&r.name) {
             (a.moving, a.moving_from, a.restarting) = (false, None, false);
@@ -684,7 +673,9 @@ impl Supervisor {
     }
     /// Whether `kitchen restart` was asked for this session, though its released turn may still run.
     fn asked(&self, a: &Agent) -> bool {
-        self.asked.get(&a.name) == Some(&a.execution)
+        self.asked
+            .get(&a.name)
+            .is_some_and(|asked| is_for(asked, a))
     }
     /// Whether the agent is an idle session from before the delivery mod, waiting to be relaunched,
     /// or one whose relaunch an earlier supervisor left unfinished.
@@ -751,6 +742,7 @@ impl Supervisor {
                 return Ok(None);
             }
             if !alive {
+                self.asked.remove(&name);
                 continue;
             }
             // A launch can't enter a deleted folder, so the session stays until the folder is back.
@@ -784,8 +776,12 @@ impl Supervisor {
                     self.save()?;
                     continue;
                 }
-                fs::create_dir_all(claude::mailbox(&self.home, a))?;
                 let e = anyhow::anyhow!("its saved transcript is missing");
+                if self.asked(a) {
+                    let why = self.restart_not_begun(&name, &e);
+                    return Ok(Some((name, why)));
+                }
+                fs::create_dir_all(claude::mailbox(&self.home, a))?;
                 let why = self.left_running(&name, &e);
                 return Ok(Some((name, why)));
             }
@@ -856,6 +852,19 @@ impl Supervisor {
             ));
         }
         why
+    }
+    /// Why an asked restart that failed before the old session was stopped leaves the agent held. It
+    /// has no mailbox then, as before, so the restart can be asked for again.
+    fn restart_not_begun(&mut self, name: &str, e: &anyhow::Error) -> String {
+        self.asked.remove(name);
+        let a = &self.state.agents[name];
+        let _ = fs::remove_dir(claude::mailbox(&self.home, a));
+        if a.moving {
+            return self.left_running(name, e);
+        }
+        format!(
+            "{name}'s Claude has a turn that was released or interrupted, and kitchen hasn't seen it end. Kitchen left it running because it couldn't restart it: {e:#}. Once that is fixed, run kitchen restart {name} again."
+        )
     }
     /// Reports the cook's open ticket as interrupted and lets its queue move. Its turn is kept
     /// apart, so a reply that still arrives is reported on its own: for its ticket, or untracked.
@@ -1142,7 +1151,8 @@ impl Supervisor {
         }
         let a = self.state.agents.get_mut(name).unwrap();
         a.blocked = None;
-        self.asked.insert(name.into(), a.execution.clone());
+        let turn = a.released.clone().unwrap();
+        self.asked.insert(name.into(), (a.execution.clone(), turn));
         self.save()?;
         Ok(json!({"restarting":name}))
     }

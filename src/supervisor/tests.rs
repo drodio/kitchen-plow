@@ -1840,6 +1840,57 @@ fn a_restart_a_dying_supervisor_had_not_begun_leaves_the_agent_held() {
     platform::kill(pid);
 }
 #[test]
+fn a_restart_ends_no_turn_but_the_one_it_was_asked_for() {
+    let (home, mut s, pid) = held_for_an_unseen_end();
+    s.command(&request(json!({"op":"restart","name":"eng"})))
+        .unwrap();
+    // A person types a prompt, and that turn is released before kitchen looks again.
+    fs::write(home.path().join("events/prompt.json"), json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"UserPromptSubmit","prompt_id":"p9","prompt":"a human prompt"}}).to_string()).unwrap();
+    s.drain_events().unwrap();
+    s.command(&request(json!({"op":"release","name":"eng"})))
+        .unwrap();
+    assert_eq!(s.state.agents["eng"].released.as_deref(), Some("p9"));
+    relaunch(&mut s);
+    assert!(s.host.alive("pane"), "not stopped");
+    platform::kill(pid);
+}
+#[test]
+fn a_restart_that_is_over_is_not_called_under_way() {
+    let restart = |s: &mut Supervisor| s.command(&request(json!({"op":"restart","name":"eng"})));
+    // Its transcript goes away before kitchen gets to it, and comes back.
+    let (_home, mut s, pid) = held_for_an_unseen_end();
+    let transcript = s.state.agents["eng"].transcript.clone().unwrap();
+    restart(&mut s).unwrap();
+    fs::remove_file(&transcript).unwrap();
+    relaunch(&mut s);
+    let reason = &s.state.agents["eng"].blocked.as_ref().unwrap().reason;
+    assert!(reason.contains("transcript is missing"), "{reason}");
+    let refused = format!("{:#}", restart(&mut s).unwrap_err());
+    assert!(refused.contains("transcript is missing"), "{refused}");
+    fs::write(&transcript, "").unwrap();
+    restart(&mut s).unwrap();
+    relaunch(&mut s);
+    assert!(!s.host.alive("pane"), "stopped this time");
+    // The old session ended, and the new one can't start: there is no folder for its role.
+    platform::kill(pid);
+    let ended = std::time::Instant::now();
+    while s.relaunch.is_some() && ended.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+        s.relaunch_without_mod().unwrap();
+    }
+    assert!(s.state.agents["eng"].blocked.is_some());
+    let refused = format!("{:#}", restart(&mut s).unwrap_err());
+    assert!(!refused.contains("already restarting"), "{refused}");
+    // It exits by itself before kitchen gets to it.
+    let (_home, mut s, pid) = held_for_an_unseen_end();
+    restart(&mut s).unwrap();
+    platform::kill(pid);
+    s.host = Box::new(CountingHost(Default::default(), false));
+    relaunch(&mut s);
+    let refused = format!("{:#}", restart(&mut s).unwrap_err());
+    assert!(!refused.contains("already restarting"), "{refused}");
+}
+#[test]
 fn restart_refuses_and_changes_nothing_when_it_could_not_bring_the_agent_back() {
     type Change = fn(&mut Agent);
     let cases: [(Change, &str); 6] = [
