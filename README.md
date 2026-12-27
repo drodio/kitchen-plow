@@ -54,7 +54,7 @@ in the folder it was opened in; in a subfolder it opens that subfolder's own kit
 
 Over a kitchen that stopped without closing, `kitchen open` refuses once the sous has had a conversation, and changes
 nothing: `kitchen open --resume` goes on with that conversation, and [`kitchen start-over`](#starting-over) starts a new
-one. A sous that never got past Claude's first-run screens is simply started again.
+one. A sous that never had a turn is simply started again.
 
 From a shell, other commands work on the nearest kitchen at or above the folder you run them in. In a Git
 repository the search stops at the checkout's top folder. Outside Git, it is only the current folder's own kitchen.
@@ -177,17 +177,19 @@ and agents don't run it on their own, because the sous forgets the old conversat
 missing conversation can also be on a disk that isn't connected, so look for it first.
 
 It goes as `resume-only` does, with the same codes, and stops the new sous and changes nothing if that doesn't check in.
-It uses the login, model and effort the sous had. What differs:
+It uses the login, model and effort the sous had; a change of account or model that wasn't finished is dropped. What
+differs:
 
 - `started_over` means it worked. `replaced` gives the old `session` and `transcript`, and `archive.jsonl` in the
   kitchen's folder gets the old sous's record. The transcript file itself isn't touched.
 - `already_running` means the sous is still up, and nothing was changed.
+- A supervisor it starts takes your shell's variables, as `kitchen open` does, so a login or API address set there works.
 - Cooks, notes and waiting tickets stay. `uncertain` lists the tickets that may already have run, which are
   [never sent again by themselves](#when-a-ticket-is-cut-off).
 - Work goes out after `kitchen start-delivery ATTEMPT`, as after `resume-only`.
 
-A cook that can't be resumed keeps its record and tickets. Hiring it again under the same name starts it on a new
-conversation, and marks its unfinished tickets interrupted.
+A cook that can't be resumed keeps its record and tickets. To start it on a new conversation,
+clock it out, which marks its unfinished tickets interrupted, and hire it again.
 
 ## When a ticket is cut off
 

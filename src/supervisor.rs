@@ -1612,7 +1612,7 @@ impl Supervisor {
                             && let Err(error) = self.resume_agent(&name, None)
                         {
                             let message = format!(
-                                "Could not restore cook {name}: {error:#}. Its saved conversation and tickets are kept. Retry kitchen open --resume, or hire {name} again to start a new conversation."
+                                "Could not restore cook {name}: {error:#}. Its saved conversation and tickets are kept. Retry kitchen open --resume, or clock {name} out and hire it again to start a new conversation."
                             );
                             self.state.untracked(
                                 &name,
@@ -2412,6 +2412,9 @@ impl Supervisor {
                 a.busy = true;
                 a.paused = None;
                 a.prompt = prompt.map(String::from);
+                if a.prompt.is_some() {
+                    a.last_observed_turn.clone_from(&a.prompt);
+                }
                 if let Some(plan) = &mut a.cutover
                     && matches!(
                         plan.phase,
@@ -3524,7 +3527,7 @@ impl Supervisor {
                 self.take_kitchen()?;
                 self.await_open()?;
             }
-            Start::ResumeOnly => self.await_resume()?,
+            Start::ResumeOnly | Start::Afresh => self.await_resume()?,
         }
         while !self.closing && !platform::termination_requested() {
             match endpoint.listener.accept() {
@@ -3653,8 +3656,10 @@ pub enum Start {
     Usual,
     /// A plain open, which holds its startup back until its sous has checked in.
     Open,
-    /// `kitchen resume-only` or `kitchen start-over`, which does none of it until the sous is up.
+    /// `kitchen resume-only`, which does none of it until the saved sous is back.
     ResumeOnly,
+    /// `kitchen start-over`, which does none of it until the new sous is up.
+    Afresh,
 }
 impl Start {
     /// Names it to the supervisor.
@@ -3664,12 +3669,14 @@ impl Start {
             Self::Usual => None,
             Self::Open => Some("open"),
             Self::ResumeOnly => Some("resume-only"),
+            Self::Afresh => Some("start-over"),
         }
     }
     pub fn named(name: Option<std::ffi::OsString>) -> Self {
         match name {
             None => Self::Usual,
             Some(name) if name == "resume-only" => Self::ResumeOnly,
+            Some(name) if name == "start-over" => Self::Afresh,
             Some(_) => Self::Open,
         }
     }

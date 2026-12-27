@@ -306,7 +306,7 @@ fn lock_stopped(
     };
     Ok(platform::lock_supervisor(home)?.map(|own| (lifecycle, own)))
 }
-/// What a supervisor started by `kitchen resume-only` or `kitchen start-over` keeps of its caller's environment: enough to
+/// What a supervisor started by `kitchen resume-only` keeps of its caller's environment: enough to
 /// find the agents' programs and the person's own files. Logins come from the saved kitchen.
 const KEPT_VARS: &[&str] = &[
     "HOME",
@@ -386,6 +386,11 @@ fn ensure_supervisor(
 fn recover(home: &std::path::Path, request: &Request) -> Result<Value> {
     use supervisor::recovery::{coded, unsupported};
     let exe = fs::canonicalize(env::current_exe()?)?;
+    // A person's own shell can hold what their login needs, as for kitchen open.
+    let start = match request {
+        Request::StartOver => supervisor::Start::Afresh,
+        _ => supervisor::Start::ResumeOnly,
+    };
     let patience = Duration::from_secs(20);
     let mut deadline = std::time::Instant::now() + patience;
     let mut failures = 0;
@@ -394,7 +399,7 @@ fn recover(home: &std::path::Path, request: &Request) -> Result<Value> {
             return Ok(answer);
         }
         let asked = std::time::Instant::now();
-        match ensure_supervisor(home, &exe, supervisor::Start::ResumeOnly) {
+        match ensure_supervisor(home, &exe, start) {
             // Longer than its checks and the wait for the check-in can take together.
             Ok(_) => match platform::answer(home, request, Duration::from_secs(240)) {
                 Some(Err(e)) if format!("{e:#}").contains("UNSUPPORTED") => {

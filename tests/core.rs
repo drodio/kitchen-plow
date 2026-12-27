@@ -2296,11 +2296,16 @@ impl Crashed {
         String::from_utf8_lossy(&out.stderr).into_owned()
     }
 }
-/// Edits a stopped kitchen's state to that of a sous that never opened a conversation.
+/// As Claude leaves an agent that had no turn: it named its transcript, and wrote no file.
+fn forget_turns(agent: &mut Value) {
+    fs::remove_file(agent["transcript"].as_str().unwrap()).unwrap();
+    (agent["prompt"], agent["last_observed_turn"]) = (Value::Null, Value::Null);
+}
+/// Edits a stopped kitchen's state to that of a sous that never had a turn.
 fn forget_conversation(k: &Kitchen) -> Vec<u8> {
     let path = k.instance().join("state.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    state["agents"]["sous"]["transcript"] = Value::Null;
+    forget_turns(&mut state["agents"]["sous"]);
     fs::write(&path, state.to_string()).unwrap();
     fs::read(path).unwrap()
 }
@@ -3486,6 +3491,74 @@ fn starting_over_keeps_the_old_record_and_the_waiting_work() {
     assert_eq!(&agent(&back, "sous")["session"], session);
 }
 
+/// The sous of each of these can't be resumed, and `start-over` is what every refusal names.
+#[test]
+fn a_lost_conversation_can_always_be_started_over() {
+    let failed = json!({"account": "work", "model": "opus", "changes_model": true,
+        "phase": "failed", "interrupted": false});
+    type Edit = fn(&mut Value, &Value);
+    let edits: [(&str, Edit); 4] = [
+        ("no identity", |a, _| a["binding"]["who"] = Value::Null),
+        ("no login", |a, _| {
+            a.as_object_mut().unwrap().remove("binding");
+        }),
+        ("unfinished cutover", |a, plan| a["cutover"] = plan.clone()),
+        ("unfinished move", |a, _| a["carry"] = json!(true)),
+    ];
+    for (case, edit) in edits {
+        let mut c = Crashed::new();
+        c.lose_the_conversation();
+        let path = c.k.instance().join("state.json");
+        let mut saved: Value = serde_json::from_slice(&c.state).unwrap();
+        edit(&mut saved["agents"]["sous"], &failed);
+        c.state = saved.to_string().into_bytes();
+        fs::write(&path, &c.state).unwrap();
+        // One that fails leaves an unfinished change as it was, too.
+        let exit_start = c.k.home.path().join("exit-start");
+        fs::write(&exit_start, "").unwrap();
+        assert_eq!(start_over(&c.k, &[])["code"], "start_timed_out", "{case}");
+        c.assert_still_saved(case);
+        fs::remove_file(exit_start).unwrap();
+        let answer = start_over(&c.k, &[]);
+        assert_eq!(answer["code"], "started_over", "{case}: {answer}");
+        let after = c.assert_started_over(case);
+        let sous = agent(&after, "sous");
+        assert!(
+            sous.get("cutover").is_none() && sous.get("carry").is_none(),
+            "{sous}"
+        );
+        assert_eq!(sous["model"], agent(&c.before, "sous")["model"], "{case}");
+    }
+}
+
+#[test]
+fn a_start_over_that_cannot_keep_a_record_starts_nothing() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    let before = k.wait(|s| agent(s, "worker")["ready"] == true);
+    kill_hosted_agents(&before, &["sous", "worker"]);
+    k.wait(|s| agent(s, "sous")["ready"] == false && agent(s, "worker")["ready"] == false);
+    let archive = k.instance().join("archive.jsonl");
+    fs::create_dir(&archive).unwrap();
+    let mut command = k.command();
+    let out = command.arg("start-over").output().unwrap();
+    assert!(!out.status.success());
+    let count = started(&k);
+    thread::sleep(Duration::from_secs(1));
+    let after = k.call(&["status", "--full"]);
+    assert_eq!(started(&k), count, "a cook was started");
+    for name in ["sous", "worker"] {
+        assert_eq!(
+            agent(&after, name)["execution"],
+            agent(&before, name)["execution"]
+        );
+    }
+    fs::remove_dir(archive).unwrap();
+    assert_eq!(start_over(&k, &[])["code"], "started_over");
+    k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "worker")["ready"] == true);
+}
+
 #[test]
 fn a_start_over_that_fails_changes_nothing() {
     let c = Crashed::new();
@@ -3624,9 +3697,9 @@ fn an_open_never_replaces_a_saved_conversation() {
     assert_eq!(&agent(&after, "sous")["session"], session);
 }
 
-/// Stopped at Claude's first-run screens, an agent has no conversation yet to lose.
+/// Before its first turn an agent has no conversation to lose.
 #[test]
-fn an_agent_that_never_began_a_conversation_begins_one_when_it_is_opened_again() {
+fn an_agent_that_never_had_a_turn_begins_one_when_it_is_opened_again() {
     for reopen in [&["open", "--detach"][..], &["open", "--resume", "--detach"]] {
         let k = Kitchen::new();
         k.open();
@@ -3637,8 +3710,7 @@ fn an_agent_that_never_began_a_conversation_begins_one_when_it_is_opened_again()
         let path = k.instance().join("state.json");
         let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         for name in ["sous", "worker"] {
-            saved["agents"][name]["transcript"] = Value::Null;
-            saved["agents"][name]["ready"] = json!(false);
+            forget_turns(&mut saved["agents"][name]);
         }
         fs::write(&path, saved.to_string()).unwrap();
         k.call(reopen);
