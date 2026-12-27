@@ -263,7 +263,7 @@ impl State {
                 _ if held => Standing::Running,
                 _ if doubt => Standing::Uncertain,
                 "failed" | "paused" => Standing::Failed,
-                "interrupted" if t.uid.is_some() => Standing::Failed,
+                "interrupted" if t.uid.is_some() || t.is_withdrawn() => Standing::Failed,
                 _ => Standing::Uncertain,
             };
         };

@@ -808,3 +808,11 @@ fn withdrawing_a_resend_leaves_the_first_attempt_uncertain() {
     assert_eq!(outcomes(&s), [Outcome::Interrupted, Outcome::Withdrawn]);
     assert_eq!(standing(&s), Standing::Uncertain);
 }
+
+#[test]
+fn a_withdrawn_ticket_from_before_identities_is_known_never_to_have_run() {
+    let (_home, mut s, _) = waiting();
+    s.state.tickets[0].uid = None;
+    withdraw(&mut s).unwrap();
+    assert_eq!(standing(&s), Standing::Failed);
+}
