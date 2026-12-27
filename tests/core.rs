@@ -397,7 +397,7 @@ fn plain_process_roundtrip_queue_replay_and_nested_hooks() {
             .iter()
             .all(|r| r["id"] != report)
     );
-    // Stop just the sous, let a cook finish, then open a fresh sous without wiping cooks.
+    // Stop just the sous, let a cook finish, then bring the sous back without wiping cooks.
     let sous = agent(&state, "sous");
     let pid = sous["handle"]["Hosted"]
         .as_str()
@@ -407,12 +407,13 @@ fn plain_process_roundtrip_queue_replay_and_nested_hooks() {
     unsafe {
         libc::kill(pid, libc::SIGTERM);
     }
+    wait_for_exit(pid.into());
     let id = k.call(&["ticket", "worker", "after sous exits"])["ticket"]
         .as_str()
         .unwrap()
         .to_owned();
-    // Reopening preserves the cook and delivers outstanding reports to the new sous.
-    k.call(&["open", "--detach"]);
+    // Reopening preserves the cook and delivers outstanding reports to the sous.
+    k.call(&["open", "--resume", "--detach"]);
     let state = k.wait(|s| {
         s["tickets"]
             .as_array()
@@ -421,14 +422,15 @@ fn plain_process_roundtrip_queue_replay_and_nested_hooks() {
             .any(|t| t["id"] == id && t["status"] == "completed")
     });
     assert_eq!(agent(&state, "worker")["execution"], exec);
-    let new_exec = agent(&state, "sous")["execution"].clone();
+    assert_ne!(agent(&state, "sous")["execution"], sous["execution"]);
+    let session = agent(&state, "sous")["session"].clone();
     k.wait(|s| {
         s["reports"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|r| r["acknowledged"] == false)
-            .all(|r| r["sent_to"] == new_exec)
+            .all(|r| r["sent_to"] == session)
     });
     let out = k.command().args(["peek", "worker"]).output().unwrap();
     assert!(!out.status.success());
@@ -585,13 +587,13 @@ fn report_while_sous_is_down_replays_on_reopen() {
             .iter()
             .any(|r| r["ticket"] == id)
     });
-    k.call(&["open", "--detach"]);
+    k.call(&["open", "--resume", "--detach"]);
     let state = k.wait(|s| s["reports"][0]["sent_to"].is_string());
     assert_ne!(agent(&state, "sous")["execution"], old);
     assert_eq!(agent(&state, "worker")["execution"], worker);
     assert_eq!(
         state["reports"][0]["sent_to"],
-        agent(&state, "sous")["execution"]
+        agent(&state, "sous")["session"]
     );
 }
 
@@ -1641,7 +1643,7 @@ fn a_move_applied_by_another_restart_does_not_relaunch_the_cook_again() {
 }
 
 #[test]
-fn a_moved_cook_whose_transcript_is_gone_resumes_with_a_fresh_conversation() {
+fn a_moved_cook_whose_transcript_is_gone_is_kept_and_reported() {
     let k = Kitchen::new();
     write_global(
         &k,
@@ -1659,10 +1661,13 @@ fn a_moved_cook_whose_transcript_is_gone_resumes_with_a_fresh_conversation() {
     // Claude Code clears old transcripts away while the kitchen is stopped.
     fs::remove_file(&transcript).unwrap();
     let opened = k.call(&["open", "--resume", "--detach"]);
-    assert_eq!(opened["warnings"], json!([]), "{opened}");
-    let resumed =
-        k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != first);
-    assert!(agent(&resumed, "eng").get("carry").is_none());
+    let warning = opened["warnings"][0].as_str().unwrap();
+    assert!(warning.contains("transcript file is missing"), "{warning}");
+    let kept = k.call(&["status", "--full"]);
+    assert_eq!(agent(&kept, "eng")["execution"], first);
+    // Only a new hire starts it on another conversation.
+    k.call(&["hire", "eng"]);
+    k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != first);
 }
 
 #[test]
@@ -2231,6 +2236,13 @@ impl Crashed {
         let state = fs::read(k.instance().join("state.json")).unwrap();
         Self { k, state, before }
     }
+    /// The same, with a sous that never got as far as opening a conversation, which a plain open
+    /// may replace.
+    fn before_any_conversation() -> Self {
+        let mut c = Self::new();
+        c.state = forget_conversation(&c.k);
+        c
+    }
     fn assert_unchanged(&self, when: &str) {
         let home = self.k.instance();
         let state = fs::read(home.join("state.json")).unwrap();
@@ -2284,6 +2296,19 @@ impl Crashed {
         String::from_utf8_lossy(&out.stderr).into_owned()
     }
 }
+/// As Claude leaves an agent that had no turn: it named its transcript, and wrote no file.
+fn forget_turns(agent: &mut Value) {
+    fs::remove_file(agent["transcript"].as_str().unwrap()).unwrap();
+    (agent["prompt"], agent["last_observed_turn"]) = (Value::Null, Value::Null);
+}
+/// Edits a stopped kitchen's state to that of a sous that never had a turn.
+fn forget_conversation(k: &Kitchen) -> Vec<u8> {
+    let path = k.instance().join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    forget_turns(&mut state["agents"]["sous"]);
+    fs::write(&path, state.to_string()).unwrap();
+    fs::read(path).unwrap()
+}
 fn hosted(agent: &Value) -> i64 {
     agent["handle"]["Hosted"].as_str().unwrap().parse().unwrap()
 }
@@ -2294,7 +2319,7 @@ fn kill_hard(pid: i64) {
 
 #[test]
 fn a_plain_open_that_fails_leaves_the_saved_kitchen_as_it_was() {
-    let c = Crashed::new();
+    let c = Crashed::before_any_conversation();
     let fixture = |name: &str| c.k.home.path().join(name);
     // Refused before anything starts.
     let settings = fs::canonicalize(&c.k.cwd).unwrap().join(".kitchen.json");
@@ -2358,7 +2383,7 @@ fn a_plain_open_that_fails_leaves_a_saved_kitchen_without_a_sous_as_it_was() {
 
 #[test]
 fn a_foreground_open_saves_its_sous_only_once_it_has_checked_in() {
-    let c = Crashed::new();
+    let c = Crashed::before_any_conversation();
     let first_run = c.k.home.path().join("first-run");
     fs::write(&first_run, "").unwrap();
     let mut open = c.k.command();
@@ -2385,7 +2410,7 @@ fn a_foreground_open_saves_its_sous_only_once_it_has_checked_in() {
 
 #[test]
 fn a_plain_open_whose_sous_never_checks_in_leaves_the_saved_kitchen_as_it_was() {
-    let c = Crashed::new();
+    let c = Crashed::before_any_conversation();
     fs::write(c.k.home.path().join("first-run"), "").unwrap();
     let mut open = c.k.command();
     open.args(["open", "--detach"]);
@@ -2415,7 +2440,7 @@ fn a_plain_open_whose_sous_never_checks_in_leaves_the_saved_kitchen_as_it_was() 
 
 #[test]
 fn a_plain_open_cut_off_before_the_check_in_leaves_one_sous_after_the_next() {
-    let c = Crashed::new();
+    let c = Crashed::before_any_conversation();
     let first_run = c.k.home.path().join("first-run");
     fs::write(&first_run, "").unwrap();
     c.k.call(&["open", "--detach", "--no-wait"]);
@@ -2445,7 +2470,7 @@ fn a_hold_is_taken_while_a_plain_open_waits_for_its_sous() {
     k.call(&["ticket", "worker", "still queued"]);
     kill_hard(before["supervisor_pid"].as_i64().unwrap());
     kill_hard(hosted(agent(&before, "sous")));
-    let state = fs::read(k.instance().join("state.json")).unwrap();
+    let state = forget_conversation(&k);
     let first_run = k.home.path().join("first-run");
     fs::write(&first_run, "").unwrap();
     k.call(&["open", "--detach", "--no-wait"]);
@@ -2463,12 +2488,12 @@ fn a_hold_is_taken_while_a_plain_open_waits_for_its_sous() {
 #[test]
 fn a_running_kitchens_failed_open_puts_its_sous_back() {
     let k = Kitchen::new();
-    k.open();
-    let before = k.call(&["status", "--full"]);
-    kill_hard(hosted(agent(&before, "sous")));
-    let settled = k.wait(|s| agent(s, "sous")["ready"] == false);
-    let state = fs::read(k.instance().join("state.json")).unwrap();
+    // The first sous exits before it opens a conversation.
     fs::write(k.home.path().join("exit-start"), "").unwrap();
+    k.call(&["open", "--detach", "--no-wait"]);
+    let settled = k.wait(|s| s["agents"][0]["alive"] == false);
+    let before = settled.clone();
+    let state = fs::read(k.instance().join("state.json")).unwrap();
     let out = k.command().args(["open", "--detach"]).output().unwrap();
     assert!(!out.status.success());
     assert!(fs::read(k.instance().join("state.json")).unwrap() == state);
@@ -2501,12 +2526,15 @@ fn a_plain_open_restarts_the_supervisor_of_a_running_sous() {
 
 /// `kitchen resume-only` in this test's kitchen, started from outside its folder.
 fn start_resume(k: &Kitchen, vars: &[(&str, &str)]) -> std::process::Child {
+    start_recovery(k, "resume-only", vars)
+}
+fn start_recovery(k: &Kitchen, command: &str, vars: &[(&str, &str)]) -> std::process::Child {
     let mut c = k.command();
     c.args([
         "--kitchen-id",
         k.instance().file_name().unwrap().to_str().unwrap(),
     ]);
-    c.arg("resume-only").current_dir(k.home.path());
+    c.arg(command).current_dir(k.home.path());
     c.stdout(Stdio::piped()).stderr(Stdio::piped());
     c.envs(vars.iter().copied()).spawn().unwrap()
 }
@@ -2546,6 +2574,9 @@ impl Crashed {
     }
     /// Starts a supervisor for `kitchen resume-only` and asks it, but has it killed at `point`.
     fn cut_off(&self, point: &str) {
+        self.cut_off_in("resume-only", point);
+    }
+    fn cut_off_in(&self, op: &str, point: &str) {
         // As the CLI names it to the supervisor it starts.
         let home = fs::canonicalize(self.k.instance()).unwrap();
         let die_at = self.k.home.path().join("die-at");
@@ -2567,7 +2598,7 @@ impl Crashed {
             }
             thread::sleep(Duration::from_millis(20));
         };
-        writeln!(stream, "{}", json!({"op":"resume-only","version":8})).unwrap();
+        writeln!(stream, "{}", json!({"op":op,"version":8})).unwrap();
         while supervisor.try_wait().unwrap().is_none() {
             assert!(
                 start.elapsed() < Duration::from_secs(60),
@@ -2796,14 +2827,19 @@ fn a_resume_only_cut_off_at_any_point_leaves_one_sous_or_none() {
             let state = fs::read(c.k.instance().join("state.json")).unwrap();
             assert_eq!(state == c.state, point != "saved", "{when}");
             assert!(c.k.instance().join("attempt.json").exists(), "{when}");
+            // A plain open never replaces the conversation, so it only stops what was cut off.
+            let next = if next == ["open", "--detach"] && point != "saved" {
+                c.refused(next);
+                c.assert_still_saved(&when);
+                &["resume-only"][..]
+            } else {
+                next
+            };
+            let refused = next == ["resume-only"] && when.contains("detach");
             let answer = c.k.call(next);
-            c.k.wait(|s| agent(s, "sous")["ready"] == true);
-            assert_eq!(c.sous_running(), 1, "{when}: {answer}");
-            assert!(!c.k.home.path().join("two-sous").exists(), "{when}");
-            assert!(!c.k.instance().join("attempt.json").exists(), "{when}");
-            // Only a plain open asks for a new conversation, and only when none was back yet.
-            if next != ["open", "--detach"] || point == "saved" {
-                c.assert_back(&when);
+            c.assert_back(&when);
+            if refused {
+                continue;
             }
             if next == ["resume-only"] {
                 // One still starting, or already saved, is the one that comes back.
@@ -3376,6 +3412,381 @@ fn a_resume_whose_supervisor_is_killed_late_still_brings_the_sous_back() {
     let answer = resume_answer(resuming);
     assert_eq!(answer["code"], "resumed", "{answer}");
     c.assert_back("killed late");
+}
+
+fn start_over(k: &Kitchen, vars: &[(&str, &str)]) -> Value {
+    resume_answer(start_recovery(k, "start-over", vars))
+}
+impl Crashed {
+    /// The kitchen has one sous, on a conversation that isn't the saved one.
+    fn assert_started_over(&self, when: &str) -> Value {
+        let after = self.k.wait_up_to(60, |s| agent(s, "sous")["ready"] == true);
+        assert_eq!(self.sous_running(), 1, "{when}");
+        assert!(!self.k.home.path().join("two-sous").exists(), "{when}");
+        assert!(!self.k.instance().join("attempt.json").exists(), "{when}");
+        let sous = agent(&after, "sous");
+        assert_ne!(sous["session"], agent(&self.before, "sous")["session"]);
+        assert_eq!(sous["session"], sous["execution"], "{when}");
+        after
+    }
+    fn lose_the_conversation(&self) {
+        let sous = agent(&self.before, "sous");
+        fs::remove_file(sous["transcript"].as_str().unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn starting_over_keeps_the_old_record_and_the_waiting_work() {
+    let c = Crashed::new();
+    c.lose_the_conversation();
+    let path = c.k.instance().join("state.json");
+    let mut saved: Value = serde_json::from_slice(&c.state).unwrap();
+    saved["agents"]["sous"]["last_observed_turn"] = json!("old-turn");
+    fs::write(&path, saved.to_string()).unwrap();
+    assert_eq!(resume_only(&c.k, &[])["code"], "conversation_missing");
+    let answer = start_over(&c.k, &[]);
+    assert_eq!(answer["code"], "started_over", "{answer}");
+    let after = c.assert_started_over("started over");
+    let old = agent(&c.before, "sous");
+    let new = agent(&after, "sous");
+    assert_eq!(answer["replaced"]["session"], old["session"]);
+    assert_eq!(answer["replaced"]["transcript"], old["transcript"]);
+    assert!(new["transcript"].is_string() && new["transcript"] != old["transcript"]);
+    let archive = fs::read_to_string(c.k.instance().join("archive.jsonl")).unwrap();
+    let archived: Value = serde_json::from_str(archive.trim()).unwrap();
+    for field in ["name", "execution", "session", "transcript"] {
+        assert_eq!(archived["agent"][field], old[field], "{field}");
+    }
+    // Nothing the old conversation said about itself is said of the new one.
+    assert_eq!(new["last_observed_turn"], Value::Null);
+    // The cook goes on, and the ticket the old sous was on is for a person to decide about.
+    let (worker, was) = (agent(&after, "worker"), agent(&c.before, "worker"));
+    assert_eq!(worker["execution"], was["execution"]);
+    let ticket = |s: &Value, text: &str| {
+        let mut tickets = s["tickets"].as_array().unwrap().iter();
+        tickets.find(|t| t["text"] == text).unwrap().clone()
+    };
+    let cut_off = ticket(&after, "sleep=60 in progress");
+    assert_eq!(cut_off["standing"], "uncertain");
+    let listed = json!([{"ticket": cut_off["id"], "full_id": cut_off["full_id"], "cook": "sous"}]);
+    assert_eq!(answer["uncertain"], listed);
+    assert_eq!(ticket(&after, "still queued")["standing"], "waiting");
+    // A second press changes nothing.
+    let state = || fs::read(c.k.instance().join("state.json")).unwrap();
+    let saved = state();
+    assert_eq!(start_over(&c.k, &[])["code"], "already_running");
+    assert!(state() == saved);
+    assert_eq!(times_given(&c.k, "still queued"), 0);
+    c.k.call(&["start-delivery", answer["attempt"].as_str().unwrap()]);
+    c.k.wait(|s| ticket(s, "still queued")["standing"] == "finished");
+    assert_eq!(times_given(&c.k, "still queued"), 1);
+    assert_eq!(times_given(&c.k, "in progress"), 1);
+    // From here on the new conversation is the one that comes back.
+    let before = c.k.call(&["status", "--full"]);
+    c.k.call(&["suspend"]);
+    c.k.wait_for_supervisor_exit();
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    let back = c.k.wait(|s| agent(s, "sous")["ready"] == true);
+    let session = &agent(&before, "sous")["session"];
+    assert_eq!(&agent(&back, "sous")["session"], session);
+}
+
+/// The sous of each of these can't be resumed, and `start-over` is what every refusal names.
+#[test]
+fn a_lost_conversation_can_always_be_started_over() {
+    let failed = json!({"account": "work", "model": "opus", "changes_model": true,
+        "phase": "failed", "interrupted": false});
+    type Edit = fn(&mut Value, &Value);
+    let edits: [(&str, Edit); 5] = [
+        ("no identity", |a, _| a["binding"]["who"] = Value::Null),
+        ("no login", |a, _| {
+            a.as_object_mut().unwrap().remove("binding");
+        }),
+        ("unfinished cutover", |a, plan| a["cutover"] = plan.clone()),
+        ("unfinished move", |a, _| {
+            (a["account"], a["moving"], a["carry"]) = (json!("work"), json!(true), json!(true));
+            a["moving_from"] = json!({"account": null});
+        }),
+        // As a build that didn't record where the session ran left it.
+        ("failed move", |a, _| {
+            (a["account"], a["carry"]) = (json!("work"), json!(true));
+        }),
+    ];
+    for (case, edit) in edits {
+        let mut c = Crashed::new();
+        c.lose_the_conversation();
+        let path = c.k.instance().join("state.json");
+        let mut saved: Value = serde_json::from_slice(&c.state).unwrap();
+        edit(&mut saved["agents"]["sous"], &failed);
+        c.state = saved.to_string().into_bytes();
+        fs::write(&path, &c.state).unwrap();
+        // One that fails leaves an unfinished change as it was, too.
+        let exit_start = c.k.home.path().join("exit-start");
+        fs::write(&exit_start, "").unwrap();
+        assert_eq!(start_over(&c.k, &[])["code"], "start_timed_out", "{case}");
+        c.assert_still_saved(case);
+        fs::remove_file(exit_start).unwrap();
+        let answer = start_over(&c.k, &[]);
+        assert_eq!(answer["code"], "started_over", "{case}: {answer}");
+        let after = c.assert_started_over(case);
+        let sous = agent(&after, "sous");
+        assert!(
+            sous.get("cutover").is_none() && sous.get("carry").is_none(),
+            "{sous}"
+        );
+        assert!(sous.get("account").is_none(), "{case}: {sous}");
+        assert_eq!(sous["model"], agent(&c.before, "sous")["model"], "{case}");
+    }
+}
+
+/// Kitchen doesn't save an API address, so it comes from the shell of whoever starts over.
+#[test]
+fn starting_over_takes_an_api_address_from_the_shell() {
+    let mut c = Crashed::new();
+    c.lose_the_conversation();
+    let path = c.k.instance().join("state.json");
+    let mut saved: Value = serde_json::from_slice(&c.state).unwrap();
+    saved["agents"]["sous"]["binding"]["endpoint"] = json!(true);
+    saved["own_login"]["endpoint"] = json!(true);
+    c.state = saved.to_string().into_bytes();
+    fs::write(&path, &c.state).unwrap();
+    let answer = start_over(&c.k, &[]);
+    assert_eq!(answer["code"], "binding_unknown", "{answer}");
+    let text = answer["text"].as_str().unwrap();
+    assert!(text.contains("Run kitchen start-over where"), "{text}");
+    c.assert_still_saved("no address");
+    let address = "https://gateway.example.com";
+    let answer = start_over(&c.k, &[("ANTHROPIC_BASE_URL", address)]);
+    assert_eq!(answer["code"], "started_over", "{answer}");
+    let after = c.assert_started_over("with the address");
+    let execution = agent(&after, "sous")["execution"].as_str().unwrap();
+    let launched = c.k.instance().join("agents").join(execution);
+    let env = fs::read(launched.join("launch-env.json")).unwrap();
+    let env: Value = serde_json::from_slice(&env).unwrap();
+    assert_eq!(env["ANTHROPIC_BASE_URL"], address);
+}
+
+/// Between turns, only the last turn it saved tells a lost conversation from none.
+#[test]
+fn an_idle_sous_whose_conversation_is_lost_is_not_replaced() {
+    let k = Kitchen::new();
+    k.open();
+    let ticket = k.call(&["ticket", "sous", "one turn"])["ticket"].clone();
+    let before = k.wait(|s| {
+        let mut tickets = s["tickets"].as_array().unwrap().iter();
+        let done = tickets.any(|t| t["id"] == ticket && t["standing"] == "finished");
+        done && agent(s, "sous")["busy"] == false
+    });
+    let sous = agent(&before, "sous");
+    assert!(sous["prompt"].is_null(), "{sous}");
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    fs::remove_file(sous["transcript"].as_str().unwrap()).unwrap();
+    let count = started(&k);
+    for open in [&["open", "--detach"][..], &["open", "--resume", "--detach"]] {
+        let out = k.command().args(open).output().unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && error.contains("start-over"),
+            "{error}"
+        );
+    }
+    assert_eq!(started(&k), count);
+    let after = k.call(&["status", "--full"]);
+    assert_eq!(agent(&after, "sous")["session"], sous["session"]);
+}
+
+#[test]
+fn a_start_over_that_cannot_keep_a_record_starts_nothing() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    let before = k.wait(|s| agent(s, "worker")["ready"] == true);
+    kill_hosted_agents(&before, &["sous", "worker"]);
+    k.wait(|s| agent(s, "sous")["ready"] == false && agent(s, "worker")["ready"] == false);
+    let archive = k.instance().join("archive.jsonl");
+    fs::create_dir(&archive).unwrap();
+    let mut command = k.command();
+    let out = command.arg("start-over").output().unwrap();
+    assert!(!out.status.success());
+    let count = started(&k);
+    thread::sleep(Duration::from_secs(1));
+    let after = k.call(&["status", "--full"]);
+    assert_eq!(started(&k), count, "a cook was started");
+    for name in ["sous", "worker"] {
+        assert_eq!(
+            agent(&after, name)["execution"],
+            agent(&before, name)["execution"]
+        );
+    }
+    fs::remove_dir(archive).unwrap();
+    assert_eq!(start_over(&k, &[])["code"], "started_over");
+    k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "worker")["ready"] == true);
+}
+
+#[test]
+fn a_start_over_that_fails_changes_nothing() {
+    let c = Crashed::new();
+    let started = c.started();
+    let refused = |code: &str| {
+        let answer = start_over(&c.k, &[]);
+        assert_eq!(answer["code"], code, "{answer}");
+        c.assert_still_saved(code);
+        assert_eq!(c.started(), started, "{code}: a sous was started");
+    };
+    let login = c.k.home.path().join(".claude");
+    fs::create_dir_all(&login).unwrap();
+    fs::write(login.join("signed-out"), "").unwrap();
+    refused("not_signed_in");
+    fs::remove_file(login.join("signed-out")).unwrap();
+    fs::write(login.join("signed-in-as"), "someone@else.example").unwrap();
+    refused("binding_mismatch");
+    fs::remove_file(login.join("signed-in-as")).unwrap();
+    c.k.call(&["hold", "a-stop"]);
+    refused("stopped");
+    c.k.call(&["lift-hold", "a-stop"]);
+    let aside = c.k.home.path().join("aside");
+    fs::rename(&c.k.cwd, &aside).unwrap();
+    refused("folder_missing");
+    fs::rename(&aside, &c.k.cwd).unwrap();
+    for (file, vars) in [
+        ("exit-start", &[][..]),
+        ("first-run", &[("KITCHEN_TEST_RESUME_WAIT", "4")]),
+    ] {
+        let file = c.k.home.path().join(file);
+        fs::write(&file, "").unwrap();
+        let answer = start_over(&c.k, vars);
+        assert_eq!(answer["code"], "start_timed_out", "{answer}");
+        c.assert_still_saved(&file.display().to_string());
+        fs::remove_file(file).unwrap();
+    }
+    assert!(!c.k.instance().join("archive.jsonl").exists());
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    c.assert_back("after every failed start-over");
+}
+
+/// Whichever command follows a start-over that was cut off gets the conversation it asks for.
+#[test]
+fn a_start_over_cut_off_at_any_point_is_never_finished_by_a_resume() {
+    for point in ["written", "started", "recorded", "saving", "saved"] {
+        for next in [
+            &["resume-only"][..],
+            &["open", "--resume", "--detach"],
+            &["start-over"],
+        ] {
+            let when = format!("{point}, then {next:?}");
+            let c = Crashed::new();
+            c.cut_off_in("start-over", &format!("sous {point}"));
+            let state = fs::read(c.k.instance().join("state.json")).unwrap();
+            assert_eq!(state == c.state, point != "saved", "{when}");
+            let answer = c.k.call(next);
+            let started_over = next == ["start-over"] || point == "saved";
+            if next == ["start-over"] && point == "saved" {
+                // The new sous is up already, so this left the kitchen as it was: with nothing to
+                // serve it.
+                c.k.wait_for_supervisor_exit();
+                c.k.call(&["open", "--resume", "--detach"]);
+            }
+            if started_over {
+                c.assert_started_over(&when);
+            } else {
+                c.assert_back(&when);
+            }
+            let code = match next[0] {
+                "open" => continue,
+                _ if point == "saved" => "already_running",
+                "start-over" => "started_over",
+                _ => "resumed",
+            };
+            assert_eq!(answer["code"], code, "{when}: {answer}");
+        }
+    }
+    // Nor does a start-over finish a resume.
+    let c = Crashed::new();
+    c.cut_off("sous recorded");
+    assert_eq!(start_over(&c.k, &[])["code"], "started_over");
+    c.assert_started_over("after a resume");
+}
+
+#[test]
+fn a_start_over_and_a_resume_at_once_do_not_answer_for_each_other() {
+    let c = Crashed::new();
+    let held = c.k.home.path().join("first-run");
+    fs::write(&held, "").unwrap();
+    let starting = start_recovery(&c.k, "start-over", &[]);
+    c.wait_for_running_sous();
+    assert_eq!(resume_only(&c.k, &[])["code"], "busy");
+    assert_eq!(start_over(&c.k, &[])["code"], "starting");
+    fs::remove_file(held).unwrap();
+    assert_eq!(resume_answer(starting)["code"], "started_over");
+    c.assert_started_over("both at once");
+}
+
+#[test]
+fn a_start_over_leaves_a_running_sous_alone() {
+    let k = Kitchen::new();
+    k.open();
+    let before = k.call(&["status", "--full"]);
+    let path = k.instance().join("state.json");
+    kill_hard(before["supervisor_pid"].as_i64().unwrap());
+    let state = fs::read(&path).unwrap();
+    let answer = start_over(&k, &[]);
+    assert_eq!(answer["code"], "already_running", "{answer}");
+    k.wait_for_supervisor_exit();
+    assert!(fs::read(&path).unwrap() == state);
+    assert_eq!(resume_only(&k, &[])["code"], "already_running");
+    let after = k.call(&["status", "--full"]);
+    for field in ["execution", "session"] {
+        assert_eq!(agent(&after, "sous")[field], agent(&before, "sous")[field]);
+    }
+}
+
+#[test]
+fn an_open_never_replaces_a_saved_conversation() {
+    let c = Crashed::new();
+    let started = c.started();
+    let error = c.refused(&["open", "--detach"]);
+    for command in ["kitchen open --resume", "kitchen start-over"] {
+        assert!(error.contains(command), "{error}");
+    }
+    c.assert_still_saved("a plain open");
+    assert_eq!(c.started(), started);
+    // One that can't be resumed is kept too, and its stopped cook isn't started without it.
+    kill_hard(hosted(agent(&c.before, "worker")));
+    c.lose_the_conversation();
+    let error = c.refused(&["open", "--resume", "--detach"]);
+    assert!(error.contains("kitchen start-over"), "{error}");
+    assert_eq!(c.started(), started);
+    let after = c.k.call(&["status", "--full"]);
+    let session = &agent(&c.before, "sous")["session"];
+    assert_eq!(&agent(&after, "sous")["session"], session);
+}
+
+/// Before its first turn an agent has no conversation to lose.
+#[test]
+fn an_agent_that_never_had_a_turn_begins_one_when_it_is_opened_again() {
+    for reopen in [&["open", "--detach"][..], &["open", "--resume", "--detach"]] {
+        let k = Kitchen::new();
+        k.open();
+        k.call(&["hire", "worker"]);
+        let before = k.wait(|s| agent(s, "worker")["ready"] == true);
+        kill_hard(before["supervisor_pid"].as_i64().unwrap());
+        kill_hosted_agents(&before, &["sous", "worker"]);
+        let path = k.instance().join("state.json");
+        let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for name in ["sous", "worker"] {
+            forget_turns(&mut saved["agents"][name]);
+        }
+        fs::write(&path, saved.to_string()).unwrap();
+        k.call(reopen);
+        let resumes = reopen.contains(&"--resume");
+        let after = k.wait(|s| {
+            agent(s, "sous")["ready"] == true && (!resumes || agent(s, "worker")["ready"] == true)
+        });
+        let sous = agent(&after, "sous");
+        assert_ne!(sous["execution"], agent(&before, "sous")["execution"]);
+        assert_eq!(sous["session"], sous["execution"]);
+    }
 }
 
 /// Runs `kitchen resume-only` while its sous is held before the check-in, does `meanwhile`, and
@@ -5625,43 +6036,7 @@ fn resume_restores_dead_agents_and_leaves_live_cooks_untouched() {
 }
 
 #[test]
-fn failed_claude_resume_starts_fresh_and_reports_the_loss() {
-    let k = Kitchen::new();
-    k.open();
-    let state = k.call(&["status", "--full"]);
-    unsafe {
-        libc::kill(
-            state["supervisor_pid"].as_i64().unwrap() as i32,
-            libc::SIGKILL,
-        );
-        libc::kill(
-            agent(&state, "sous")["handle"]["Hosted"]
-                .as_str()
-                .unwrap()
-                .parse()
-                .unwrap(),
-            libc::SIGKILL,
-        );
-    }
-    thread::sleep(Duration::from_millis(100));
-    let path = k.instance().join("state.json");
-    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    fs::remove_file(saved["agents"]["sous"]["transcript"].as_str().unwrap()).unwrap();
-    saved["agents"]["sous"]["session"] = json!("missing-session");
-    fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
-    k.call(&["open", "--resume", "--detach"]);
-    let after = k.wait(|s| agent(s, "sous")["ready"] == true);
-    assert_ne!(agent(&after, "sous")["session"], "missing-session");
-    assert!(after["reports"].as_array().unwrap().iter().any(|r| {
-        r["text"]
-            .as_str()
-            .unwrap()
-            .contains("Could not resume sous conversation missing-session")
-    }));
-}
-
-#[test]
-fn rejected_codex_resume_starts_fresh_and_reports_the_loss() {
+fn a_codex_cook_whose_resume_is_refused_is_kept_with_its_tickets() {
     let k = Kitchen::new();
     let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
     let foo = |v: &str| format!(r#"{{"cooks":{{"codex":{{"env":{{"FOO":"{v}"}}}}}}}}"#);
@@ -5693,25 +6068,13 @@ fn rejected_codex_resume_starts_fresh_and_reports_the_loss() {
     .unwrap();
     let resumed = mock.requests().len();
     k.call(&["open", "--resume", "--detach"]);
-    let after =
-        k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "worker")["ready"] == true);
-    // The fresh conversation also takes the permissions in effect now.
-    assert_eq!(agent(&after, "worker")["permissions"], "yolo");
-    let fresh = mock.requests().split_off(resumed);
-    let thread = fresh
-        .iter()
-        .find(|r| r["method"] == "thread/start")
-        .unwrap();
-    assert_eq!(thread["params"]["approvalPolicy"], "never");
-    // It keeps the hire's .kitchen.json settings, as a resume would.
-    assert_eq!(
-        thread["params"]["config"]["shell_environment_policy.set"]["FOO"],
-        "1"
-    );
-    assert_ne!(
-        agent(&after, "worker")["session"],
-        agent(&before, "worker")["session"]
-    );
+    let after = k.wait(|s| agent(s, "sous")["ready"] == true);
+    let mut asked = mock.requests().split_off(resumed).into_iter();
+    assert!(!asked.any(|r| r["method"] == "thread/start"));
+    for field in ["session", "execution"] {
+        let was = &agent(&before, "worker")[field];
+        assert_eq!(&agent(&after, "worker")[field], was);
+    }
     assert_eq!(agent(&after, "worker")["backend"], "codex");
     assert!(after["reports"].as_array().unwrap().iter().any(|r| {
         r["text"]
@@ -5719,13 +6082,16 @@ fn rejected_codex_resume_starts_fresh_and_reports_the_loss() {
             .unwrap()
             .contains("\"message\":\"request refused\"")
     }));
-    assert!(
-        after["reports"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["ticket"] == ticket && r["outcome"] == "completed")
-    );
+    // Once it can be resumed, it goes on in the same conversation and its turn is reported.
+    mock.reject(&[]);
+    k.call(&["open", "--resume", "--detach"]);
+    let back = k.wait(|s| {
+        let mut reports = s["reports"].as_array().unwrap().iter();
+        agent(s, "worker")["ready"] == true
+            && reports.any(|r| r["ticket"] == ticket && r["outcome"] == "completed")
+    });
+    let session = &agent(&before, "worker")["session"];
+    assert_eq!(&agent(&back, "worker")["session"], session);
     k.call(&["close"]);
 }
 

@@ -128,8 +128,11 @@ fn handed_over(state: &State) -> Vec<Value> {
         (t.is_pending() && (t.status != "queued" || agents().any(|a| t.is_posted_to(a))))
             || t.attempts.iter().any(|a| state.with_agent(t, a))
     });
-    out.map(|t| json!({"ticket": short(&t.id), "full_id": t.id, "cook": t.cook}))
-        .collect()
+    out.map(named).collect()
+}
+/// How an answer lists a ticket.
+pub fn named(t: &crate::state::Ticket) -> Value {
+    json!({"ticket": short(&t.id), "full_id": t.id, "cook": t.cook})
 }
 
 /// Lets waiting work go out after the recovery `attempt`. `code` says why it didn't.

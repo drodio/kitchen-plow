@@ -430,7 +430,6 @@ fn spooled_completion_survives_retirement_and_replacement() {
                     model: None,
                     effort: None,
                     permissions: Permissions::Auto,
-                    overlay: Value::Null,
                     account: None,
                     record_lifecycle: true,
                 },

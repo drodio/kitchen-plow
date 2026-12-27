@@ -360,6 +360,18 @@ pub struct State {
     #[serde(default)]
     pub schedules: Vec<crate::schedule::Schedule>,
 }
+impl Agent {
+    /// Whether it has a conversation that starting it afresh would lose. Claude names its transcript
+    /// when it starts but writes the file at the first turn, so a missing file counts as lost if
+    /// anything saved shows a turn, or that the agent isn't on its first start.
+    pub fn has_conversation(&self) -> bool {
+        self.transcript.as_ref().is_some_and(|path| path.exists())
+            || (self.session.as_ref()).is_some_and(|session| *session != self.execution)
+            || self.last_observed_turn.is_some()
+            || self.prompt.is_some()
+            || (self.context.as_ref()).is_some_and(|used| used.percent != Some(0.0))
+    }
+}
 impl State {
     pub fn record_lifecycle(&mut self, agent: &Agent, kind: LifecycleKind, reason: &str) {
         self.lifecycle.push(LifecycleRecord {

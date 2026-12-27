@@ -101,6 +101,10 @@ enum Action {
     ///
     /// Never starts a new conversation. The answer's `code` says how it went. Work waits until `kitchen start-delivery` names the answer's `attempt`.
     ResumeOnly,
+    /// Start the sous of a stopped kitchen on a new conversation, for a person who asked for one.
+    ///
+    /// The old conversation can't be gone back to afterwards; its record is kept in archive.jsonl. Notes, cooks and waiting tickets stay. If the new sous doesn't start, nothing changes. Programs and agents never run this on their own. The answer is like that of `kitchen resume-only`.
+    StartOver,
     /// Hand out the work that waited for a recovery's release. Refused, with a code, while the kitchen is held or if another recovery came since.
     StartDelivery {
         /// The recovery's attempt ID, `awaiting_release` in `kitchen ls`.
@@ -377,11 +381,17 @@ fn ensure_supervisor(
         home.display()
     )
 }
-/// Runs `kitchen resume-only` on kitchen `home`. Several may run at once: one supervisor takes the
-/// kitchen's locks, and the others' callers ask that one.
-fn resume_only(home: &std::path::Path) -> Result<Value> {
+/// Runs `kitchen resume-only` or `kitchen start-over`, as `request` says, on kitchen `home`.
+/// Several may run at once: one supervisor takes the kitchen's locks, and the others' callers ask
+/// that one.
+fn recover(home: &std::path::Path, request: &Request) -> Result<Value> {
     use supervisor::recovery::{coded, unsupported};
     let exe = fs::canonicalize(env::current_exe()?)?;
+    // A person's own shell can hold what their login needs, as for kitchen open.
+    let start = match request {
+        Request::StartOver => supervisor::Start::Afresh,
+        _ => supervisor::Start::ResumeOnly,
+    };
     let patience = Duration::from_secs(20);
     let mut deadline = std::time::Instant::now() + patience;
     let mut failures = 0;
@@ -390,9 +400,9 @@ fn resume_only(home: &std::path::Path) -> Result<Value> {
             return Ok(answer);
         }
         let asked = std::time::Instant::now();
-        match ensure_supervisor(home, &exe, supervisor::Start::ResumeOnly) {
+        match ensure_supervisor(home, &exe, start) {
             // Longer than its checks and the wait for the check-in can take together.
-            Ok(_) => match platform::answer(home, &Request::ResumeOnly, Duration::from_secs(240)) {
+            Ok(_) => match platform::answer(home, request, Duration::from_secs(240)) {
                 Some(Err(e)) if format!("{e:#}").contains("UNSUPPORTED") => {
                     return Ok(coded("version_unsupported", format!("{e:#}")));
                 }
@@ -508,7 +518,10 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
         return output(&serde_json::to_value(settings::for_kitchen(&home)?)?);
     }
     if matches!(cli.command, Action::ResumeOnly) {
-        return output(&resume_only(&home)?);
+        return output(&recover(&home, &Request::ResumeOnly)?);
+    }
+    if matches!(cli.command, Action::StartOver) {
+        return output(&recover(&home, &Request::StartOver)?);
     }
     let mut warnings = Vec::new();
     let mut extra = serde_json::Map::new();
@@ -742,6 +755,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
         | Action::Roles { .. }
         | Action::Ls
         | Action::ResumeOnly
+        | Action::StartOver
         | Action::Update { .. }
         | Action::Config => {
             unreachable!()
