@@ -73,6 +73,9 @@ pub struct Supervisor {
     /// Whether Claude is installed and signed in, so a relaunch can start; tests replace it.
     login: fn() -> Result<()>,
     relaunch: Option<Relaunch>,
+    /// Agents `kitchen restart` was asked for while their unseen turn may still run, by name with
+    /// their execution. Not saved: a supervisor that dies first leaves them held, to ask again.
+    asked: HashMap<String, String>,
     claude: claude::Claude,
     codex: codex::Runtime,
     agy: agy::Agy,
@@ -183,6 +186,12 @@ fn cant_restart(name: &str, e: &anyhow::Error) -> String {
         "{name}'s Claude started before kitchen's delivery mod, and kitchen left it running because it can't restart it: {e:#}. {LOAD_MOD}"
     )
 }
+/// A restart a person asked for that failed before the old session was stopped.
+fn restart_not_begun(name: &str, e: &anyhow::Error) -> String {
+    format!(
+        "{name}'s Claude has a turn that was released or interrupted, and kitchen hasn't seen it end. Kitchen left it running because it couldn't restart it: {e:#}. Once that is fixed, run kitchen restart {name} again."
+    )
+}
 /// Typed into an open dialog, its Enter would answer that instead.
 const LOAD_MOD: &str = "Once kitchen peek shows no dialog open in it, run /reload-plugins there so it can take tickets.";
 /// An account as people read it; none is the user's own login.
@@ -275,6 +284,7 @@ impl Supervisor {
             last_liveness: None,
             login: claude::check_login,
             relaunch: None,
+            asked: HashMap::new(),
             claude: claude::Claude,
             codex: codex::Runtime::default(),
             agy: agy::Agy::default(),
@@ -495,6 +505,12 @@ impl Supervisor {
     /// conversation so it loads the mod at start. One that is mid-turn, or whose released turn has
     /// not ended, waits for its turn to end. Each call takes the current relaunch one step.
     fn relaunch_without_mod(&mut self) -> Result<()> {
+        // Once the turn has ended, or the session was replaced, nothing is left of the request.
+        let agents = &self.state.agents;
+        self.asked.retain(|name, execution| {
+            let a = agents.get(name);
+            a.is_some_and(|a| a.execution == *execution && a.released.is_some())
+        });
         let Some(mut r) = self.relaunch.take() else {
             return match self.next_relaunch()? {
                 Some((name, why)) => {
@@ -524,13 +540,17 @@ impl Supervisor {
             // A prompt submitted during the check makes it busy; it is retried on a later tick.
             self.drain_events()?;
             let a = &self.state.agents[&r.name];
+            let asked = self.asked(a);
             // A move made during the check may name an account it says nothing about; the next tick
             // checks that one.
             if *target(a) != r.account {
                 return Ok(());
             }
             // A folder deleted during the check is blocked on the next tick, before anything stops.
-            if !cutover && ready.is_ok() && (a.busy || a.released.is_some() || !a.cwd.is_dir()) {
+            if !cutover
+                && ready.is_ok()
+                && (a.busy || a.released.is_some() && !asked || !a.cwd.is_dir())
+            {
                 return Ok(());
             }
             let ready = ready.and_then(|()| {
@@ -599,6 +619,17 @@ impl Supervisor {
                     }
                     if cutover {
                         cant_restart(&r.name, &e)
+                    } else if asked {
+                        // Still held as before, so it can be asked for again.
+                        self.asked.remove(&r.name);
+                        let _ = fs::remove_dir(claude::mailbox(
+                            &self.home,
+                            &self.state.agents[&r.name],
+                        ));
+                        match self.state.agents[&r.name].moving {
+                            true => self.left_running(&r.name, &e),
+                            false => restart_not_begun(&r.name, &e),
+                        }
                     } else {
                         self.left_running(&r.name, &e)
                     }
@@ -651,6 +682,10 @@ impl Supervisor {
             .block(&r.name, BlockKind::Startup, "startup".into(), why);
         self.save()
     }
+    /// Whether `kitchen restart` was asked for this session, though its released turn may still run.
+    fn asked(&self, a: &Agent) -> bool {
+        self.asked.get(&a.name) == Some(&a.execution)
+    }
     /// Whether the agent is an idle session from before the delivery mod, waiting to be relaunched,
     /// or one whose relaunch an earlier supervisor left unfinished.
     fn awaits_relaunch(&self, a: &Agent) -> bool {
@@ -663,7 +698,7 @@ impl Supervisor {
         a.restarting
             || a.backend == Backend::Claude
                 && !a.busy
-                && a.released.is_none()
+                && (a.released.is_none() || self.asked(a))
                 && matches!(a.handle, Handle::Hosted(_))
                 && (a.moving || !claude::mailbox(&self.home, a).exists())
     }
@@ -1071,11 +1106,15 @@ impl Supervisor {
         Ok(told)
     }
 
-    /// Restarts an agent held because its released turn was never seen to end, by forgetting that
-    /// turn: it is then relaunched like any idle session from before the delivery mod.
+    /// Restarts an agent held because its released turn was never seen to end: it is relaunched like
+    /// any idle session from before the delivery mod. The turn is kept until then, since it may still
+    /// run: an answer that comes before the old session is replaced is reported.
     fn restart_held(&mut self, name: &str) -> Result<Value> {
         self.drain_events()?;
         let a = (self.state.agents.get(name)).with_context(|| self.unknown_agent(name))?;
+        if a.restarting || self.asked(a) {
+            bail!("{name} is already restarting");
+        }
         let held = a.blocked.as_ref();
         if a.released.is_none()
             || a.backend != Backend::Claude
@@ -1102,7 +1141,8 @@ impl Supervisor {
             bail!("{name}'s saved transcript is missing");
         }
         let a = self.state.agents.get_mut(name).unwrap();
-        (a.released, a.blocked) = (None, None);
+        a.blocked = None;
+        self.asked.insert(name.into(), a.execution.clone());
         self.save()?;
         Ok(json!({"restarting":name}))
     }
