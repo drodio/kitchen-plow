@@ -161,6 +161,11 @@ pub enum Request {
     Resend {
         ticket: String,
     },
+    /// End a ticket that still waits in the queue, so it never goes out. A supervisor that predates
+    /// it refuses it as an unknown op.
+    Withdraw {
+        ticket: String,
+    },
     /// This kitchen's sous is answering `ticket`, from the kitchen whose home is `to`: sent just
     /// before the answer goes, and once more with `taken` when it has arrived.
     Replying {
@@ -471,6 +476,9 @@ mod tests {
             },
             Request::ResumeOnly,
             Request::StartOver,
+            Request::Withdraw {
+                ticket: "t1".into(),
+            },
             Request::Open {
                 resume: true,
                 attach: false,

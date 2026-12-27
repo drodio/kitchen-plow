@@ -1898,6 +1898,12 @@ impl Supervisor {
                 self.save()?;
                 Ok(queued)
             }
+            Request::Withdraw { ticket } => {
+                let t = self.state.withdraw(ticket)?;
+                let withdrawn = json!({"withdrawn":t.id,"cook":t.cook});
+                self.save()?;
+                Ok(withdrawn)
+            }
             Request::Replying { ticket, to, taken } => {
                 let reply = if *taken { Reply::Taken } else { Reply::Sending };
                 let known = self.state.replied(ticket, to, reply);

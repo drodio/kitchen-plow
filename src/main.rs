@@ -221,6 +221,12 @@ enum Action {
         /// The ticket's ID, as `kitchen status --full` shows it.
         ticket: String,
     },
+    /// Take back a ticket that still waits in the queue, so its agent never gets it. No report
+    /// comes. Refused once the ticket has gone to its agent or has ended.
+    Withdraw {
+        /// The ticket's ID, as `kitchen ticket` printed it.
+        ticket: String,
+    },
     /// Show an agent in the session host. Omit NAME to show the kitchen's session. In tmux, press Ctrl-b, then d, to leave.
     Attach { name: Option<String> },
     /// Show agent state and screen lines as JSON.
@@ -743,6 +749,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
         },
         Action::Release { name } => Request::Release { name },
         Action::Resend { ticket } => Request::Resend { ticket },
+        Action::Withdraw { ticket } => Request::Withdraw { ticket },
         Action::Peek { name, full } => Request::Peek { name, full },
         Action::Transcript { name, since } => {
             transcript_since = since;
