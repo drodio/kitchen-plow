@@ -381,8 +381,9 @@ fn ensure_supervisor(
         home.display()
     )
 }
-/// Runs `kitchen resume-only` or `kitchen start-over`, as `request` says, on kitchen `home`. Several may run at once: one supervisor takes the
-/// kitchen's locks, and the others' callers ask that one.
+/// Runs `kitchen resume-only` or `kitchen start-over`, as `request` says, on kitchen `home`.
+/// Several may run at once: one supervisor takes the kitchen's locks, and the others' callers ask
+/// that one.
 fn recover(home: &std::path::Path, request: &Request) -> Result<Value> {
     use supervisor::recovery::{coded, unsupported};
     let exe = fs::canonicalize(env::current_exe()?)?;

@@ -3497,13 +3497,20 @@ fn a_lost_conversation_can_always_be_started_over() {
     let failed = json!({"account": "work", "model": "opus", "changes_model": true,
         "phase": "failed", "interrupted": false});
     type Edit = fn(&mut Value, &Value);
-    let edits: [(&str, Edit); 4] = [
+    let edits: [(&str, Edit); 5] = [
         ("no identity", |a, _| a["binding"]["who"] = Value::Null),
         ("no login", |a, _| {
             a.as_object_mut().unwrap().remove("binding");
         }),
         ("unfinished cutover", |a, plan| a["cutover"] = plan.clone()),
-        ("unfinished move", |a, _| a["carry"] = json!(true)),
+        ("unfinished move", |a, _| {
+            (a["account"], a["moving"], a["carry"]) = (json!("work"), json!(true), json!(true));
+            a["moving_from"] = json!({"account": null});
+        }),
+        // As a build that didn't record where the session ran left it.
+        ("failed move", |a, _| {
+            (a["account"], a["carry"]) = (json!("work"), json!(true));
+        }),
     ];
     for (case, edit) in edits {
         let mut c = Crashed::new();
@@ -3527,8 +3534,66 @@ fn a_lost_conversation_can_always_be_started_over() {
             sous.get("cutover").is_none() && sous.get("carry").is_none(),
             "{sous}"
         );
+        assert!(sous.get("account").is_none(), "{case}: {sous}");
         assert_eq!(sous["model"], agent(&c.before, "sous")["model"], "{case}");
     }
+}
+
+/// Kitchen doesn't save an API address, so it comes from the shell of whoever starts over.
+#[test]
+fn starting_over_takes_an_api_address_from_the_shell() {
+    let mut c = Crashed::new();
+    c.lose_the_conversation();
+    let path = c.k.instance().join("state.json");
+    let mut saved: Value = serde_json::from_slice(&c.state).unwrap();
+    saved["agents"]["sous"]["binding"]["endpoint"] = json!(true);
+    saved["own_login"]["endpoint"] = json!(true);
+    c.state = saved.to_string().into_bytes();
+    fs::write(&path, &c.state).unwrap();
+    let answer = start_over(&c.k, &[]);
+    assert_eq!(answer["code"], "binding_unknown", "{answer}");
+    let text = answer["text"].as_str().unwrap();
+    assert!(text.contains("Run kitchen start-over where"), "{text}");
+    c.assert_still_saved("no address");
+    let address = "https://gateway.example.com";
+    let answer = start_over(&c.k, &[("ANTHROPIC_BASE_URL", address)]);
+    assert_eq!(answer["code"], "started_over", "{answer}");
+    let after = c.assert_started_over("with the address");
+    let execution = agent(&after, "sous")["execution"].as_str().unwrap();
+    let launched = c.k.instance().join("agents").join(execution);
+    let env = fs::read(launched.join("launch-env.json")).unwrap();
+    let env: Value = serde_json::from_slice(&env).unwrap();
+    assert_eq!(env["ANTHROPIC_BASE_URL"], address);
+}
+
+/// Between turns, only the last turn it saved tells a lost conversation from none.
+#[test]
+fn an_idle_sous_whose_conversation_is_lost_is_not_replaced() {
+    let k = Kitchen::new();
+    k.open();
+    let ticket = k.call(&["ticket", "sous", "one turn"])["ticket"].clone();
+    let before = k.wait(|s| {
+        let mut tickets = s["tickets"].as_array().unwrap().iter();
+        let done = tickets.any(|t| t["id"] == ticket && t["standing"] == "finished");
+        done && agent(s, "sous")["busy"] == false
+    });
+    let sous = agent(&before, "sous");
+    assert!(sous["prompt"].is_null(), "{sous}");
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    fs::remove_file(sous["transcript"].as_str().unwrap()).unwrap();
+    let count = started(&k);
+    for open in [&["open", "--detach"][..], &["open", "--resume", "--detach"]] {
+        let out = k.command().args(open).output().unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && error.contains("start-over"),
+            "{error}"
+        );
+    }
+    assert_eq!(started(&k), count);
+    let after = k.call(&["status", "--full"]);
+    assert_eq!(agent(&after, "sous")["session"], sous["session"]);
 }
 
 #[test]

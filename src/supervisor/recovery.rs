@@ -96,6 +96,17 @@ fn still_runs() -> anyhow::Error {
     let text = "The sous is still running with its conversation, so nothing was changed. If the kitchen isn't open, kitchen open --resume brings it back.";
     refuse("already_running", text)
 }
+/// `a` on the account and model it last ran on, without a change of them that wasn't finished.
+fn unchanged(a: &Agent) -> Agent {
+    let mut a = a.clone();
+    if a.moving || a.carry {
+        let bound = a.binding.as_ref().map(|b| b.account.clone());
+        let ran_on = a.moving_from.take().map(|from| from.account).or(bound);
+        a.account = ran_on.unwrap_or(a.account);
+    }
+    (a.cutover, a.moving, a.carry) = (None, false, false);
+    a
+}
 /// The answer to a caller whose resume failed with `e`.
 fn refusal(e: &anyhow::Error) -> Value {
     match e.downcast_ref::<Refusal>() {
@@ -452,16 +463,24 @@ impl Supervisor {
             conversation(a)?;
         }
         claude::installed().map_err(|e| refuse("runtime_missing", format!("{e:#}")))?;
-        self.same_login(a).map(drop)
+        self.same_login(a)
     }
-    /// Checks the login `a` starts on, and returns the one to save with it. One that starts over
-    /// needs no proof of whose conversation it opens, so it starts wherever kitchen open --resume
-    /// would.
-    fn same_login(&self, a: &Agent) -> Result<Option<crate::binding::Binding>> {
+    /// `a` as this recovery starts it. Starting over drops an unfinished change of its login.
+    fn as_started(&self, a: &Agent) -> Agent {
+        if self.starting_over() {
+            unchanged(a)
+        } else {
+            a.clone()
+        }
+    }
+    /// Checks the login `a` starts on. One that starts over needs no proof of whose conversation it
+    /// opens, so it starts wherever kitchen open --resume would.
+    fn same_login(&self, a: &Agent) -> Result<()> {
         let starts_over = self.starting_over();
+        let a = &self.as_started(a);
         let unknown = |text: String| refuse("binding_unknown", text);
         let name = &a.name;
-        if !starts_over && (moved(a) || a.cutover.is_some()) {
+        if moved(a) || a.cutover.is_some() {
             return Err(unfinished(a));
         }
         if !starts_over && !login_confirmed(a) {
@@ -481,11 +500,9 @@ impl Supervisor {
                 }
             )));
         }
-        // An unfinished cutover hasn't changed the agent's account; a plain move has.
-        let moved = a.moving || a.carry;
-        match claude::check_binding(&self.home, a, &a.account, moved, self.login) {
+        match claude::check_binding(&self.home, a, &a.account, false, self.login) {
             Err(e) if !e.is::<Refusal>() => Err(unknown(format!("{e:#}"))),
-            checked => checked.map(|checked| checked.0),
+            checked => checked.map(drop),
         }
     }
 
@@ -517,15 +534,11 @@ impl Supervisor {
     }
     /// Starts Claude agent `old` as an attempt.
     fn start_attempt(&mut self, old: &Agent) -> Result<()> {
-        let mut a = old.clone();
+        let mut a = self.as_started(old);
         a.execution = uuid::Uuid::new_v4().to_string();
         a.permissions = settings::for_kitchen(&self.home)?.permissions;
         if a.role != "sous" {
             claude::write_role(&self.home, &a.role)?;
-        }
-        if self.starting_over() {
-            a.binding = self.same_login(old)?;
-            a.cutover = None;
         }
         let launch = (self.claude).launch(&self.home, &a, !self.starting_over())?;
         self.record_attempt(old, &a.execution, a.permissions)?;
@@ -650,11 +663,10 @@ impl Supervisor {
     /// replaced, and from then on only the attempt's release hands out work.
     fn save_resumed(&mut self) -> Result<Value> {
         self.not_held()?;
-        let login = match &self.attempt {
+        if self.attempt.is_some() {
             // Someone may have signed in as somebody else since it started.
-            Some(_) => self.same_login(&self.state.agents["sous"])?,
-            None => None,
-        };
+            self.same_login(&self.state.agents["sous"])?;
+        }
         let opening = self.opening.as_mut().context("no resume in progress")?;
         opening.committing = true;
         if opening.fresh {
@@ -668,8 +680,6 @@ impl Supervisor {
                 if attempt.starts_over {
                     // Written before the save, so that none can lose the old one's only record.
                     self.archive_agent(&old)?;
-                    let a = self.state.agents.get_mut("sous").unwrap();
-                    a.binding = login;
                 }
                 // Its own check-in, held back until now.
                 self.drain_events()?;
@@ -738,11 +748,10 @@ impl Supervisor {
         (a.ready, a.busy, a.blocked, a.restarting) = (false, false, None, false);
         (a.prompt, a.ticket_prompt, a.active, a.released) = (None, None, None, None);
         if attempt.starts_over {
+            *a = unchanged(a);
             a.session = Some(attempt.execution.clone());
             (a.transcript, a.context, a.last_observed_turn) = (None, None, None);
             (a.paused, a.reported_turns, a.imported) = (None, None, false);
-            // A change of its account or model that wasn't finished was for the old conversation.
-            (a.cutover, a.moving, a.moving_from, a.carry) = (None, false, None, false);
         }
         if name == "sous" {
             let unread = (self.state.reports.iter_mut()).filter(|r| !r.acknowledged);
