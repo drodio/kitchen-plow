@@ -1725,10 +1725,92 @@ fn a_released_pre_mod_cook_is_told_how_to_restart_it() {
     s.tick().unwrap();
     let reason = &s.state.agents["eng"].blocked.as_ref().unwrap().reason;
     assert!(reason.contains("released or interrupted"), "{reason}");
-    assert!(
-        reason.contains("kitchen attach eng, type /exit"),
-        "{reason}"
-    );
+    assert!(reason.contains("run kitchen restart eng"), "{reason}");
+}
+/// eng as `slow_relaunch` leaves it, held because its released turn was never seen to end.
+fn held_for_an_unseen_end() -> (TestHome, Supervisor, u32) {
+    let (home, mut s, pid) = slow_relaunch(|| Ok(()));
+    let a = s.state.agents.get_mut("eng").unwrap();
+    (a.prompt, a.released, a.startup_deadline) = (None, Some("p0".into()), Some(0));
+    s.tick().unwrap();
+    assert!(s.state.agents["eng"].blocked.is_some());
+    (home, s, pid)
+}
+#[test]
+fn restart_brings_a_held_agent_back_with_its_conversation_and_leaves_the_others_alone() {
+    let (home, mut s, pid) = held_for_an_unseen_end();
+    fs::create_dir_all(home.path().join("plugin/roles")).unwrap();
+    let mut other = s.state.agents["eng"].clone();
+    (other.name, other.execution) = ("other".into(), "other-session".into());
+    s.state.agents.insert("other".into(), other);
+    let untouched = serde_json::to_value(&s.state.agents["other"]).unwrap();
+    s.command(&request(json!({"op":"restart","name":"eng"})))
+        .unwrap();
+    // Not held again while its restart is under way.
+    s.tick().unwrap();
+    let status = s.command(&request(json!({"op":"status"}))).unwrap();
+    let eng = |v: &Value| {
+        let agents = v["agents"].as_array().unwrap().iter();
+        agents.clone().find(|a| a["name"] == "eng").unwrap()["state"].clone()
+    };
+    assert_eq!(eng(&status), "starting");
+    relaunch(&mut s);
+    assert!(!s.host.alive("pane"), "its old Claude was stopped");
+    platform::kill(pid);
+    let ended = std::time::Instant::now();
+    while s.relaunch.is_some() && ended.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+        s.relaunch_without_mod().unwrap();
+    }
+    let a = &s.state.agents["eng"];
+    assert!(a.blocked.is_none(), "{:?}", a.blocked);
+    assert!(matches!(&a.handle, Handle::Hosted(pane) if pane == "new"));
+    assert_ne!(a.execution, "main-session");
+    assert_eq!(a.session.as_deref(), Some("main-session"));
+    let after = serde_json::to_value(&s.state.agents["other"]).unwrap();
+    assert_eq!(after, untouched);
+}
+#[test]
+fn restart_refuses_and_changes_nothing_when_it_could_not_bring_the_agent_back() {
+    type Change = fn(&mut Agent);
+    let cases: [(Change, &str); 6] = [
+        (|a| a.released = None, "isn't held"),
+        (|a| a.busy = true, "is working"),
+        (|a| a.blocked = None, "isn't held"),
+        (|a| fs::remove_dir(&a.cwd).unwrap(), "no longer exists"),
+        (
+            |a| fs::remove_file(a.transcript.as_ref().unwrap()).unwrap(),
+            "transcript is missing",
+        ),
+        (
+            |a| {
+                let own = platform::Process::capture(std::process::id()).unwrap();
+                a.handle = Handle::Terminal(own);
+            },
+            "someone's own terminal",
+        ),
+    ];
+    for (change, says) in cases {
+        let (_home, mut s, pid) = held_for_an_unseen_end();
+        change(s.state.agents.get_mut("eng").unwrap());
+        let before = serde_json::to_value(&s.state.agents["eng"]).unwrap();
+        let refused = s.command(&request(json!({"op":"restart","name":"eng"})));
+        let refused = format!("{:#}", refused.unwrap_err());
+        assert!(refused.contains(says), "{says}: {refused}");
+        let after = serde_json::to_value(&s.state.agents["eng"]).unwrap();
+        assert_eq!(after, before, "{says}");
+        assert!(s.host.alive("pane"), "{says}: not stopped");
+        platform::kill(pid);
+    }
+    let (_home, mut s, pid) = held_for_an_unseen_end();
+    platform::kill(pid);
+    s.host = Box::new(CountingHost(Default::default(), false));
+    let exited = s.command(&request(json!({"op":"restart","name":"eng"})));
+    let exited = format!("{:#}", exited.unwrap_err());
+    assert!(exited.contains("isn't running"), "{exited}");
+    assert!(s.state.agents["eng"].blocked.is_some());
+    let unknown = s.command(&request(json!({"op":"restart","name":"ghost"})));
+    assert!(unknown.is_err());
 }
 #[test]
 fn close_waits_for_a_claude_the_relaunch_stopped_even_after_a_restart() {

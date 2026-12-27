@@ -156,6 +156,9 @@ enum Action {
         /// A model Claude Code takes, such as opus; default is its own default.
         model: String,
     },
+    /// Restart an agent that `kitchen status` shows held for a turn kitchen never saw end, keeping
+    /// its conversation. If that turn is still running, this ends it. Other agents aren't touched.
+    Restart { name: String },
     /// Save the Claude login an agent's account is signed in to now as the agent's own. Kitchen
     /// then refuses to start it on any other login.
     ConfirmAccount { name: String },
@@ -665,6 +668,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             }
         }
         Action::LeadModel { model } => Request::LeadModel { model },
+        Action::Restart { name } => Request::Restart { name },
         Action::ConfirmAccount { name } => Request::ConfirmAccount { name },
         Action::Ticket {
             name,

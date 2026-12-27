@@ -1071,6 +1071,42 @@ impl Supervisor {
         Ok(told)
     }
 
+    /// Restarts an agent held because its released turn was never seen to end, by forgetting that
+    /// turn: it is then relaunched like any idle session from before the delivery mod.
+    fn restart_held(&mut self, name: &str) -> Result<Value> {
+        self.drain_events()?;
+        let a = (self.state.agents.get(name)).with_context(|| self.unknown_agent(name))?;
+        let held = a.blocked.as_ref();
+        if a.released.is_none()
+            || a.backend != Backend::Claude
+            || claude::mailbox(&self.home, a).exists()
+            || held.is_none_or(|b| b.id != "startup")
+        {
+            bail!("{name} isn't held for a turn kitchen never saw end");
+        }
+        if a.busy {
+            bail!("{name} is working");
+        }
+        if !matches!(a.handle, Handle::Hosted(_)) {
+            bail!(
+                "{name} runs in someone's own terminal, where kitchen can't restart it. Type /exit there, then run kitchen open --resume"
+            );
+        }
+        if !a.handle.alive(&mut *self.host) {
+            bail!("{name} isn't running. kitchen open --resume starts it with its conversation");
+        }
+        if !a.cwd.is_dir() {
+            bail!("{name}'s folder {} no longer exists", a.cwd.display());
+        }
+        if !claude::can_resume(a) {
+            bail!("{name}'s saved transcript is missing");
+        }
+        let a = self.state.agents.get_mut(name).unwrap();
+        (a.released, a.blocked) = (None, None);
+        self.save()?;
+        Ok(json!({"restarting":name}))
+    }
+
     fn cutover_lead(&mut self, name: &str, account: Option<String>) -> Result<Value> {
         if name != "sous" {
             bail!("--cutover is for the sous");
@@ -2137,6 +2173,7 @@ impl Supervisor {
                 }
             }
             Request::Move { name, account } => self.move_agent(name, account.clone()),
+            Request::Restart { name } => self.restart_held(name).context("restart refused"),
             Request::LeadModel { model } => self
                 .change_lead_model(model)
                 .context("lead model change refused"),
@@ -3145,7 +3182,7 @@ impl Supervisor {
             let reason = match a.backend {
                 Backend::Claude if !claude::mailbox(&self.home, a).exists() => match a.released {
                     Some(_) => format!(
-                        "{name}'s Claude has a turn that was released or interrupted, and kitchen hasn't seen it end, so it can't restart {name} on the delivery mod. To restart it with its conversation: run kitchen attach {name}, type /exit at its prompt, press Ctrl-b then d to leave the kitchen's window, then run kitchen open --resume."
+                        "{name}'s Claude has a turn that was released or interrupted, and kitchen hasn't seen it end, so it doesn't restart {name} on the delivery mod by itself. To restart it now with its conversation, run kitchen restart {name}. If that turn is still running, this ends it."
                     ),
                     None => format!(
                         "{name}'s Claude is still in a turn it began before kitchen's update, so it can't take tickets yet. Kitchen restarts it on the delivery mod, with its conversation, when the turn ends."
