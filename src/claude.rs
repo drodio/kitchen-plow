@@ -133,8 +133,9 @@ pub fn signals<'a>(state: &State, event: &'a Value, key: &'a str) -> Events<'a> 
     if e.session != current && !(started && e.owned) {
         return vec![];
     }
-    // Kitchen started a lead's new process to resume the saved conversation, so the first session it
-    // names can be a copy of no other. An unrelated one says `startup` or `resume`.
+    // A fork is a copy of the conversation the agent is in: the one it was resumed on, if it has
+    // named no other yet. It is held as a copy until its file exists. A lead being moved that has
+    // named its conversation should make no other, so there it counts as a different one.
     let named = (a.cutover.as_ref()).is_some_and(|p| p.phase == CutoverPhase::AwaitingMailbox);
     if let (true, true, false, Some(transcript)) = (started, e.forked, named, e.transcript)
         && e.session != current

@@ -266,7 +266,11 @@ impl Supervisor {
         fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
 
         fs::create_dir_all(home.join("notes"))?;
-        let state = load(&home)?;
+        let mut state = load(&home)?;
+        // Its file may have come after the last supervisor went.
+        for a in state.agents.values_mut() {
+            a.keep_copy();
+        }
         Ok(Self {
             home,
             state,

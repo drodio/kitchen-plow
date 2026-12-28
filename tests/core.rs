@@ -1617,6 +1617,19 @@ fn a_sous_stopped_before_its_copy_has_a_turn_comes_back_to_the_original_conversa
 }
 
 #[test]
+fn a_copy_whose_file_came_after_the_supervisor_went_is_the_one_resume_only_brings_back() {
+    let (k, _) = moved_into_a_copy(|_| ());
+    let copy = agent(&k.call(&["status", "--full"]), "sous")["copy"].clone();
+    k.call(&["suspend"]);
+    fs::write(copy["transcript"].as_str().unwrap(), "Said in the copy\n").unwrap();
+    fs::remove_file(k.home.path().join("copy-session")).unwrap();
+    let answer = resume_only(&k, &[]);
+    assert_eq!(answer["code"], "resumed", "{answer}");
+    let back = k.call(&["status", "--full"]);
+    assert_eq!(agent(&back, "sous")["session"], copy["session"]);
+}
+
+#[test]
 fn a_report_waiting_when_the_sous_goes_on_in_a_copy_is_told_to_it_once() {
     let (k, lead) = moved_into_a_copy(|k| {
         k.call(&["hire", "eng"]);
