@@ -79,7 +79,7 @@ pub struct Agent {
     pub carry: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cutover: Option<LeadCutover>,
-    /// The copy of its conversation that Claude went on in after a cutover, until the copy's file
+    /// The copy of its conversation that Claude went on in when it was resumed, until the copy's file
     /// exists. Until then `session` and `transcript` stay the original's, which is all there is to
     /// come back to.
     #[serde(default, skip_serializing_if = "Option::is_none")]

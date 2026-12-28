@@ -41,8 +41,8 @@ pub const VERSION: u64 = 8;
 /// would drop them on save, and with them that a ticket may already have run.
 /// Version 15 saves a pending change of the lead's model; a version 14 binary taking over midway
 /// would drop it and leave the lead running on a model that its state doesn't name.
-/// Version 16 saves the copy of its conversation that the lead goes on in after a cutover; a version
-/// 15 binary would drop it and ignore everything the lead does there.
+/// Version 16 saves the copy of its conversation that an agent went on in when it was resumed; a
+/// version 15 binary would drop it and ignore everything the agent does there.
 pub const STATE_VERSION: u64 = 16;
 /// The newest request and state formats a build reads, which are also the ones it writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

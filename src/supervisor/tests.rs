@@ -3839,6 +3839,8 @@ fn lead_starting_elsewhere() -> (TestHome, Supervisor) {
     (a.name, a.role) = ("sous".into(), "sous".into());
     (a.session, a.execution) = (Some("saved".into()), "moved".into());
     (a.ready, a.active, a.prompt) = (false, None, None);
+    a.startup_deadline = Some(u64::MAX);
+    a.transcript = Some("/nowhere/saved.jsonl".into());
     // Not this test's own process, which a failed move would stop.
     a.handle = Handle::Hosted("gone".into());
     s.host = Box::new(CountingHost(Default::default(), false));
@@ -3867,6 +3869,14 @@ fn only_a_copy_that_a_moved_sous_starts_in_is_taken_for_its_conversation() {
     let lead = &s.state.agents["sous"];
     assert_eq!(lead.conversation(), "copy");
     assert_eq!(lead.session.as_deref(), Some("saved"));
+    // What its later hooks say doesn't replace the original either.
+    s.hook(&json!({"owned":true,"execution":"moved","payload":{"session_id":"copy","hook_event_name":"UserPromptSubmit","prompt_id":"p","prompt":"hi","transcript_path":"/nowhere/copy.jsonl"}}), "prompt");
+    let lead = &s.state.agents["sous"];
+    assert_eq!(lead.prompt.as_deref(), Some("p"));
+    assert_eq!(
+        lead.transcript.as_deref(),
+        Some(Path::new("/nowhere/saved.jsonl"))
+    );
     // It never checks in, so the original is what the sous goes back to, even once the copy's file
     // exists.
     let file = s.home.join("copy.jsonl");

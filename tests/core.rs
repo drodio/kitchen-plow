@@ -1591,6 +1591,11 @@ fn a_sous_moved_into_a_copy_of_its_conversation_goes_on_there_with_its_queue() {
 #[test]
 fn a_sous_stopped_before_its_copy_has_a_turn_comes_back_to_the_original_conversation() {
     let (k, lead) = moved_into_a_copy(|_| ());
+    // The original isn't the new login's, so Claude makes a copy each time it is resumed there.
+    k.call(&["suspend"]);
+    k.call(&["open", "--resume", "--detach"]);
+    let again = k.wait(|s| agent(s, "sous")["ready"] == true);
+    assert_eq!(agent(&again, "sous")["session"], lead["session"]);
     fs::remove_file(k.home.path().join("copy-session")).unwrap();
     k.call(&["suspend"]);
     let opened = k.call(&["open", "--resume", "--detach"]);
