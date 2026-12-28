@@ -496,7 +496,8 @@ fn hook_ignores_state_from_a_newer_kitchen() {
         (13, true),
         (14, true),
         (15, true),
-        (16, false),
+        (16, true),
+        (17, false),
         (0, false),
     ] {
         let home = k.home.path().join(format!("kitchens/v{version}"));
@@ -1527,6 +1528,114 @@ fn an_account_change_after_a_failed_model_change_drops_the_model_and_is_told_as_
     k.wait(|_| fs::read_to_string(&received).is_ok_and(|r| r.contains("Your account changed")));
 }
 
+/// Moves the sous of a kitchen to a login where Claude goes on in a copy of its conversation, and
+/// waits until it has checked in. Returns the kitchen and the sous from before the move.
+fn moved_into_a_copy(before_moving: impl Fn(&Kitchen)) -> (Kitchen, Value) {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env"]}}}).to_string(),
+    );
+    k.open();
+    let lead = agent(&k.call(&["status", "--full"]), "sous").clone();
+    fs::write(
+        lead["transcript"].as_str().unwrap(),
+        "Said before the move\n",
+    )
+    .unwrap();
+    before_moving(&k);
+    fs::write(k.home.path().join("copy-session"), "").unwrap();
+    k.call(&["move", "--cutover", "--account", "work", "--", "sous"]);
+    k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "sous")["account"] == "work");
+    (k, lead)
+}
+
+#[test]
+fn a_sous_moved_into_a_copy_of_its_conversation_goes_on_there_with_its_queue() {
+    let (k, lead) = moved_into_a_copy(|k| {
+        fs::write(k.home.path().join("hold-sous-turn"), "").unwrap();
+        k.call(&["ticket", "sous", "HOLD_SOUS_TURN"]);
+        k.wait(|s| agent(s, "sous")["busy"] == true);
+        k.call(&["ticket", "sous", "SENT_DURING_THE_MOVE"]);
+    });
+    let done = k.wait(|s| {
+        let mut tickets = s["tickets"].as_array().unwrap().iter();
+        agent(s, "sous")["session"] != lead["session"]
+            && agent(s, "sous")["busy"] == false
+            && tickets.all(|t| t["status"] == "completed")
+    });
+    let sous = agent(&done, "sous").clone();
+    assert!(
+        sous["cutover"].is_null() && sous["copy"].is_null(),
+        "{sous}"
+    );
+    let received = k.instance().join(format!(
+        "agents/{}/received.jsonl",
+        sous["execution"].as_str().unwrap()
+    ));
+    let received = fs::read_to_string(received).unwrap();
+    for text in ["Your account changed", "SENT_DURING_THE_MOVE"] {
+        assert_eq!(received.matches(text).count(), 1, "{received}");
+    }
+
+    // The copy is the conversation it comes back to from now on.
+    fs::remove_file(k.home.path().join("copy-session")).unwrap();
+    k.call(&["suspend"]);
+    k.call(&["open", "--resume", "--detach"]);
+    let back = k.wait(|s| {
+        agent(s, "sous")["ready"] == true && agent(s, "sous")["execution"] != sous["execution"]
+    });
+    assert_eq!(agent(&back, "sous")["session"], sous["session"]);
+}
+
+#[test]
+fn a_sous_stopped_before_its_copy_has_a_turn_comes_back_to_the_original_conversation() {
+    let (k, lead) = moved_into_a_copy(|_| ());
+    fs::remove_file(k.home.path().join("copy-session")).unwrap();
+    k.call(&["suspend"]);
+    let opened = k.call(&["open", "--resume", "--detach"]);
+    assert!(
+        opened.get("warnings").is_none_or(|w| w == &json!([])),
+        "{opened}"
+    );
+    let back = k.wait(|s| agent(s, "sous")["ready"] == true);
+    let sous = agent(&back, "sous");
+    assert_eq!(
+        (&sous["session"], &sous["account"]),
+        (&lead["session"], &json!("work"))
+    );
+}
+
+#[test]
+fn a_report_waiting_when_the_sous_goes_on_in_a_copy_is_told_to_it_once() {
+    let (k, lead) = moved_into_a_copy(|k| {
+        k.call(&["hire", "eng"]);
+        k.wait(|s| agent(s, "eng")["ready"] == true);
+        fs::write(k.home.path().join("hold-sous-turn"), "").unwrap();
+        k.call(&["ticket", "sous", "HOLD_SOUS_TURN"]);
+        k.wait(|s| agent(s, "sous")["busy"] == true);
+        k.call(&["ticket", "eng", "REPORTED_DURING_THE_MOVE"]);
+        k.wait(|s| s["reports"].as_array().is_some_and(|r| !r.is_empty()));
+    });
+    let switched = k.wait(|s| {
+        agent(s, "sous")["session"] != lead["session"] && agent(s, "sous")["busy"] == false
+    });
+    // Another turn after the switch, by when a second telling would have come.
+    k.call(&["ticket", "sous", "AFTER_THE_SWITCH"]);
+    let received = k.instance().join(format!(
+        "agents/{}/received.jsonl",
+        agent(&switched, "sous")["execution"].as_str().unwrap()
+    ));
+    k.wait(|_| fs::read_to_string(&received).is_ok_and(|r| r.contains("AFTER_THE_SWITCH")));
+    std::thread::sleep(Duration::from_secs(1));
+    let received = fs::read_to_string(&received).unwrap();
+    assert_eq!(
+        received.matches("Completed by eng").count(),
+        1,
+        "{received}"
+    );
+}
+
 #[test]
 fn a_wrong_session_cutover_stops_the_replacement_and_can_recover_on_the_original_account() {
     recover_from_wrong_session_cutover(&["move", "--cutover", "--", "sous"]);
@@ -2101,7 +2210,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     assert_eq!(k.call(&["status"])["version"], 8);
     let state_path = k.instance().join("state.json");
     let state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(state["version"], 15);
+    assert_eq!(state["version"], 16);
     let send = |line: &str| {
         let mut stream =
             UnixStream::connect(runtime::socket_path(&k.instance(), "control.sock").unwrap())
@@ -2183,7 +2292,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     let saved = fs::read(&state_path).unwrap();
     close_keeping_record(&k);
     let mut state: Value = serde_json::from_slice(&saved).unwrap();
-    state["version"] = json!(16);
+    state["version"] = json!(17);
     state["supervisor"]["build"] = json!("9.1.0 (77)");
     let newer = serde_json::to_vec(&state).unwrap();
     fs::write(&state_path, &newer).unwrap();
@@ -2194,7 +2303,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
         for part in [
             "the kitchen was not opened or changed",
             "UNSUPPORTED: state file",
-            "uses kitchen format version 16",
+            "uses kitchen format version 17",
             "kitchen 9.1.0 (77)",
             "kitchen 0.1.0 (local)",
         ] {
@@ -8665,8 +8774,8 @@ fn ls_tells_a_crashed_kitchen_from_a_suspended_one() {
         version.trim(),
         format!("kitchen {}", supervisor["build"].as_str().unwrap())
     );
-    assert_eq!(supervisor["formats"], json!({"request": 8, "state": 15}));
-    assert_eq!(running["state_format"], 15);
+    assert_eq!(supervisor["formats"], json!({"request": 8, "state": 16}));
+    assert_eq!(running["state_format"], 16);
 
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     wait_for_exit(pid);
@@ -8759,7 +8868,7 @@ fn ls_lists_this_builds_formats_and_commands_even_without_a_kitchen() {
     let k = Kitchen::new();
     let listed = k.call(&["ls"]);
     assert_eq!(listed["kitchens"], json!([]));
-    assert_eq!(listed["formats"], json!({"request": 8, "state": 15}));
+    assert_eq!(listed["formats"], json!({"request": 8, "state": 16}));
     let operations = listed["operations"].as_array().unwrap();
     for name in [
         "open",
@@ -9037,7 +9146,7 @@ fn older_state_resumes_its_claude_accounts_and_codex_cooks(version: u64) {
     assert!(agent(&resumed, "coder")["account"].is_null());
     assert_eq!(resumed["lifecycle"], json!([]));
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved["version"], 15);
+    assert_eq!(saved["version"], 16);
 }
 
 #[test]
@@ -9090,7 +9199,7 @@ fn release_state_from_version_1_resumes_its_agents_as_auto() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 15);
+    assert_eq!(saved["version"], 16);
 }
 
 fn wait_for_exit(pid: i64) {
@@ -9245,7 +9354,7 @@ fn release_state_from_version_2_resumes_its_agents() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 15);
+    assert_eq!(saved["version"], 16);
 }
 
 #[test]
@@ -11064,7 +11173,7 @@ fn state_from_version_12_sends_only_the_ticket_that_never_went_out() {
         [0, 0, 1]
     );
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved["version"], 15);
+    assert_eq!(saved["version"], 16);
 }
 
 /// What the agent's delivery mod was handed, over its whole life.

@@ -41,7 +41,9 @@ pub const VERSION: u64 = 8;
 /// would drop them on save, and with them that a ticket may already have run.
 /// Version 15 saves a pending change of the lead's model; a version 14 binary taking over midway
 /// would drop it and leave the lead running on a model that its state doesn't name.
-pub const STATE_VERSION: u64 = 15;
+/// Version 16 saves the copy of its conversation that the lead goes on in after a cutover; a version
+/// 15 binary would drop it and ignore everything the lead does there.
+pub const STATE_VERSION: u64 = 16;
 /// The newest request and state formats a build reads, which are also the ones it writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Formats {
@@ -698,6 +700,22 @@ mod tests {
         let saved = stamp_state(&state).unwrap();
         assert_eq!(saved["agents"]["sous"]["cutover"]["model"], "opus");
         assert!(read_up_to::<crate::state::State>(saved, "state file", 14).is_err());
+    }
+
+    #[test]
+    fn a_build_from_before_copies_refuses_the_state() {
+        let input = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v12/state.json"
+        ));
+        let mut input: Value = serde_json::from_str(input).unwrap();
+        let copy = json!({"session":"copy-1","transcript":"/tmp/copy-1.jsonl"});
+        let agents = input["agents"].as_object_mut().unwrap();
+        let name = agents.keys().next().unwrap().clone();
+        agents[&name]["copy"] = copy.clone();
+        let saved = stamp_state(&read_state(input, "state file").unwrap()).unwrap();
+        assert_eq!(saved["agents"][&name]["copy"], copy);
+        assert!(read_up_to::<crate::state::State>(saved, "state file", 15).is_err());
     }
 
     #[test]
