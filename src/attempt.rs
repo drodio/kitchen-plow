@@ -230,7 +230,7 @@ impl Ticket {
         self.uid.as_deref() == Some(id) || short(&self.id) == id || self.id == id
     }
     /// Whether someone withdrew it while it waited, and nobody asked for it since.
-    fn is_withdrawn(&self) -> bool {
+    pub fn is_withdrawn(&self) -> bool {
         self.status == "interrupted"
             && (self.attempts.last())
                 .is_some_and(|a| a.outcome == Outcome::Withdrawn && a.execution.is_none())

@@ -2058,6 +2058,30 @@ fn a_ticket_codex_refuses_can_be_withdrawn_and_is_not_offered_again() {
 }
 
 #[test]
+fn the_handoff_leaves_out_what_was_withdrawn() {
+    let k = Kitchen::new();
+    let _mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    k.open();
+    k.call(&["hire", "eng"]);
+    fs::write(k.home.path().join("hold-sous-turn"), "").unwrap();
+    k.call(&["ticket", "sous", "HOLD_SOUS_TURN"]);
+    k.call(&["ticket", "eng", "sleep=60 STILL_RUNNING"]);
+    k.wait(|s| agent(s, "sous")["busy"] == true && agent(s, "eng")["busy"] == true);
+    for (to, text) in [("sous", "TAKEN_BACK_1"), ("eng", "TAKEN_BACK_2")] {
+        let id = k.call(&["ticket", to, text])["ticket"].clone();
+        k.call(&["withdraw", id.as_str().unwrap()]);
+    }
+    k.call(&["ticket", "eng", "STILL_WAITING"]);
+    k.call(&["lead-model", "--backend", "codex"]);
+    k.wait(|s| leads_on(s, "codex"));
+    let written = fs::read_to_string(k.instance().join("notes/sous-handoff.md")).unwrap();
+    assert!(!written.contains("TAKEN_BACK"), "{written}");
+    for kept in ["STILL_RUNNING", "STILL_WAITING"] {
+        assert!(written.contains(kept), "{written}");
+    }
+}
+
+#[test]
 fn a_failed_move_to_codex_goes_back_to_the_copy_only_once_that_had_a_turn() {
     for had_a_turn in [false, true] {
         let k = Kitchen::new();

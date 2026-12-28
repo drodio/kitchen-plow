@@ -548,7 +548,11 @@ impl Supervisor {
         }
         let _ = writeln!(out, "\n## Unfinished tickets\n");
         let unfinished = |t: &&Ticket| {
-            self.state.standing(t) != Standing::Finished
+            let standing = self.state.standing(t);
+            // One withdrawn after an attempt that may have run is uncertain, and stays listed.
+            let taken_back = standing == Standing::Failed && t.is_withdrawn();
+            standing != Standing::Finished
+                && !taken_back
                 && !(t.cook == "sous" && is_continuation(t))
         };
         let mut tickets = self.state.tickets.iter().filter(unfinished).peekable();
