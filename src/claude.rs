@@ -805,6 +805,10 @@ pub fn stop_key(mark: &str) -> String {
 }
 /// The block id of a cook held by one of Claude's dialogs; its delivery mod marks it in the mailbox.
 pub const DIALOG: &str = "dialog";
+/// The mark of the dialog that holds `agent`, if one is open.
+pub fn dialog_mark(home: &Path, agent: &Agent) -> Option<String> {
+    fs::read_to_string(mailbox(home, agent).join(DIALOG)).ok()
+}
 /// The key of the one report a dialog gets, from its mark.
 pub fn dialog_key(mark: &str) -> String {
     format!("{DIALOG}:{mark}")

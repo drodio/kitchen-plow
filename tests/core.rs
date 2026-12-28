@@ -217,6 +217,12 @@ fn older_supervisor_refusals() {
             "status-latest",
             "ERR_KITCHEN This kitchen's supervisor does not support this status filter. Run `kitchen status --full` without filters.",
         ),
+        // It would press the key if `press` just carried the session as a field it doesn't know.
+        (
+            &["press", "eng", "3", "--expect", "x", "--execution", "e1"][..],
+            "press-in",
+            "ERR_KITCHEN UNSUPPORTED: this kitchen doesn't know the request op \"press-in\".",
+        ),
     ] {
         let k = Kitchen::new();
         let home = k.home.path().join("kitchens/legacy");

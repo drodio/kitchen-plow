@@ -255,6 +255,15 @@ enum Action {
         /// Text that must be present in the visible pane before pressing the key.
         #[arg(long)]
         expect: String,
+        /// Press only while the agent is still this session: its `execution` in `kitchen status --full`.
+        #[arg(long, value_name = "ID")]
+        execution: Option<String>,
+        /// Press only while Claude's dialog with this mark is still open: the text of
+        /// `agents/EXECUTION/mailbox/dialog` in the kitchen's folder. It is updated about once a
+        /// second, so a dialog that quickly takes another's place can keep the old mark until it
+        /// closes: name a line only the right dialog has in `--expect` too.
+        #[arg(long, value_name = "MARK", requires = "execution")]
+        dialog: Option<String>,
     },
     /// Type text into an agent, without pressing Enter, when the expected text is present.
     Type {
@@ -755,7 +764,22 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             transcript_since = since;
             Request::Transcript { name }
         }
-        Action::Press { name, key, expect } => Request::Press { name, key, expect },
+        Action::Press {
+            name,
+            key,
+            expect,
+            execution,
+            dialog,
+        } => match execution {
+            Some(execution) => Request::PressIn {
+                name,
+                key,
+                expect,
+                execution,
+                dialog,
+            },
+            None => Request::Press { name, key, expect },
+        },
         Action::Type { name, text, expect } => Request::Type { name, text, expect },
         Action::Hook
         | Action::Supervisor

@@ -2108,6 +2108,12 @@ impl Supervisor {
                 key: input,
                 expect,
             }
+            | Request::PressIn {
+                name,
+                key: input,
+                expect,
+                ..
+            }
             | Request::Type {
                 name,
                 text: input,
@@ -2134,14 +2140,32 @@ impl Supervisor {
                 let Handle::Hosted(h) = &a.handle else {
                     bail!("UNSUPPORTED: foreground keyboard");
                 };
-                if matches!(request, Request::Press { .. }) {
-                    self.host.press(h, input)?;
-                    Ok(json!({"pressed":input}))
-                } else {
+                if matches!(request, Request::Type { .. }) {
                     // The typed text may be a secret, so the reply does not repeat it.
                     self.host.type_text(h, input)?;
-                    Ok(json!({"typed":true}))
+                    return Ok(json!({"typed":true}));
                 }
+                // Last before the key: Claude can close or replace its dialog at any time. The session
+                // can't change here, and the mark is as fresh as the delivery mod's file.
+                if let Request::PressIn {
+                    execution, dialog, ..
+                } = request
+                {
+                    if a.execution != *execution {
+                        bail!(
+                            "STALE_SESSION: {name} is no longer the session {execution}; nothing was pressed"
+                        );
+                    }
+                    if let Some(mark) = dialog
+                        && claude::dialog_mark(&self.home, a).as_ref() != Some(mark)
+                    {
+                        bail!(
+                            "STALE_DIALOG: the dialog this key is for is no longer open on {name}; nothing was pressed"
+                        );
+                    }
+                }
+                self.host.press(h, input)?;
+                Ok(json!({"pressed":input}))
             }
             Request::Move { name, account } => self.move_agent(name, account.clone()),
             Request::LeadModel { model } => self
