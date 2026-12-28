@@ -33,10 +33,13 @@ class NoAnswer extends Error {}
 export const register: Register = on => {
   let box = ''
   let stopped = false
-  let dialog = false
+  // Which dialog is open, counted from 1, or 0 for none.
+  let dialog = 0
+  let dialogs = 0
   let polling = false
   on('session.state', (_, e, next) => {
-    dialog = e.status === 'waiting' && e.waitingFor === 'dialog open'
+    // Heard again while it is still open, it is the same dialog.
+    dialog = e.status === 'waiting' && e.waitingFor === 'dialog open' ? dialog || ++dialogs : 0
     return next(e)
   })
   on('session.stop', (_, e, next) => {
@@ -99,27 +102,37 @@ export const register: Register = on => {
     // One set of timers a load, however often this event comes: two would share the marker's files.
     if (polling) return result
     polling = true
-    // Keeps a hold's marker file matching whether it is open. Each has its own timer: a claim's submit
-    // can hold the claiming one for a minute, and may be what opened the dialog.
-    const mark = (name: string, hold: string, open: () => boolean) => {
+    // Keeps a hold's marker file matching the one that is open: its number, or 0 for none.
+    // Each has its own timer: a claim's submit can hold the claiming one for a minute, and may be what
+    // opened the dialog.
+    const mark = (name: string, hold: string, open: () => number) => {
       const file = `${box}/${name}`
       let marking = false
       let opened = ''
+      let seen = 0
+      // The one the file is for; 0 until this load has seen to it.
+      let filed = 0
       let unmarked = ''
       $.clock.every(1000, async () => {
         if (marking) return
         marking = true
         try {
           // Kept while the hold is open: a marker put back is the same one, reported once.
-          if (!open()) opened = ''
-          else if (!opened) opened = String(await within('reading the clock', Promise.resolve($.clock.now())))
+          // The next one can open before a look finds the last closed.
+          const now = open()
+          if (now !== seen) opened = ''
+          seen = now
+          if (now && !opened) opened = String(await within('reading the clock', Promise.resolve($.clock.now())))
           const marked = await within(`looking for a ${hold} marker`, $.fs.exists(file))
-          if (open() && opened && !marked) {
+          const current = now && open() === now
+          // A marker from an earlier load is kept: its dialog may be this one.
+          if (current && (!marked || (filed && filed !== now))) {
             // Written aside, then moved into place: a write isn't atomic, and kitchen polls the file.
             await within(`marking a ${hold}`, $.fs.write(`${file}.new`, opened))
             const placed = await within(`placing a ${hold} marker`, run(['/bin/mv', `${file}.new`, file]))
             if (placed.exitCode !== 0) throw new Error(`kitchen delivery: placing a ${hold} marker failed: ${placed.stderr}`)
           } else if (!open() && marked) await within(`clearing a ${hold} marker`, $.fs.remove(file))
+          if (current) filed = now
           unmarked = ''
         } catch (error) {
           if (String(error) !== unmarked) {
@@ -134,7 +147,7 @@ export const register: Register = on => {
       })
     }
     mark('dialog', 'dialog', () => dialog)
-    mark('stopped', 'Stop', () => stopped)
+    mark('stopped', 'Stop', () => Number(stopped))
     let running = false
     let shown = ''
     let step = ''
