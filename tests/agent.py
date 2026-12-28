@@ -47,6 +47,11 @@ if "--resume" in sys.argv and (home / "exit-resume").exists():
     sys.exit(1)
 if "--resume" in sys.argv and os.environ.get("PROFILE_SENTINEL") == "wrong-session":
     session = "wrong-session"
+# As Claude does with a copy of a conversation: it gets a new id, the hook says so, and its file is
+# written at the first prompt.
+copied = "--resume" in sys.argv and (fixture / 'copy-session').exists()
+if copied:
+    session = str(uuid.uuid4())
 if session == "missing-session":
     sys.exit(1)
 name = os.environ['KITCHEN_AGENT']
@@ -128,8 +133,11 @@ def hook(event, **fields):
                    env=dict(os.environ, CLAUDE_CODE_CHILD_SESSION='1'))
 
 transcript = root / 'saved-transcript.jsonl'
-transcript.touch()
-hook('SessionStart', transcript_path=str(transcript))
+if copied:
+    hook('SessionStart', transcript_path=str(transcript), source='fork')
+else:
+    transcript.touch()
+    hook('SessionStart', transcript_path=str(transcript))
 # A test can hold the check-in, as Claude's first-run screens do, until it removes this file; the
 # second is for one agent.
 while (fixture / 'first-run').exists() or (fixture / f'first-run-{name}').exists():
@@ -199,4 +207,6 @@ for key, delivery in deliveries():
     if name == 'sous' and 'EXERCISE' in text:
         subprocess.run([binary, 'hire', 'worker'], check=True, stdout=subprocess.DEVNULL)
         subprocess.run([binary, 'ticket', 'worker', 'Write the test result'], check=True, stdout=subprocess.DEVNULL)
+    if copied:
+        transcript.touch()
     hook('Stop', prompt_id=prompt, last_assistant_message='SILENT' if 'CHECK_SILENT' in text else 'Completed by ' + name + ': ' + text)

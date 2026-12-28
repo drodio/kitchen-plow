@@ -79,6 +79,17 @@ pub struct Agent {
     pub carry: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cutover: Option<LeadCutover>,
+    /// The copy of its conversation that Claude went on in, until the copy's file exists. Until then `session` and `transcript` stay the original's, which is all there is to
+    /// come back to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<Copied>,
+}
+
+/// A conversation Claude started as a copy of another.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Copied {
+    pub session: String,
+    pub transcript: PathBuf,
 }
 
 /// The account a session runs on; none is the user's own login.
@@ -398,6 +409,21 @@ pub struct State {
     pub schedules: Vec<crate::schedule::Schedule>,
 }
 impl Agent {
+    /// The conversation its Claude is in now, a copy whose file isn't written yet included.
+    pub fn conversation(&self) -> &str {
+        let copy = self.copy.as_ref().map(|c| &c.session);
+        copy.or(self.session.as_ref()).unwrap_or(&self.execution)
+    }
+    /// Makes a copy its conversation once a move there is over and the copy's file exists. Says
+    /// whether it did.
+    pub fn keep_copy(&mut self) -> bool {
+        let moving = (self.cutover.as_ref()).is_some_and(|p| p.checking_replacement());
+        let Some(copy) = (self.copy).take_if(|c| !moving && c.transcript.is_file()) else {
+            return false;
+        };
+        (self.session, self.transcript) = (Some(copy.session), Some(copy.transcript));
+        true
+    }
     /// Whether it has a conversation that starting it afresh would lose. Claude names its transcript
     /// when it starts but writes the file at the first turn, so a missing file counts as lost if
     /// anything saved shows a turn, or that the agent isn't on its first start.

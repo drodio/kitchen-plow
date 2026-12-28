@@ -356,6 +356,11 @@ pub enum Lifecycle<'a> {
     Started {
         session: &'a str,
     },
+    /// It started in a copy of the conversation it was told to resume.
+    Copied {
+        session: &'a str,
+        transcript: &'a str,
+    },
     Prompt {
         prompt: Option<&'a str>,
         tickets: Vec<&'a str>,

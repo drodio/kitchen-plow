@@ -1,5 +1,5 @@
 use crate::session::{Adapter, Backend, Events, Lifecycle, Taken};
-use crate::state::{Agent, BlockKind, Report, State, Ticket};
+use crate::state::{Agent, BlockKind, CutoverPhase, Report, State, Ticket};
 use crate::{
     binding::{self, Binding, Folder, Refusal, Who},
     platform,
@@ -21,6 +21,8 @@ pub struct Event<'a> {
     pub session: &'a str,
     pub owned: bool,
     pub transcript: Option<&'a str>,
+    /// Claude says its session is a copy of another one.
+    pub forked: bool,
     pub kind: Lifecycle<'a>,
 }
 /// The attempt a ticket's prompt says it is, from the one line where `deliver` writes that. The
@@ -109,6 +111,7 @@ pub fn decode<'a>(event: &'a Value, key: &'a str) -> Option<Event<'a>> {
         session,
         owned: event["owned"].as_bool().unwrap_or(false),
         transcript: p["transcript_path"].as_str(),
+        forked: p["source"] == "fork",
         kind,
     })
 }
@@ -126,13 +129,30 @@ pub fn signals<'a>(state: &State, event: &'a Value, key: &'a str) -> Events<'a> 
         return vec![];
     }
     let started = matches!(e.kind, Lifecycle::Started { .. });
-    let current = a.session.as_deref().unwrap_or(e.execution);
+    let current = a.conversation();
     if e.session != current && !(started && e.owned) {
         return vec![];
     }
+    // A fork is a copy of the conversation the agent is in: the one it was resumed on, if it has
+    // named no other yet. It is held as a copy until its file exists. A lead being moved that has
+    // named its conversation should make no other, so there it counts as a different one.
+    let named = (a.cutover.as_ref()).is_some_and(|p| p.phase == CutoverPhase::AwaitingMailbox);
+    if let (true, true, false, Some(transcript)) = (started, e.forked, named, e.transcript)
+        && e.session != current
+    {
+        let session = e.session;
+        let copied = Lifecycle::Copied {
+            session,
+            transcript,
+        };
+        return vec![(a.name.clone(), copied)];
+    }
     let mut facts = Vec::new();
+    let in_copy = a.copy.as_ref().is_some_and(|c| c.session == e.session);
     if let Some(path) = e.transcript.filter(|_| {
-        !a.cutover.as_ref().is_some_and(|p| p.checking_replacement()) || e.session == current
+        !in_copy
+            && (!a.cutover.as_ref().is_some_and(|p| p.checking_replacement())
+                || e.session == current)
     }) {
         facts.push((a.name.clone(), Lifecycle::Transcript(path)));
     }

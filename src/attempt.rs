@@ -42,7 +42,8 @@ pub enum Outcome {
     Prepared,
     /// The runtime proved it never took it.
     NotSubmitted,
-    /// Kitchen took it back before the runtime did.
+    /// Kitchen took it back before the runtime did. With no execution, someone withdrew the ticket
+    /// while it waited.
     Withdrawn,
     /// Its turn started.
     Accepted,
@@ -224,6 +225,16 @@ impl Ticket {
         let latest = self.sent().map(|a| a.number);
         latest.is_none() || latest == self.prompted(number).map(|i| self.attempts[i].number)
     }
+    /// Whether `id` is this ticket's permanent identity, its label or its label as status shows it.
+    fn is_named(&self, id: &str) -> bool {
+        self.uid.as_deref() == Some(id) || short(&self.id) == id || self.id == id
+    }
+    /// Whether someone withdrew it while it waited, and nobody asked for it since.
+    fn is_withdrawn(&self) -> bool {
+        self.status == "interrupted"
+            && (self.attempts.last())
+                .is_some_and(|a| a.outcome == Outcome::Withdrawn && a.execution.is_none())
+    }
     fn finished(&self, cook_is_sous: bool) -> bool {
         // A sous's ticket is `completed` as soon as its turn starts, so its attempts decide.
         let by_status = self.status == "completed" && (self.attempts.is_empty() || !cook_is_sous);
@@ -259,7 +270,7 @@ impl State {
                 _ if held => Standing::Running,
                 _ if doubt => Standing::Uncertain,
                 "failed" | "paused" => Standing::Failed,
-                "interrupted" if t.uid.is_some() => Standing::Failed,
+                "interrupted" if t.uid.is_some() || t.is_withdrawn() => Standing::Failed,
                 _ => Standing::Uncertain,
             };
         };
@@ -287,8 +298,7 @@ impl State {
     /// Queues an uncertain or failed ticket once more, at someone's request. Asking again before it
     /// goes out changes nothing. The caller saves.
     pub fn resend(&mut self, id: &str) -> anyhow::Result<&Ticket> {
-        let named = |t: &&Ticket| t.uid.as_deref() == Some(id) || short(&t.id) == id || t.id == id;
-        let Some(t) = self.tickets.iter().find(named) else {
+        let Some(t) = self.tickets.iter().find(|t| t.is_named(id)) else {
             anyhow::bail!(
                 "unknown ticket {id}; run kitchen status --full. A ticket kitchen has archived can't be sent again."
             );
@@ -321,6 +331,40 @@ impl State {
             }
         }
         Ok(self.tickets.iter().find(|t| t.id == id).unwrap())
+    }
+    /// Ends a ticket that waits in the queue, so it never goes out. Asking again changes nothing. It
+    /// is saved as `interrupted`, like any ticket that ended unsent, and its `Withdrawn` attempt,
+    /// prepared for no agent, says why. No report is filed, since one would start a turn of the
+    /// sous. The caller saves.
+    pub fn withdraw(&mut self, id: &str) -> anyhow::Result<&Ticket> {
+        let Some(index) = self.tickets.iter().position(|t| t.is_named(id)) else {
+            anyhow::bail!("unknown ticket {id}; run kitchen status --full");
+        };
+        let t = &self.tickets[index];
+        if !t.is_withdrawn() {
+            let (cook, id) = (&t.cook, &t.id);
+            match self.standing(t) {
+                Standing::Waiting => {}
+                Standing::Running => anyhow::bail!(
+                    "ticket {id} has already gone to {cook}, so it can't be withdrawn"
+                ),
+                Standing::Finished => {
+                    anyhow::bail!("ticket {id} has finished, so it can't be withdrawn")
+                }
+                Standing::Failed | Standing::Uncertain => anyhow::bail!(
+                    "ticket {id} has already ended and isn't waiting, so there is nothing to withdraw"
+                ),
+            }
+            let t = &mut self.tickets[index];
+            // One asked for by `resend` already has an attempt that waits.
+            if t.attempts.last().map(|a| a.outcome) != Some(Outcome::Queued) {
+                t.add_attempt();
+            }
+            t.attempts.last_mut().unwrap().outcome = Outcome::Withdrawn;
+            t.status = "interrupted".into();
+            t.finished_at = Some(crate::pause::now());
+        }
+        Ok(&self.tickets[index])
     }
     /// A prompt carrying ticket `label` started as `turn` in `execution`. `number` is the attempt
     /// the prompt names, which only one sent again does.

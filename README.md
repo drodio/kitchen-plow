@@ -84,6 +84,7 @@ You rarely need these. Each prints indented JSON (`--pretty` is still accepted a
 | `kitchen transcript eng` | Prints a cursor; with `--since CURSOR`, what was said to and by a Claude or Codex cook since then, without tool calls or their output. |
 | `kitchen release eng` | Frees a cook that is paused, blocked or idle but still holding a ticket. |
 | `kitchen resend TICKET` | Sends a ticket that was cut off, or that failed, to the same cook once more. The cook is told an earlier try may have run (see [When a ticket is cut off](#when-a-ticket-is-cut-off)). |
+| `kitchen withdraw TICKET` | Takes back a ticket that is still waiting, so its agent never gets it. No report comes. It is refused once the ticket has gone to its agent. |
 | `kitchen clock-out eng` | Stops a cook and marks its unfinished tickets interrupted. |
 | `kitchen clock-out --idle-only eng` | Stops a cook only when the supervisor finds it idle with no unfinished work. |
 | `kitchen ls` | Lists your kitchens. A kitchen's `attach_command` opens it from any folder; it is `null` while the kitchen is stopped, or before any of its agents runs in the background (a sous opened in your terminal, no cook hired yet). It asks no supervisor, so it also answers for a kitchen whose supervisor is gone; see [What `kitchen ls` reports](#what-kitchen-ls-reports). |
@@ -202,7 +203,7 @@ cook took the ticket, it doesn't send it again by itself. In `kitchen status --f
 - `waiting`: goes out when the cook is free. A ticket Kitchen can prove was never taken comes back here.
 - `running`: with the cook now.
 - `finished`: answered. It is never sent again.
-- `failed`: its turn failed, or it never reached the cook.
+- `failed`: its turn failed, or it never reached the cook, as when you withdrew it.
 - `uncertain`: it may have run in full, in part or not at all. Look at the cook's conversation, then leave it or run
   `kitchen resend TICKET`. Kitchen keeps it for a week.
 
@@ -434,7 +435,7 @@ The account name stays on the cook across resume and supervisor restart; keep a 
 folder rather than retargeting it to a different account. A cook without `--account` keeps the normal Codex login.
 
 Accounts support Claude and Codex cooks; agy and Hermes cooks refuse `--account`. Only the private global `kitchen.json` may
-name accounts. This build writes state format 16, which an older build refuses, since it can't run a sous on
+name accounts. This build writes state format 17, which an older build refuses, since it can't run a sous on
 Codex. Keep a full state backup before upgrading; reverting only the binary is insufficient.
 
 `kitchen move eng --account work` moves a running Claude cook to another account, for example when its account reaches
@@ -451,8 +452,10 @@ or the launcher can't start the command within 30 seconds, the move is refused a
 Kitchen resumes the saved conversation and asks the sous to continue the interrupted work from it. Tickets waiting to
 be delivered and unread reports stay with the sous. To return to your own login, run `kitchen move --cutover -- sous`.
 The sous's `lead_cutover` status shows its effective account and whether a move is in progress. That account changes
-once Claude checks in on the saved conversation. If the cutover fails before stopping the original sous, it keeps
-working on its current login. If a replacement cannot resume, Kitchen keeps the conversation and queue, stops
+once Claude checks in on the saved conversation. Claude may ask which account to use and go on in a copy of the
+conversation, under a new session id: Kitchen accepts that copy as the same sous, and keeps the original to come back to
+until the copy's file exists. It refuses any other conversation. If the cutover fails before stopping the original sous,
+it keeps working on its current login. If a replacement cannot resume, Kitchen keeps the conversation and queue, stops
 the failed replacement, and shows the startup error in status. Run `kitchen open --resume` after it exits to restore
 the previous login, or use `kitchen move --cutover` to retry the change or select another login.
 

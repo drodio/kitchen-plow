@@ -7,8 +7,8 @@ use crate::{
     session::{Adapter, Backend, Handle, Host, Lifecycle, Living, Taken},
     settings::{self, Permissions},
     state::{
-        Agent, BlockKind, CutoverPhase, LeadCutover, LifecycleKind, RunState, RunsOn, State,
-        SupervisorIdentity, Ticket, short,
+        Agent, BlockKind, Copied, CutoverPhase, LeadCutover, LifecycleKind, RunState, RunsOn,
+        State, SupervisorIdentity, Ticket, short,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -310,6 +310,7 @@ fn new_agent(name: &str, role: &str, cwd: PathBuf, profile: Profile) -> Result<A
         restarting: false,
         carry: false,
         cutover: None,
+        copy: None,
         overlay: Value::Null,
         account,
         binding: None,
@@ -322,7 +323,11 @@ impl Supervisor {
         fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
 
         fs::create_dir_all(home.join("notes"))?;
-        let state = load(&home)?;
+        let mut state = load(&home)?;
+        // Its file may have come after the last supervisor went.
+        for a in state.agents.values_mut() {
+            a.keep_copy();
+        }
         Ok(Self {
             home,
             state,
@@ -1343,6 +1348,7 @@ impl Supervisor {
             }
         }
         plan.phase = CutoverPhase::Failed;
+        lead.copy = None;
         reason.push_str(if plan.changes_model {
             " After the old process exits, run kitchen open --resume to restore the previous model, or kitchen lead-model MODEL to choose another."
         } else {
@@ -1515,6 +1521,7 @@ impl Supervisor {
         let old = self.state.agents[name].clone();
         let mut a = old.clone();
         a.execution = uuid::Uuid::new_v4().to_string();
+        a.copy = None;
         if !resumes {
             a.session = Some(a.execution.clone());
         }
@@ -2034,6 +2041,12 @@ impl Supervisor {
                 self.save()?;
                 Ok(queued)
             }
+            Request::Withdraw { ticket } => {
+                let t = self.state.withdraw(ticket)?;
+                let withdrawn = json!({"withdrawn":t.id,"cook":t.cook});
+                self.save()?;
+                Ok(withdrawn)
+            }
             Request::Replying { ticket, to, taken } => {
                 let reply = if *taken { Reply::Taken } else { Reply::Sending };
                 let known = self.state.replied(ticket, to, reply);
@@ -2495,6 +2508,26 @@ impl Supervisor {
         self.state.check_in(name);
     }
 
+    /// Ends what the agent had open in the conversation its Claude has left.
+    fn switched(&mut self, name: &str) {
+        let a = self.state.agents.get_mut(name).unwrap();
+        a.busy = false;
+        a.prompt = None;
+        a.blocked = None;
+        a.ticket_prompt = None;
+        a.context = None;
+        if !requeue_unclaimed(&self.home, a, &mut self.state.tickets)
+            && let Some(id) = a.active.take()
+        {
+            self.state.report(
+                &id,
+                "conversation switched before the ticket finished; send a new ticket if needed"
+                    .into(),
+                "interrupted",
+            );
+        }
+    }
+
     fn event(&mut self, name: &str, kind: Lifecycle<'_>) {
         if name == "sous"
             && let Lifecycle::RecoveryFailed { text, .. } = &kind
@@ -2512,7 +2545,7 @@ impl Supervisor {
         match kind {
             Lifecycle::Started { session } => {
                 let ready = a.backend != Backend::Claude || claude::mod_ready(&self.home, a);
-                let changed = a.session.as_deref().unwrap_or(&a.execution) != session;
+                let changed = a.conversation() != session;
                 if let Some(plan) = &mut a.cutover
                     && plan.checking_replacement()
                 {
@@ -2526,18 +2559,30 @@ impl Supervisor {
                     }
                     return;
                 }
-                a.session = Some(session.into());
+                if a.copy.is_none() || changed {
+                    (a.session, a.copy) = (Some(session.into()), None);
+                }
                 if changed {
-                    a.busy = false;
-                    a.prompt = None;
-                    a.blocked = None;
-                    a.ticket_prompt = None;
-                    a.context = None;
-                    if !requeue_unclaimed(&self.home, a, &mut self.state.tickets)
-                        && let Some(id) = a.active.take()
-                    {
-                        self.state.report(&id,"conversation switched before the ticket finished; send a new ticket if needed".into(),"interrupted");
+                    self.switched(name);
+                }
+                if ready {
+                    self.check_in(name);
+                }
+            }
+            Lifecycle::Copied {
+                session,
+                transcript,
+            } => {
+                a.copy = Some(Copied {
+                    session: session.into(),
+                    transcript: transcript.into(),
+                });
+                let ready = claude::mod_ready(&self.home, a);
+                match &mut a.cutover {
+                    Some(plan) if plan.checking_replacement() => {
+                        plan.phase = CutoverPhase::AwaitingMailbox;
                     }
+                    _ => self.switched(name),
                 }
                 if ready {
                     self.check_in(name);
@@ -3038,6 +3083,10 @@ impl Supervisor {
             }
             self.save()?;
             fs::remove_file(path)?;
+        }
+        let mut agents = self.state.agents.values_mut();
+        if agents.any(|a| a.keep_copy()) {
+            self.save()?;
         }
         let hears = |opening: &Option<opening::Opening>, backend, name: Option<&str>| {
             (opening.as_ref()).is_none_or(|o| o.hears(backend, name))
@@ -3547,14 +3596,14 @@ impl Supervisor {
             let r = self.state.reports[index].clone();
             let sent = r.sent_to.as_deref();
             if r.acknowledged
-                || sent == Some(sous.session.as_deref().unwrap_or(&sous.execution))
+                || sent == Some(sous.conversation())
                 || sent.is_some_and(|s| s.starts_with("refused"))
             {
                 continue;
             }
             // A report counts as sent once the sous's mod says its turn started. A refused one
             // is not offered again in this conversation; kitchen reports shows why.
-            let session = sous.session.clone().unwrap_or(sous.execution.clone());
+            let session = sous.conversation().to_owned();
             let key = format!("report-{}-{session}", r.id);
             match claude::pickup(&self.home, &sous, &key) {
                 claude::Pickup::Waiting if !claude::posted(&self.home, &sous, &key) => {}

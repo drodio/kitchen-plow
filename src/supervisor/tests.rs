@@ -3831,3 +3831,91 @@ fn transcript_says_where_an_agents_conversation_is_saved() {
             .is_err()
     );
 }
+
+/// A sous whose move to another login has started its new Claude, which hasn't said a word yet.
+fn lead_starting_elsewhere() -> (TestHome, Supervisor) {
+    let (home, mut s) = active();
+    let mut a = s.state.agents.remove("eng").unwrap();
+    (a.name, a.role) = ("sous".into(), "sous".into());
+    (a.session, a.execution) = (Some("saved".into()), "moved".into());
+    (a.ready, a.active, a.prompt) = (false, None, None);
+    a.startup_deadline = Some(u64::MAX);
+    a.transcript = Some("/nowhere/saved.jsonl".into());
+    // Not this test's own process, which a failed move would stop.
+    a.handle = Handle::Hosted("gone".into());
+    s.host = Box::new(CountingHost(Default::default(), false));
+    a.cutover = Some(LeadCutover {
+        account: Some("work".into()),
+        model: None,
+        changes_model: false,
+        phase: CutoverPhase::AwaitingSession,
+        interrupted: false,
+        failed_replacement: false,
+        binding: None,
+    });
+    s.state.agents.insert("sous".into(), a);
+    (home, s)
+}
+fn session_start(s: &mut Supervisor, session: &str, source: &str) {
+    s.hook(&json!({"owned":true,"execution":"moved","payload":{"session_id":session,"hook_event_name":"SessionStart","source":source,"transcript_path":"/nowhere/copy.jsonl"}}), session);
+}
+
+#[test]
+fn only_a_copy_that_a_moved_sous_starts_in_is_taken_for_its_conversation() {
+    let phase = |s: &Supervisor| s.state.agents["sous"].cutover.as_ref().unwrap().phase;
+    let (_home, mut s) = lead_starting_elsewhere();
+    session_start(&mut s, "copy", "fork");
+    assert_eq!(phase(&s), CutoverPhase::AwaitingMailbox);
+    let lead = &s.state.agents["sous"];
+    assert_eq!(lead.conversation(), "copy");
+    assert_eq!(lead.session.as_deref(), Some("saved"));
+    // What its later hooks say doesn't replace the original either.
+    s.hook(&json!({"owned":true,"execution":"moved","payload":{"session_id":"copy","hook_event_name":"UserPromptSubmit","prompt_id":"p","prompt":"hi","transcript_path":"/nowhere/copy.jsonl"}}), "prompt");
+    let lead = &s.state.agents["sous"];
+    assert_eq!(lead.prompt.as_deref(), Some("p"));
+    assert_eq!(
+        lead.transcript.as_deref(),
+        Some(Path::new("/nowhere/saved.jsonl"))
+    );
+    // It never checks in, so the original is what the sous goes back to, even once the copy's file
+    // exists.
+    let file = s.home.join("copy.jsonl");
+    fs::write(&file, "").unwrap();
+    let lead = s.state.agents.get_mut("sous").unwrap();
+    lead.copy.as_mut().unwrap().transcript = file;
+    s.drain_events().unwrap();
+    s.fail_lead_cutover("It did not check in.".into());
+    assert_eq!(s.state.agents["sous"].conversation(), "saved");
+
+    // Neither an unrelated conversation nor a copy made once the sous was in its own.
+    for starts in [
+        &[("other", "startup")][..],
+        &[("other", "resume")],
+        &[("other", "clear")],
+        &[("saved", "resume"), ("copy", "fork")],
+        &[("copy", "fork"), ("copy-2", "fork")],
+    ] {
+        let (_home, mut s) = lead_starting_elsewhere();
+        for (session, source) in starts {
+            session_start(&mut s, session, source);
+        }
+        assert_eq!(phase(&s), CutoverPhase::Failed, "{starts:?}");
+        assert_eq!(s.state.agents["sous"].conversation(), "saved", "{starts:?}");
+    }
+}
+
+#[test]
+fn a_copy_named_after_the_check_in_waits_for_its_file_too() {
+    let (_home, mut s) = lead_starting_elsewhere();
+    let lead = s.state.agents.get_mut("sous").unwrap();
+    lead.cutover = None;
+    s.event("sous", Lifecycle::CheckedIn);
+    session_start(&mut s, "copy", "fork");
+    let lead = &s.state.agents["sous"];
+    assert_eq!(lead.conversation(), "copy");
+    assert_eq!(lead.session.as_deref(), Some("saved"));
+    assert_eq!(
+        lead.transcript.as_deref(),
+        Some(Path::new("/nowhere/saved.jsonl"))
+    );
+}

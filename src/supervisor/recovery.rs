@@ -591,7 +591,11 @@ impl Supervisor {
             {
                 continue;
             }
-            if event["payload"]["session_id"].as_str() != session {
+            // A copy of the conversation is kept as one when the attempt is saved.
+            let copied = !attempt.starts_over
+                && event["payload"]["source"] == "fork"
+                && event["payload"]["transcript_path"].is_string();
+            if event["payload"]["session_id"].as_str() != session && !copied {
                 let text = format!(
                     "Claude opened another conversation than the one kitchen started {name} on."
                 );
@@ -768,6 +772,7 @@ impl Supervisor {
         a.permissions = attempt.permissions;
         a.startup_deadline = Some(crate::pause::now() + opening::WAIT);
         (a.ready, a.busy, a.blocked, a.restarting) = (false, false, None, false);
+        a.copy = None;
         (a.prompt, a.ticket_prompt, a.active, a.released) = (None, None, None, None);
         if attempt.starts_over {
             *a = unchanged(a);

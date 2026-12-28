@@ -58,6 +58,9 @@ fn posts(mailbox: &Path) -> Vec<String> {
 fn resend(s: &mut Supervisor) -> Result<Value> {
     s.command(&request(json!({"op":"resend","ticket":"t1"})))
 }
+fn withdraw(s: &mut Supervisor) -> Result<Value> {
+    s.command(&request(json!({"op":"withdraw","ticket":"t1"})))
+}
 fn outcomes(s: &Supervisor) -> Vec<Outcome> {
     (s.state.tickets[0].attempts.iter())
         .map(|a| a.outcome)
@@ -741,4 +744,75 @@ fn a_restarted_cook_has_no_released_turn_left() {
     assert_eq!(a.session.as_deref(), Some("saved"));
     (a.ready, a.startup_deadline) = (true, None);
     assert_eq!(resend(&mut s).unwrap()["attempt"], 2);
+}
+
+#[test]
+fn a_withdrawn_ticket_never_goes_out_and_tells_nobody() {
+    let (_home, mut s, mailbox) = waiting();
+    let answer = json!({"withdrawn":"t1","cook":"eng"});
+    assert_eq!(withdraw(&mut s).unwrap(), answer);
+    // Asked again after a lost answer, it says the same and adds nothing.
+    assert_eq!(withdraw(&mut s).unwrap(), answer);
+    s.tick().unwrap();
+    // The next supervisor doesn't send it either.
+    let mut s = killed(s, false);
+    assert!(posts(&mailbox).is_empty());
+    assert_eq!(standing(&s), Standing::Failed);
+    assert_eq!(outcomes(&s), [Outcome::Withdrawn]);
+    assert!(s.state.reports.is_empty());
+    assert_eq!(withdraw(&mut s).unwrap(), answer);
+
+    // Only someone asking for it by name sends it, as a ticket that never ran.
+    resend(&mut s).unwrap();
+    s.tick().unwrap();
+    let prompt = take(&mut s, &mailbox, "t1-2", "turn");
+    assert!(!prompt.contains("Sent again"), "{prompt}");
+}
+
+#[test]
+fn a_ticket_that_has_gone_out_is_not_withdrawn() {
+    let (_home, mut s, mailbox) = waiting();
+    let refused = |s: &mut Supervisor, why: &str| {
+        let before = serde_json::to_value(&s.state).unwrap();
+        let error = withdraw(s).unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+        assert_eq!(serde_json::to_value(&s.state).unwrap(), before);
+    };
+    // Posted, whether its agent has claimed it or not.
+    s.tick().unwrap();
+    refused(&mut s, "already gone to eng");
+    assert_eq!(posts(&mailbox), ["t1.json"]);
+    // Shown as queued again while the post waits for a mod that stopped taking tickets.
+    s.state.tickets[0].status = "queued".into();
+    refused(&mut s, "already gone to eng");
+    s.state.tickets[0].status = "delivering".into();
+    take(&mut s, &mailbox, "t1", "turn");
+    s.tick().unwrap();
+    refused(&mut s, "already gone to eng");
+    hook(&mut s, "Stop", "turn", "done");
+    assert_eq!(answers(&s), [(Some(1), "done")]);
+    refused(&mut s, "has finished");
+    let unknown = s.command(&request(json!({"op":"withdraw","ticket":"t"})));
+    assert!(unknown.unwrap_err().to_string().contains("unknown ticket"));
+}
+
+#[test]
+fn withdrawing_a_resend_leaves_the_first_attempt_uncertain() {
+    let (_home, mut s, mailbox) = waiting();
+    s.tick().unwrap();
+    take(&mut s, &mailbox, "t1", "turn");
+    let mut s = killed(s, true);
+    assert_eq!(standing(&s), Standing::Uncertain);
+    resend(&mut s).unwrap();
+    withdraw(&mut s).unwrap();
+    assert_eq!(outcomes(&s), [Outcome::Interrupted, Outcome::Withdrawn]);
+    assert_eq!(standing(&s), Standing::Uncertain);
+}
+
+#[test]
+fn a_withdrawn_ticket_from_before_identities_is_known_never_to_have_run() {
+    let (_home, mut s, _) = waiting();
+    s.state.tickets[0].uid = None;
+    withdraw(&mut s).unwrap();
+    assert_eq!(standing(&s), Standing::Failed);
 }
