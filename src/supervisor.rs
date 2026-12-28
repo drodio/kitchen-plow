@@ -2365,6 +2365,26 @@ impl Supervisor {
         self.state.check_in(name);
     }
 
+    /// Ends what the agent had open in the conversation its Claude has left.
+    fn switched(&mut self, name: &str) {
+        let a = self.state.agents.get_mut(name).unwrap();
+        a.busy = false;
+        a.prompt = None;
+        a.blocked = None;
+        a.ticket_prompt = None;
+        a.context = None;
+        if !requeue_unclaimed(&self.home, a, &mut self.state.tickets)
+            && let Some(id) = a.active.take()
+        {
+            self.state.report(
+                &id,
+                "conversation switched before the ticket finished; send a new ticket if needed"
+                    .into(),
+                "interrupted",
+            );
+        }
+    }
+
     fn event(&mut self, name: &str, kind: Lifecycle<'_>) {
         let Some(a) = self.state.agents.get_mut(name) else {
             return;
@@ -2393,16 +2413,7 @@ impl Supervisor {
                     (a.session, a.copy) = (Some(session.into()), None);
                 }
                 if changed {
-                    a.busy = false;
-                    a.prompt = None;
-                    a.blocked = None;
-                    a.ticket_prompt = None;
-                    a.context = None;
-                    if !requeue_unclaimed(&self.home, a, &mut self.state.tickets)
-                        && let Some(id) = a.active.take()
-                    {
-                        self.state.report(&id,"conversation switched before the ticket finished; send a new ticket if needed".into(),"interrupted");
-                    }
+                    self.switched(name);
                 }
                 if ready {
                     self.check_in(name);
@@ -2416,10 +2427,14 @@ impl Supervisor {
                     session: session.into(),
                     transcript: transcript.into(),
                 });
-                if let Some(plan) = &mut a.cutover {
-                    plan.phase = CutoverPhase::AwaitingMailbox;
+                let ready = claude::mod_ready(&self.home, a);
+                match &mut a.cutover {
+                    Some(plan) if plan.checking_replacement() => {
+                        plan.phase = CutoverPhase::AwaitingMailbox;
+                    }
+                    _ => self.switched(name),
                 }
-                if claude::mod_ready(&self.home, a) {
+                if ready {
                     self.check_in(name);
                 }
             }

@@ -1596,6 +1596,11 @@ fn a_sous_stopped_before_its_copy_has_a_turn_comes_back_to_the_original_conversa
     k.call(&["open", "--resume", "--detach"]);
     let again = k.wait(|s| agent(s, "sous")["ready"] == true);
     assert_eq!(agent(&again, "sous")["session"], lead["session"]);
+    k.call(&["suspend"]);
+    let answer = resume_only(&k, &[]);
+    assert_eq!(answer["code"], "resumed", "{answer}");
+    let again = k.call(&["status", "--full"]);
+    assert_eq!(agent(&again, "sous")["session"], lead["session"]);
     fs::remove_file(k.home.path().join("copy-session")).unwrap();
     k.call(&["suspend"]);
     let opened = k.call(&["open", "--resume", "--detach"]);

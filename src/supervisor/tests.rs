@@ -3903,3 +3903,19 @@ fn only_a_copy_that_a_moved_sous_starts_in_is_taken_for_its_conversation() {
         assert_eq!(s.state.agents["sous"].conversation(), "saved", "{starts:?}");
     }
 }
+
+#[test]
+fn a_copy_named_after_the_check_in_waits_for_its_file_too() {
+    let (_home, mut s) = lead_starting_elsewhere();
+    let lead = s.state.agents.get_mut("sous").unwrap();
+    lead.cutover = None;
+    s.event("sous", Lifecycle::CheckedIn);
+    session_start(&mut s, "copy", "fork");
+    let lead = &s.state.agents["sous"];
+    assert_eq!(lead.conversation(), "copy");
+    assert_eq!(lead.session.as_deref(), Some("saved"));
+    assert_eq!(
+        lead.transcript.as_deref(),
+        Some(Path::new("/nowhere/saved.jsonl"))
+    );
+}

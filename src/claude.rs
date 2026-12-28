@@ -133,11 +133,10 @@ pub fn signals<'a>(state: &State, event: &'a Value, key: &'a str) -> Events<'a> 
     if e.session != current && !(started && e.owned) {
         return vec![];
     }
-    // Kitchen started this process to resume the saved conversation, so a session it names before it
-    // has checked in can be a copy of no other. An unrelated one says `startup` or `resume`.
-    let starting = a.startup_deadline.is_some()
-        && (a.cutover.as_ref()).is_none_or(|p| p.phase == CutoverPhase::AwaitingSession);
-    if let (true, true, true, Some(transcript)) = (started, e.forked, starting, e.transcript)
+    // Kitchen started a lead's new process to resume the saved conversation, so the first session it
+    // names can be a copy of no other. An unrelated one says `startup` or `resume`.
+    let named = (a.cutover.as_ref()).is_some_and(|p| p.phase == CutoverPhase::AwaitingMailbox);
+    if let (true, true, false, Some(transcript)) = (started, e.forked, named, e.transcript)
         && e.session != current
     {
         let session = e.session;

@@ -79,8 +79,7 @@ pub struct Agent {
     pub carry: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cutover: Option<LeadCutover>,
-    /// The copy of its conversation that Claude went on in when it was resumed, until the copy's file
-    /// exists. Until then `session` and `transcript` stay the original's, which is all there is to
+    /// The copy of its conversation that Claude went on in, until the copy's file exists. Until then `session` and `transcript` stay the original's, which is all there is to
     /// come back to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy: Option<Copied>,
@@ -378,11 +377,11 @@ impl Agent {
         let copy = self.copy.as_ref().map(|c| &c.session);
         copy.or(self.session.as_ref()).unwrap_or(&self.execution)
     }
-    /// Makes a copy its conversation once the move there is over and the copy's file exists. Says
+    /// Makes a copy its conversation once a move there is over and the copy's file exists. Says
     /// whether it did.
     pub fn keep_copy(&mut self) -> bool {
-        let moved = self.cutover.is_none();
-        let Some(copy) = (self.copy).take_if(|c| moved && c.transcript.is_file()) else {
+        let moving = (self.cutover.as_ref()).is_some_and(|p| p.checking_replacement());
+        let Some(copy) = (self.copy).take_if(|c| !moving && c.transcript.is_file()) else {
             return false;
         };
         (self.session, self.transcript) = (Some(copy.session), Some(copy.transcript));
