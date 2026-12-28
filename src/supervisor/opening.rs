@@ -123,6 +123,7 @@ pub(super) fn leaves_state_alone(request: &Request) -> bool {
             | Request::Peek { .. }
             | Request::Transcript { .. }
             | Request::Press { .. }
+            | Request::PressIn { .. }
             | Request::Type { .. }
             | Request::ScheduleLs
             | Request::Hold { .. }

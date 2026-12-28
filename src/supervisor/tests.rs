@@ -917,6 +917,52 @@ fn startup_attention_reports_once_without_reading_the_screen_and_stale_press_nev
     assert!(s.state.agents["eng"].startup_deadline.is_none());
 }
 #[test]
+fn a_key_for_one_session_and_its_dialog_goes_to_no_other() {
+    let (_home, mut s) = active();
+    let presses = std::rc::Rc::new(std::cell::Cell::new(0));
+    // The same dialog is on every session's screen.
+    s.host = Box::new(ScreenHost {
+        screen: std::rc::Rc::new(std::cell::RefCell::new("Which account?".into())),
+        reads: std::rc::Rc::new(std::cell::Cell::new(0)),
+        presses: presses.clone(),
+    });
+    s.state.agents.get_mut("eng").unwrap().handle = Handle::Hosted("popup".into());
+    let dialog = s.home.join("agents/main-session/mailbox/dialog");
+    let press = |execution: &str, dialog: Option<&str>| {
+        request(
+            json!({"op":"press-in","name":"eng","key":"3","expect":"Which account?","execution":execution,"dialog":dialog}),
+        )
+    };
+    let refused = |s: &mut Supervisor, asked: &Request, code: &str| {
+        let before = presses.get();
+        let error = s.command(asked).unwrap_err().to_string();
+        assert!(
+            error.starts_with(code) && error.contains("nothing was pressed"),
+            "{error}"
+        );
+        assert_eq!(presses.get(), before, "{error}");
+    };
+    // The current session, with and without a dialog named.
+    s.command(&press("main-session", None)).unwrap();
+    refused(&mut s, &press("main-session", Some("1000")), "STALE_DIALOG");
+    fs::write(&dialog, "1000").unwrap();
+    s.command(&press("main-session", Some("1000"))).unwrap();
+    assert_eq!(presses.get(), 2);
+    // Another dialog since.
+    fs::write(&dialog, "2000").unwrap();
+    refused(&mut s, &press("main-session", Some("1000")), "STALE_DIALOG");
+    // Another session since, held by a dialog with the same mark.
+    s.state.agents.get_mut("eng").unwrap().execution = "replacement".into();
+    let mailbox = s.home.join("agents/replacement/mailbox");
+    fs::create_dir_all(&mailbox).unwrap();
+    fs::write(mailbox.join("dialog"), "1000").unwrap();
+    for dialog in [None, Some("1000")] {
+        refused(&mut s, &press("main-session", dialog), "STALE_SESSION");
+    }
+    s.command(&press("replacement", Some("1000"))).unwrap();
+    assert_eq!(presses.get(), 3);
+}
+#[test]
 fn peek_and_status_agree_that_a_paused_cook_is_paused() {
     let (home, mut s) = active();
     fs::write(

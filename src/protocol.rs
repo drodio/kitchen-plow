@@ -215,6 +215,17 @@ pub enum Request {
         key: String,
         expect: String,
     },
+    /// `Press`, only while the agent is still the session `execution` names and, with `dialog`,
+    /// still held by the dialog of that mark. A supervisor that predates it refuses it as an
+    /// unknown op; it would ignore new fields on `Press` and send the key.
+    PressIn {
+        name: String,
+        key: String,
+        expect: String,
+        execution: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dialog: Option<String>,
+    },
     Type {
         name: String,
         text: String,
@@ -502,6 +513,13 @@ mod tests {
                 name: "eng".into(),
                 key: "Enter".into(),
                 expect: "Trust".into(),
+            },
+            Request::PressIn {
+                name: "eng".into(),
+                key: "Enter".into(),
+                expect: "Trust".into(),
+                execution: "e1".into(),
+                dialog: Some("1000".into()),
             },
         ] {
             let line = stamp(&request).unwrap().to_string();
