@@ -269,7 +269,7 @@ test('while a Claude dialog holds the session the mod claims nothing, and goes o
 test('a dialog that opens right after another closes gets a marker of its own', async ($, on) => {
   const clock = mock.clock(on)
   // As after a reload during a dialog: the old load's marker is kept for the dialog still open.
-  const box = mailbox(on, { dialog: '1000' })
+  const box = mailbox(on, { dialog: '7' })
   const gone: string[] = []
   on('session.state', (_, e) => ({ status: e.status }))
   const open = () => $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
@@ -277,7 +277,7 @@ test('a dialog that opens right after another closes gets a marker of its own', 
   await open()
   await clock.advance(1000)
   gone.push(box.get('dialog') ?? 'none')
-  expect(gone).toEqual(['1000'])
+  expect(gone).toEqual(['7'])
   for (let i = 0; i < 2; i++) {
     // Both within one look at the state, which never sees it closed.
     await $.session.state({ status: 'idle' })
