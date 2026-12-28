@@ -216,7 +216,8 @@ pub enum Request {
         expect: String,
     },
     /// `Press`, only while the agent is still the session `execution` names and, with `dialog`,
-    /// still held by the dialog of that mark. A supervisor that predates it refuses it as an
+    /// still held by the dialog of that mark, which trails Claude's own state by up to about a
+    /// second. A supervisor that predates it refuses it as an
     /// unknown op; it would ignore new fields on `Press` and send the key.
     PressIn {
         name: String,

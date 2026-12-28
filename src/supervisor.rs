@@ -2145,7 +2145,8 @@ impl Supervisor {
                     self.host.type_text(h, input)?;
                     return Ok(json!({"typed":true}));
                 }
-                // Last before the key: Claude can close or replace its dialog at any time.
+                // Last before the key: Claude can close or replace its dialog at any time. The session
+                // can't change here, and the mark is as fresh as the delivery mod's file.
                 if let Request::PressIn {
                     execution, dialog, ..
                 } = request
