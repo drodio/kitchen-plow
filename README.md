@@ -449,8 +449,10 @@ or the launcher can't start the command within 30 seconds, the move is refused a
 Kitchen resumes the saved conversation and asks the sous to continue the interrupted work from it. Tickets waiting to
 be delivered and unread reports stay with the sous. To return to your own login, run `kitchen move --cutover -- sous`.
 The sous's `lead_cutover` status shows its effective account and whether a move is in progress. That account changes
-once Claude checks in on the saved conversation. If the cutover fails before stopping the original sous, it keeps
-working on its current login. If a replacement cannot resume, Kitchen keeps the conversation and queue, stops
+once Claude checks in on the saved conversation. Claude may ask which account to use and go on in a copy of the
+conversation, under a new session id: Kitchen accepts that copy as the same sous, and keeps the original to come back to
+until the copy's file exists. It refuses any other conversation. If the cutover fails before stopping the original sous,
+it keeps working on its current login. If a replacement cannot resume, Kitchen keeps the conversation and queue, stops
 the failed replacement, and shows the startup error in status. Run `kitchen open --resume` after it exits to restore
 the previous login, or use `kitchen move --cutover` to retry the change or select another login.
 
