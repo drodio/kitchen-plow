@@ -259,9 +259,9 @@ enum Action {
         #[arg(long, value_name = "ID")]
         execution: Option<String>,
         /// Press only while Claude's dialog with this mark is still open: the text of
-        /// `agents/EXECUTION/mailbox/dialog` in the kitchen's folder. It is updated about once a
-        /// second, so a dialog that quickly takes another's place can keep the old mark until it
-        /// closes: name a line only the right dialog has in `--expect` too.
+        /// `agents/EXECUTION/mailbox/dialog` in the kitchen's folder. A dialog that opens
+        /// after another closes has a mark of its own. The file is updated about once a second, so
+        /// name a line only the right dialog has in `--expect` too.
         #[arg(long, value_name = "MARK", requires = "execution")]
         dialog: Option<String>,
     },
