@@ -560,6 +560,200 @@ impl Drop for Endpoint {
     }
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Process {
+    pub pid: u32,
+    pub started: u64,
+}
+impl Process {
+    pub fn capture(pid: u32) -> Result<Self> {
+        Ok(Self {
+            pid,
+            started: process_start(pid).context("process start time unavailable")?,
+        })
+    }
+    pub fn alive(&self) -> bool {
+        process_start(self.pid) == Some(self.started) && alive(self.pid)
+    }
+    pub fn stop(&self) {
+        if self.alive() {
+            stop(self.pid);
+        }
+    }
+}
+#[cfg(target_os = "macos")]
+fn process_info(pid: u32) -> Option<libc::proc_bsdinfo> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    // SAFETY: `info` provides exactly `size` writable bytes, and the kernel writes at most `size`.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if read != size {
+        return None;
+    }
+    // SAFETY: the kernel reported writing all `size` bytes, and every bit pattern is valid for
+    // proc_bsdinfo's integer and byte-array fields.
+    Some(unsafe { info.assume_init() })
+}
+#[cfg(target_os = "macos")]
+fn process_start(pid: u32) -> Option<u64> {
+    let info = process_info(pid)?;
+    (info.pbi_status != libc::SZOMB)
+        .then_some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+#[cfg(target_os = "linux")]
+fn process_start(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    if stat.rsplit_once(')')?.1.split_whitespace().next() == Some("Z") {
+        return None;
+    }
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+static TERMINATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn request_termination(_: libc::c_int) {
+    TERMINATING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn watch_termination() -> Result<()> {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: the handler is an `extern "C" fn(c_int)` that only stores to an atomic, which
+        // is async-signal-safe.
+        if unsafe {
+            libc::signal(
+                signal,
+                request_termination as *const () as libc::sighandler_t,
+            )
+        } == libc::SIG_ERR
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
+pub fn termination_requested() -> bool {
+    TERMINATING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn parent_pid() -> u32 {
+    // SAFETY: getppid takes no arguments, touches no memory we own, and cannot fail.
+    unsafe { libc::getppid() as u32 }
+}
+
+/// The process that owns a foreground sous's hooks. kitchen open runs the sous's Claude as its
+/// child, so for a terminal process running kitchen, that is its child above `parent`.
+pub fn sous_process(parent: u32, terminal: u32) -> Option<u32> {
+    let running = |pid| process_path(pid).map(installed_path);
+    match running(terminal).is_some_and(|p| Some(p) == running(std::process::id())) {
+        true => child_toward(parent, terminal),
+        false => Some(terminal),
+    }
+}
+/// Where a running executable was installed. Once kitchen update renames a new build over it,
+/// Linux names the old one `PATH (deleted)`; macOS keeps naming it PATH.
+fn installed_path(path: PathBuf) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    match bytes.strip_suffix(b" (deleted)") {
+        Some(installed) => PathBuf::from(std::ffi::OsStr::from_bytes(installed)),
+        None => path,
+    }
+}
+// A nested agent shares the launch environment but is the closest matching executable.
+pub fn owned_hook(mut parent: u32, owner: u32) -> bool {
+    let Some(executable) = process_path(owner) else {
+        return false;
+    };
+    while parent > 1 {
+        if process_path(parent).as_ref() == Some(&executable) {
+            return parent == owner;
+        }
+        let Some(next) = process_parent(parent) else {
+            return false;
+        };
+        if next == parent {
+            return false;
+        }
+        parent = next;
+    }
+    false
+}
+/// The ancestor of `pid`, or `pid` itself, whose parent is `ancestor`.
+fn child_toward(mut pid: u32, ancestor: u32) -> Option<u32> {
+    while pid > 1 {
+        let next = process_parent(pid)?;
+        if next == ancestor {
+            return Some(pid);
+        }
+        if next == pid {
+            return None;
+        }
+        pid = next;
+    }
+    None
+}
+#[cfg(target_os = "macos")]
+fn process_path(pid: u32) -> Option<PathBuf> {
+    let mut bytes = vec![0u8; 4096];
+    // SAFETY: the pointer and length describe `bytes`, which outlives the call; the kernel writes
+    // at most that many bytes.
+    let n =
+        unsafe { libc::proc_pidpath(pid as i32, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
+    if n <= 0 {
+        return None;
+    }
+    bytes.truncate(bytes.iter().position(|b| *b == 0).unwrap_or(n as usize));
+    use std::os::unix::ffi::OsStringExt;
+    Some(std::ffi::OsString::from_vec(bytes).into())
+}
+#[cfg(target_os = "macos")]
+pub fn process_parent(pid: u32) -> Option<u32> {
+    Some(process_info(pid)?.pbi_ppid)
+}
+#[cfg(target_os = "linux")]
+fn process_path(pid: u32) -> Option<PathBuf> {
+    fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+#[cfg(target_os = "linux")]
+pub fn process_parent(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+pub type CodexSocket = tungstenite::WebSocket<UnixStream>;
+pub fn codex_socket(path: &Path) -> Result<CodexSocket> {
+    crate::runtime::validate(path)?;
+    let stream = UnixStream::connect(path)
+        .context("Codex control socket unavailable; check codex app-server daemon start")?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let (socket, _) =
+        tungstenite::client("ws://localhost/", stream).map_err(|error| match error {
+            tungstenite::HandshakeError::Failure(error) => anyhow::Error::new(error),
+            error => anyhow::Error::new(error),
+        })?;
+    Ok(socket)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,198 +959,4 @@ mod tests {
         wrong.stop();
         assert!(current.alive());
     }
-}
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct Process {
-    pub pid: u32,
-    pub started: u64,
-}
-impl Process {
-    pub fn capture(pid: u32) -> Result<Self> {
-        Ok(Self {
-            pid,
-            started: process_start(pid).context("process start time unavailable")?,
-        })
-    }
-    pub fn alive(&self) -> bool {
-        process_start(self.pid) == Some(self.started) && alive(self.pid)
-    }
-    pub fn stop(&self) {
-        if self.alive() {
-            stop(self.pid);
-        }
-    }
-}
-#[cfg(target_os = "macos")]
-fn process_info(pid: u32) -> Option<libc::proc_bsdinfo> {
-    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-    // SAFETY: `info` provides exactly `size` writable bytes, and the kernel writes at most `size`.
-    let read = unsafe {
-        libc::proc_pidinfo(
-            pid as i32,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            size,
-        )
-    };
-    if read != size {
-        return None;
-    }
-    // SAFETY: the kernel reported writing all `size` bytes, and every bit pattern is valid for
-    // proc_bsdinfo's integer and byte-array fields.
-    Some(unsafe { info.assume_init() })
-}
-#[cfg(target_os = "macos")]
-fn process_start(pid: u32) -> Option<u64> {
-    let info = process_info(pid)?;
-    (info.pbi_status != libc::SZOMB)
-        .then_some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
-}
-#[cfg(target_os = "linux")]
-fn process_start(pid: u32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    if stat.rsplit_once(')')?.1.split_whitespace().next() == Some("Z") {
-        return None;
-    }
-    stat.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
-}
-
-static TERMINATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-extern "C" fn request_termination(_: libc::c_int) {
-    TERMINATING.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn watch_termination() -> Result<()> {
-    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-        // SAFETY: the handler is an `extern "C" fn(c_int)` that only stores to an atomic, which
-        // is async-signal-safe.
-        if unsafe {
-            libc::signal(
-                signal,
-                request_termination as *const () as libc::sighandler_t,
-            )
-        } == libc::SIG_ERR
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
-    }
-    Ok(())
-}
-
-pub fn termination_requested() -> bool {
-    TERMINATING.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-pub fn parent_pid() -> u32 {
-    // SAFETY: getppid takes no arguments, touches no memory we own, and cannot fail.
-    unsafe { libc::getppid() as u32 }
-}
-
-/// The process that owns a foreground sous's hooks. kitchen open runs the sous's Claude as its
-/// child, so for a terminal process running kitchen, that is its child above `parent`.
-pub fn sous_process(parent: u32, terminal: u32) -> Option<u32> {
-    let running = |pid| process_path(pid).map(installed_path);
-    match running(terminal).is_some_and(|p| Some(p) == running(std::process::id())) {
-        true => child_toward(parent, terminal),
-        false => Some(terminal),
-    }
-}
-/// Where a running executable was installed. Once kitchen update renames a new build over it,
-/// Linux names the old one `PATH (deleted)`; macOS keeps naming it PATH.
-fn installed_path(path: PathBuf) -> PathBuf {
-    use std::os::unix::ffi::OsStrExt;
-    let bytes = path.as_os_str().as_bytes();
-    match bytes.strip_suffix(b" (deleted)") {
-        Some(installed) => PathBuf::from(std::ffi::OsStr::from_bytes(installed)),
-        None => path,
-    }
-}
-// A nested agent shares the launch environment but is the closest matching executable.
-pub fn owned_hook(mut parent: u32, owner: u32) -> bool {
-    let Some(executable) = process_path(owner) else {
-        return false;
-    };
-    while parent > 1 {
-        if process_path(parent).as_ref() == Some(&executable) {
-            return parent == owner;
-        }
-        let Some(next) = process_parent(parent) else {
-            return false;
-        };
-        if next == parent {
-            return false;
-        }
-        parent = next;
-    }
-    false
-}
-/// The ancestor of `pid`, or `pid` itself, whose parent is `ancestor`.
-fn child_toward(mut pid: u32, ancestor: u32) -> Option<u32> {
-    while pid > 1 {
-        let next = process_parent(pid)?;
-        if next == ancestor {
-            return Some(pid);
-        }
-        if next == pid {
-            return None;
-        }
-        pid = next;
-    }
-    None
-}
-#[cfg(target_os = "macos")]
-fn process_path(pid: u32) -> Option<PathBuf> {
-    let mut bytes = vec![0u8; 4096];
-    // SAFETY: the pointer and length describe `bytes`, which outlives the call; the kernel writes
-    // at most that many bytes.
-    let n =
-        unsafe { libc::proc_pidpath(pid as i32, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
-    if n <= 0 {
-        return None;
-    }
-    bytes.truncate(bytes.iter().position(|b| *b == 0).unwrap_or(n as usize));
-    use std::os::unix::ffi::OsStringExt;
-    Some(std::ffi::OsString::from_vec(bytes).into())
-}
-#[cfg(target_os = "macos")]
-pub fn process_parent(pid: u32) -> Option<u32> {
-    Some(process_info(pid)?.pbi_ppid)
-}
-#[cfg(target_os = "linux")]
-fn process_path(pid: u32) -> Option<PathBuf> {
-    fs::read_link(format!("/proc/{pid}/exe")).ok()
-}
-#[cfg(target_os = "linux")]
-pub fn process_parent(pid: u32) -> Option<u32> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()
-}
-
-pub type CodexSocket = tungstenite::WebSocket<UnixStream>;
-pub fn codex_socket(path: &Path) -> Result<CodexSocket> {
-    crate::runtime::validate(path)?;
-    let stream = UnixStream::connect(path)
-        .context("Codex control socket unavailable; check codex app-server daemon start")?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let (socket, _) =
-        tungstenite::client("ws://localhost/", stream).map_err(|error| match error {
-            tungstenite::HandshakeError::Failure(error) => anyhow::Error::new(error),
-            error => anyhow::Error::new(error),
-        })?;
-    Ok(socket)
 }
