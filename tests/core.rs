@@ -1949,7 +1949,11 @@ fn recover_from_wrong_session_cutover(retry: &[&str]) {
         assert_eq!(answer["code"], "resumed", "{answer}");
         let held = k.call(&["status", "--full"]);
         assert_eq!(agent(&held, "sous")["session"], session);
-        assert_eq!(agent(&held, "sous")["transcript"], lead["transcript"]);
+        assert_eq!(
+            fs::read_to_string(lead["transcript"].as_str().unwrap()).unwrap(),
+            original
+        );
+        assert!(rejected.is_dir(), "the rejected copy must stay untouched");
         assert!(agent(&held, "sous")["account"].is_null());
         assert!(agent(&held, "sous")["cutover"].is_null());
         assert_eq!(times_given(&k, "WORK_AFTER_RECOVERY"), 0);
