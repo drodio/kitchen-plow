@@ -41,6 +41,7 @@ cook, sends the ticket and reads the report.
 | `kitchen attach` | Shows every cook, and lets you switch between them. Press Ctrl-b, then d, to leave. |
 | `kitchen suspend` | Stops the kitchen and saves every conversation and queued ticket. `kitchen open --resume` brings it back. |
 | `kitchen resume-only` | For programs: brings a stopped kitchen's agents back with their own conversations, or changes nothing. See [Bringing agents back from a program](#bringing-agents-back-from-a-program). |
+| `kitchen recover-change [--check]` | Safely undo an unfinished lead model/account change, or read its supervisor's recovery capability. See [Recovering an interrupted lead change](#recovering-an-interrupted-lead-change). |
 | `kitchen start-over` | Starts the sous of a stopped kitchen on a new conversation, when you want one or the old one is lost. See [Starting over](#starting-over). |
 | `kitchen hold ID` | Hands out no more work, while agents keep running and new tickets queue. The answer names the tickets that had already gone out. See [Holding deliveries](#holding-deliveries). |
 | `kitchen lift-hold ID` | Removes that hold. |
@@ -175,7 +176,8 @@ after a later `kitchen open`. Runs and tickets for a cook that is still coming b
 
 Only when `kitchen ls` advertises `recover-change`, `kitchen recover-change` rolls back an unfinished
 lead model/account change and resumes the original saved conversation on its original account and model.
-It refuses while the previous process is alive, or if that account, binding or conversation cannot be verified.
+A ready original lead that has not been stopped is kept in place. An exiting or rejected replacement must be gone
+before another process starts. It refuses if the original account, binding or conversation cannot be verified.
 It never falls back to a new conversation or a different account. A failed start leaves the saved change and queue
 untouched. Like `resume-only`, it commits only after the same session checks in, returns `resumed` with an
 `attempt`, and holds waiting work until `kitchen start-delivery ATTEMPT`. Asking again after a lost answer is safe.
