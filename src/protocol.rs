@@ -406,7 +406,7 @@ mod tests {
     #[test]
     fn recover_change_uses_the_shared_wire_contract() {
         let fixture: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/recover-change.json")).unwrap();
+            serde_json::from_str(include_str!("../tests/contracts/recover-change.json")).unwrap();
         assert_eq!(
             decode_request(&fixture["request"].to_string(), KITCHEN).unwrap(),
             Request::RecoverChange

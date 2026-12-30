@@ -1772,7 +1772,7 @@ fn recover_change_restores_the_original_model_and_holds_work_until_release() {
     assert_eq!(lead_model_flag(&k, &recovered).as_deref(), Some("default"));
     assert_eq!(times_given(&k, "WORK_AFTER_RECOVERY"), 0);
     assert_eq!(
-        ticket(&recovered, "WORK_AFTER_RECOVERY")["status"],
+        ticket(&recovered, queued.as_str().unwrap())["status"],
         "queued"
     );
     assert_eq!(recovered["delivery"]["awaiting_release"], answer["attempt"]);

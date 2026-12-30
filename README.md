@@ -181,7 +181,7 @@ untouched. Like `resume-only`, it commits only after the same session checks in,
 `attempt`, and holds waiting work until `kitchen start-delivery ATTEMPT`. Asking again after a lost answer is safe.
 
 Programs that change a lead's model or account must require this operation before asking for the change.
-Its request and response examples are in `tests/fixtures/recover-change.json`.
+Its request and response examples are in `tests/contracts/recover-change.json`.
 
 ### Starting over
 
