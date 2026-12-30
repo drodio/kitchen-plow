@@ -3892,6 +3892,7 @@ fn lead_starting_elsewhere() -> (TestHome, Supervisor) {
     s.host = Box::new(CountingHost(Default::default(), false));
     a.cutover = Some(LeadCutover {
         account: Some("work".into()),
+        original_transcript: None,
         model: None,
         changes_model: false,
         phase: CutoverPhase::AwaitingSession,

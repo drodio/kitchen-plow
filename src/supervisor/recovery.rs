@@ -41,6 +41,9 @@ pub(super) struct Attempt {
     /// open the saved one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     starts_over: bool,
+    /// The attempt rolls back a lead change, never its conversation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    undo_change: bool,
     /// It is being stopped, so it is never saved.
     ending: bool,
     /// When this supervisor last looked whether it runs.
@@ -88,8 +91,9 @@ fn unfinished(a: &Agent) -> anyhow::Error {
         &a.name,
         a.cutover.as_ref().map_or("account", |c| c.changes()),
     );
-    let text =
-        format!("{name}'s change of {what} wasn't finished. kitchen open --resume finishes it.");
+    let text = format!(
+        "{name}'s change of {what} wasn't finished. kitchen recover-change restores its previous account and model."
+    );
     refuse("binding_unknown", text)
 }
 fn still_runs() -> anyhow::Error {
@@ -106,6 +110,32 @@ fn unchanged(a: &Agent) -> Agent {
     }
     (a.cutover, a.moving, a.carry) = (None, false, false);
     a
+}
+/// The original path is journaled before a move can copy it. An older failed move
+/// without that record is ambiguous: keep it rather than infer a path in an account.
+fn original_lead(a: &Agent) -> Result<Agent> {
+    let mut old = unchanged(a);
+    if let Some(path) = a
+        .cutover
+        .as_ref()
+        .and_then(|p| p.original_transcript.as_ref())
+    {
+        old.transcript = Some(path.clone());
+    } else {
+        let changed_account = a.cutover.as_ref().is_some_and(|p| p.account != a.account);
+        let untouched = a.cutover.as_ref().is_some_and(|p| {
+            matches!(p.phase, CutoverPhase::Requested | CutoverPhase::Stopping)
+                && !p.failed_replacement
+                && a.ready
+        });
+        if a.moving || a.carry || changed_account && !untouched {
+            return Err(refuse(
+                "binding_unknown",
+                "The original transcript path was not recorded before this account change. The saved conversation and waiting work were kept.",
+            ));
+        }
+    }
+    Ok(old)
 }
 /// The answer to a caller whose resume failed with `e`.
 fn refusal(e: &anyhow::Error) -> Value {
@@ -259,16 +289,19 @@ impl Supervisor {
     fn starting_over(&self) -> bool {
         self.opening.as_ref().is_some_and(|o| o.starts_over)
     }
+    fn undoing_change(&self) -> bool {
+        self.opening.as_ref().is_some_and(|o| o.undo_change)
+    }
     /// Brings the agents back, with `starts_over` the sous on a new conversation. A `starting`
     /// answer that began it is replaced by how it ended.
-    pub(super) fn recover(&mut self, starts_over: bool) -> Result<Value> {
+    pub(super) fn recover(&mut self, starts_over: bool, undo_change: bool) -> Result<Value> {
         match &self.opening {
             Some(opening) if !opening.resumes => {
                 let text = "Another kitchen open is starting this kitchen's sous.";
                 return Ok(coded("busy", text));
             }
             Some(opening) if self.resume_begun() => {
-                if opening.starts_over == starts_over {
+                if opening.starts_over == starts_over && opening.undo_change == undo_change {
                     return Ok(self.resuming());
                 }
                 let text = "This kitchen's sous is starting already, for another command.";
@@ -276,7 +309,13 @@ impl Supervisor {
             }
             Some(_) => {}
             None => {
-                if let Some(answer) = self.lead_up(starts_over)? {
+                let pending_change = undo_change
+                    && self
+                        .state
+                        .agents
+                        .get("sous")
+                        .is_some_and(|a| a.cutover.is_some());
+                if !pending_change && let Some(answer) = self.lead_up(starts_over)? {
                     return Ok(answer);
                 }
                 self.drop_attempt()?;
@@ -285,6 +324,7 @@ impl Supervisor {
         }
         if let Some(opening) = &mut self.opening {
             opening.starts_over = starts_over;
+            opening.undo_change = undo_change;
         }
         match self.begin_resume() {
             Ok(()) => Ok(self.resuming()),
@@ -398,7 +438,21 @@ impl Supervisor {
             return Ok(());
         }
         let survives = lead.handle.alive(&mut *self.host);
-        if survives && self.restart_waits(&lead) {
+        let keeping_original = survives
+            && self.undoing_change()
+            && lead.cutover.as_ref().is_some_and(|p| {
+                p.phase == CutoverPhase::Requested && !p.failed_replacement && lead.ready
+            });
+        if survives && self.undoing_change() && lead.cutover.is_some() && !keeping_original {
+            return Err(refuse(
+                "still_exiting",
+                "The previous lead process has not exited; nothing was changed.",
+            ));
+        }
+        if keeping_original {
+            self.can_start(&lead)?;
+        }
+        if survives && self.restart_waits(&lead) && !keeping_original {
             return Err(unfinished(&lead));
         }
         if survives && self.starting_over() {
@@ -455,9 +509,20 @@ impl Supervisor {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+    /// A recoverable mutation must verify the source it could roll back to first.
+    pub(super) fn can_change_safely(&self) -> Result<()> {
+        let lead = self
+            .state
+            .agents
+            .get("sous")
+            .context("the sous is not running")?;
+        self.can_start(&original_lead(lead)?)
+    }
+
     /// Whether Claude agent `a` can start on the login it had, and on its conversation unless it
     /// starts over.
     fn can_start(&self, a: &Agent) -> Result<()> {
+        let a = &self.as_started(a)?;
         folder(a)?;
         if !self.starting_over() {
             conversation(a)?;
@@ -466,18 +531,20 @@ impl Supervisor {
         self.same_login(a)
     }
     /// `a` as this recovery starts it. Starting over drops an unfinished change of its login.
-    fn as_started(&self, a: &Agent) -> Agent {
-        if self.starting_over() {
-            unchanged(a)
+    fn as_started(&self, a: &Agent) -> Result<Agent> {
+        if self.undoing_change() && a.name == "sous" {
+            original_lead(a)
+        } else if self.starting_over() {
+            Ok(unchanged(a))
         } else {
-            a.clone()
+            Ok(a.clone())
         }
     }
     /// Checks the login `a` starts on. One that starts over needs no proof of whose conversation it
     /// opens, so it starts wherever kitchen open --resume would.
     fn same_login(&self, a: &Agent) -> Result<()> {
         let starts_over = self.starting_over();
-        let a = &self.as_started(a);
+        let a = &self.as_started(a)?;
         let unknown = |text: String| refuse("binding_unknown", text);
         let name = &a.name;
         if moved(a) || a.cutover.is_some() {
@@ -524,6 +591,7 @@ impl Supervisor {
             process: None,
             permissions,
             starts_over: self.starting_over(),
+            undo_change: self.undoing_change() && old.name == "sous",
             ending: false,
             looked: None,
         };
@@ -534,7 +602,11 @@ impl Supervisor {
     }
     /// Starts Claude agent `old` as an attempt.
     fn start_attempt(&mut self, old: &Agent) -> Result<()> {
-        let mut a = self.as_started(old);
+        let mut a = self.as_started(old)?;
+        if self.undoing_change() && a.name == "sous" && a.model.is_none() {
+            // Resume must not inherit a model the failed replacement selected.
+            a.model = Some("default".into());
+        }
         a.execution = uuid::Uuid::new_v4().to_string();
         a.permissions = settings::for_kitchen(&self.home)?.permissions;
         if a.role != "sous" {
@@ -571,6 +643,7 @@ impl Supervisor {
             }
             // A copy of the conversation is kept as one when the attempt is saved.
             let copied = !attempt.starts_over
+                && !attempt.undo_change
                 && event["payload"]["source"] == "fork"
                 && event["payload"]["transcript_path"].is_string();
             if event["payload"]["session_id"].as_str() != session && !copied {
@@ -671,16 +744,35 @@ impl Supervisor {
             // Someone may have signed in as somebody else since it started.
             self.same_login(&self.state.agents["sous"])?;
         }
+        if self.attempt.is_none() && self.undoing_change() {
+            self.can_start(&self.state.agents["sous"])?;
+        }
         let opening = self.opening.as_mut().context("no resume in progress")?;
         opening.committing = true;
-        if opening.fresh {
+        let fresh = opening.fresh;
+        // Old replacement events must not finish the rejected change while committing
+        // recovery. Its original binding is restored before the first event drain.
+        let restored = self
+            .attempt
+            .clone()
+            .filter(|a| a.undo_change)
+            .map(|a| self.replace_with(&a))
+            .transpose()?;
+        if self.attempt.is_none() && self.undoing_change() {
+            let lead = original_lead(&self.state.agents["sous"])?;
+            self.state.agents.insert("sous".into(), lead);
+        }
+        if fresh {
             self.start_up()?;
         } else {
             self.drain_events()?;
         }
         let (code, id, old) = match self.attempt.take() {
             Some(attempt) => {
-                let old = self.replace_with(&attempt);
+                let old = match restored {
+                    Some(old) => old,
+                    None => self.replace_with(&attempt)?,
+                };
                 if attempt.starts_over {
                     // Written before the save, so that none can lose the old one's only record.
                     self.archive_agent(&old)?;
@@ -740,7 +832,7 @@ impl Supervisor {
     }
     /// Puts the attempt's process in place of the saved agent, whose turn has ended, and returns
     /// the agent as it was.
-    fn replace_with(&mut self, attempt: &Attempt) -> Agent {
+    fn replace_with(&mut self, attempt: &Attempt) -> Result<Agent> {
         let name = &attempt.agent;
         self.settle(name, "agent restarted; the interrupted turn was not resent");
         let a = self.state.agents.get_mut(name).unwrap();
@@ -752,6 +844,9 @@ impl Supervisor {
         (a.ready, a.busy, a.blocked, a.restarting) = (false, false, None, false);
         a.copy = None;
         (a.prompt, a.ticket_prompt, a.active, a.released) = (None, None, None, None);
+        if attempt.undo_change {
+            *a = original_lead(a)?;
+        }
         if attempt.starts_over {
             *a = unchanged(a);
             a.session = Some(attempt.execution.clone());
@@ -762,7 +857,7 @@ impl Supervisor {
             let unread = (self.state.reports.iter_mut()).filter(|r| !r.acknowledged);
             unread.for_each(|r| r.sent_to = None);
         }
-        old
+        Ok(old)
     }
 
     /// Deals with an attempt an earlier supervisor was cut off in. With `go_on`, a sous still
@@ -779,6 +874,7 @@ impl Supervisor {
         if go_on
             && attempt.agent == "sous"
             && attempt.starts_over == self.starting_over()
+            && attempt.undo_change == self.undoing_change()
             && !attempt.ending
             && attempt.handle.alive(&mut *self.host)
         {
@@ -930,7 +1026,7 @@ impl Supervisor {
     }
     fn commit_cook(&mut self) -> Result<()> {
         let attempt = self.attempt.clone().context("no attempt in progress")?;
-        let old = self.replace_with(&attempt);
+        let old = self.replace_with(&attempt)?;
         self.save()?;
         reached(&self.home, &attempt.agent, "saved");
         self.end_attempt()?;

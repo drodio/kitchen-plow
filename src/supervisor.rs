@@ -1152,6 +1152,10 @@ impl Supervisor {
         (told["from"], told["to"]) = (json!(from), json!(to));
         let interrupted = failed.is_some_and(|p| p.interrupted);
         let failed_replacement = failed.is_some_and(|p| p.failed_replacement);
+        let original_transcript = match &a.cutover {
+            Some(plan) => plan.original_transcript.clone(),
+            None => a.transcript.clone(),
+        };
         let previous = self
             .state
             .agents
@@ -1160,6 +1164,7 @@ impl Supervisor {
             .cutover
             .replace(LeadCutover {
                 account,
+                original_transcript,
                 changes_model: model.is_some(),
                 model,
                 phase: CutoverPhase::Requested,
@@ -1272,9 +1277,9 @@ impl Supervisor {
         plan.phase = CutoverPhase::Failed;
         lead.copy = None;
         reason.push_str(if plan.changes_model {
-            " After the old process exits, run kitchen open --resume to restore the previous model, or kitchen lead-model MODEL to choose another."
+            " After the old process exits, run kitchen recover-change to restore the previous model, or kitchen lead-model MODEL to choose another."
         } else {
-            " After the old process exits, run kitchen open --resume to restore the previous login. Run kitchen move --cutover --account NAME -- sous to choose a named login, or kitchen move --cutover -- sous to use your own login."
+            " After the old process exits, run kitchen recover-change to restore the previous login. Run kitchen move --cutover --account NAME -- sous to choose a named login, or kitchen move --cutover -- sous to use your own login."
         });
         lead.blocked = None;
         lead.ready = false;
@@ -2168,13 +2173,21 @@ impl Supervisor {
                 Ok(json!({"pressed":input}))
             }
             Request::Move { name, account } => self.move_agent(name, account.clone()),
-            Request::LeadModel { model } => self
-                .change_lead_model(model)
-                .context("lead model change refused"),
+            Request::LeadModel { model } | Request::RecoverableLeadModel { model } => {
+                if matches!(request, Request::RecoverableLeadModel { .. }) {
+                    self.can_change_safely()?;
+                }
+                self.change_lead_model(model)
+                    .context("lead model change refused")
+            }
             Request::ConfirmAccount { name } => self.confirm_account(name),
-            Request::Cutover { name, account } => self
-                .cutover_lead(name, account.clone())
-                .context("lead cutover refused"),
+            Request::Cutover { name, account } | Request::RecoverableCutover { name, account } => {
+                if matches!(request, Request::RecoverableCutover { .. }) {
+                    self.can_change_safely()?;
+                }
+                self.cutover_lead(name, account.clone())
+                    .context("lead cutover refused")
+            }
             Request::ClockOut { name } | Request::ClockOutIdle { name } => {
                 if name == "sous" {
                     bail!("use close to stop the sous");
@@ -2208,8 +2221,16 @@ impl Supervisor {
             }
             Request::Hold { id } => hold::add(&self.home, id, Some(&self.state)),
             Request::LiftHold { id } => hold::lift(&self.home, id),
-            Request::ResumeOnly => self.recover(false),
-            Request::StartOver => self.recover(true),
+            Request::ResumeOnly => self.recover(false, false),
+            Request::RecoverChange => self.recover(false, true),
+            Request::CheckChangeRecovery => {
+                self.can_change_safely()?;
+                Ok(recovery::coded(
+                    "supported",
+                    "This supervisor can recover this lead's change.",
+                ))
+            }
+            Request::StartOver => self.recover(true, false),
             Request::StartDelivery { attempt } => {
                 let answer = hold::release(&self.home, &mut self.state, attempt)?;
                 self.save()?;

@@ -101,6 +101,13 @@ enum Action {
     ///
     /// Never starts a new conversation. The answer's `code` says how it went. Work waits until `kitchen start-delivery` names the answer's `attempt`.
     ResumeOnly,
+    /// Undo an interrupted model/account change and resume the original conversation.
+    /// Work stays held until start-delivery names the committed attempt.
+    RecoverChange {
+        /// Ask the running supervisor whether it supports recovery; starts and changes nothing.
+        #[arg(long)]
+        check: bool,
+    },
     /// Start the sous of a stopped kitchen on a new conversation, for a person who asked for one.
     ///
     /// The old conversation can't be gone back to afterwards; its record is kept in archive.jsonl. Notes, cooks and waiting tickets stay. If the new sous doesn't start, nothing changes. Programs and agents never run this on their own. The answer is like that of `kitchen resume-only`.
@@ -149,12 +156,18 @@ enum Action {
         /// Resume the sous on the new account now, interrupting any active turn.
         #[arg(long)]
         cutover: bool,
+        /// Require a supervisor with transactional change recovery.
+        #[arg(long, requires = "cutover")]
+        recoverable: bool,
     },
     /// Restart the sous on MODEL now, interrupting any active turn and keeping its conversation,
     /// account, waiting tickets and unread reports.
     LeadModel {
         /// A model Claude Code takes, such as opus; default is its own default.
         model: String,
+        /// Require a supervisor with transactional change recovery.
+        #[arg(long)]
+        recoverable: bool,
     },
     /// Save the Claude login an agent's account is signed in to now as the agent's own. Kitchen
     /// then refuses to start it on any other login.
@@ -532,6 +545,15 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
     if matches!(cli.command, Action::Config) {
         return output(&serde_json::to_value(settings::for_kitchen(&home)?)?);
     }
+    if let Action::RecoverChange { check } = &cli.command {
+        if *check {
+            let answer =
+                platform::answer(&home, &Request::CheckChangeRecovery, Duration::from_secs(5))
+                    .context("the supervisor is not available to confirm safe change recovery")??;
+            return output(&answer);
+        }
+        return output(&recover(&home, &Request::RecoverChange)?);
+    }
     if matches!(cli.command, Action::ResumeOnly) {
         return output(&recover(&home, &Request::ResumeOnly)?);
     }
@@ -666,14 +688,23 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             name,
             account,
             cutover,
+            recoverable,
         } => {
-            if cutover {
+            if recoverable {
+                Request::RecoverableCutover { name, account }
+            } else if cutover {
                 Request::Cutover { name, account }
             } else {
                 Request::Move { name, account }
             }
         }
-        Action::LeadModel { model } => Request::LeadModel { model },
+        Action::LeadModel { model, recoverable } => {
+            if recoverable {
+                Request::RecoverableLeadModel { model }
+            } else {
+                Request::LeadModel { model }
+            }
+        }
         Action::ConfirmAccount { name } => Request::ConfirmAccount { name },
         Action::Ticket {
             name,
@@ -786,6 +817,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
         | Action::Roles { .. }
         | Action::Ls
         | Action::ResumeOnly
+        | Action::RecoverChange { .. }
         | Action::StartOver
         | Action::Update { .. }
         | Action::Config => {

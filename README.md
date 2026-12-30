@@ -41,6 +41,7 @@ cook, sends the ticket and reads the report.
 | `kitchen attach` | Shows every cook, and lets you switch between them. Press Ctrl-b, then d, to leave. |
 | `kitchen suspend` | Stops the kitchen and saves every conversation and queued ticket. `kitchen open --resume` brings it back. |
 | `kitchen resume-only` | For programs: brings a stopped kitchen's agents back with their own conversations, or changes nothing. See [Bringing agents back from a program](#bringing-agents-back-from-a-program). |
+| `kitchen recover-change [--check]` | Safely undo an unfinished lead model/account change, or read its supervisor's recovery capability. See [Recovering an interrupted lead change](#recovering-an-interrupted-lead-change). |
 | `kitchen start-over` | Starts the sous of a stopped kitchen on a new conversation, when you want one or the old one is lost. See [Starting over](#starting-over). |
 | `kitchen hold ID` | Hands out no more work, while agents keep running and new tickets queue. The answer names the tickets that had already gone out. See [Holding deliveries](#holding-deliveries). |
 | `kitchen lift-hold ID` | Removes that hold. |
@@ -170,6 +171,27 @@ after a later `kitchen open`. Runs and tickets for a cook that is still coming b
   start stops it first too, so there are never two.
 - The supervisor it starts gets only a few of your shell's variables, such as `PATH` and `HOME`. Each agent's login comes from
   the saved kitchen.
+
+### Recovering an interrupted lead change
+
+Only when `kitchen ls` advertises `recover-change`, `kitchen recover-change` rolls back an unfinished
+lead model/account change and resumes the original saved conversation on its original account and model.
+A ready original lead that has not been stopped is kept in place. An exiting or rejected replacement must be gone
+before another process starts. It refuses if the original account, binding or conversation cannot be verified.
+It never falls back to a new conversation or a different account. The exact original transcript path is saved before a change can copy it.
+An older failed account change without that record is kept and refused as `binding_unknown`; no account-folder
+path is guessed. A failed start leaves the saved change and queue
+untouched. Like `resume-only`, it commits only after the same session checks in, returns `resumed` with an
+`attempt`, and holds waiting work until `kitchen start-delivery ATTEMPT`. Asking again after a lost answer is safe.
+
+Programs that change a lead's model or account must require this operation and a successful read-only
+`kitchen recover-change --check` from the running supervisor before asking for the change. The check never starts
+a supervisor; a newer client attached to an older supervisor cannot grant this permission.
+Use `lead-model --recoverable MODEL` and `move --cutover --recoverable --account NAME -- sous` for
+those changes: they send distinct requests, so an old supervisor refuses rather than ignoring a new field,
+even if it replaced the checked supervisor before the mutation.
+
+Its request and response examples are in `tests/contracts/recover-change.json`.
 
 ### Starting over
 
