@@ -2473,7 +2473,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     assert_eq!(k.call(&["status"])["version"], 8);
     let state_path = k.instance().join("state.json");
     let state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(state["version"], 16);
+    assert_eq!(state["version"], 17);
     let send = |line: &str| {
         let mut stream =
             UnixStream::connect(runtime::socket_path(&k.instance(), "control.sock").unwrap())
@@ -9037,8 +9037,8 @@ fn ls_tells_a_crashed_kitchen_from_a_suspended_one() {
         version.trim(),
         format!("kitchen {}", supervisor["build"].as_str().unwrap())
     );
-    assert_eq!(supervisor["formats"], json!({"request": 8, "state": 16}));
-    assert_eq!(running["state_format"], 16);
+    assert_eq!(supervisor["formats"], json!({"request": 8, "state": 17}));
+    assert_eq!(running["state_format"], 17);
 
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     wait_for_exit(pid);
@@ -9131,7 +9131,7 @@ fn ls_lists_this_builds_formats_and_commands_even_without_a_kitchen() {
     let k = Kitchen::new();
     let listed = k.call(&["ls"]);
     assert_eq!(listed["kitchens"], json!([]));
-    assert_eq!(listed["formats"], json!({"request": 8, "state": 16}));
+    assert_eq!(listed["formats"], json!({"request": 8, "state": 17}));
     let operations = listed["operations"].as_array().unwrap();
     for name in [
         "open",
@@ -9409,7 +9409,7 @@ fn older_state_resumes_its_claude_accounts_and_codex_cooks(version: u64) {
     assert!(agent(&resumed, "coder")["account"].is_null());
     assert_eq!(resumed["lifecycle"], json!([]));
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved["version"], 16);
+    assert_eq!(saved["version"], 17);
 }
 
 #[test]
@@ -9462,7 +9462,7 @@ fn release_state_from_version_1_resumes_its_agents_as_auto() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 16);
+    assert_eq!(saved["version"], 17);
 }
 
 fn wait_for_exit(pid: i64) {
@@ -9617,7 +9617,7 @@ fn release_state_from_version_2_resumes_its_agents() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 16);
+    assert_eq!(saved["version"], 17);
 }
 
 #[test]
@@ -11436,7 +11436,7 @@ fn state_from_version_12_sends_only_the_ticket_that_never_went_out() {
         [0, 0, 1]
     );
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved["version"], 16);
+    assert_eq!(saved["version"], 17);
 }
 
 /// What the agent's delivery mod was handed, over its whole life.

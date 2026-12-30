@@ -43,7 +43,9 @@ pub const VERSION: u64 = 8;
 /// would drop it and leave the lead running on a model that its state doesn't name.
 /// Version 16 saves the copy of its conversation that an agent went on in; a
 /// version 15 binary would drop it and ignore everything the agent does there.
-pub const STATE_VERSION: u64 = 16;
+/// Version 17 saves the lead's original transcript for change recovery; a version 16 binary
+/// would drop it on save and leave a failed account change without a rollback path.
+pub const STATE_VERSION: u64 = 17;
 /// The newest request and state formats a build reads, which are also the ones it writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Formats {
@@ -718,6 +720,36 @@ mod tests {
             let reloaded = read_state(saved.clone(), "state file").unwrap();
             assert_eq!(stamp_state(&reloaded).unwrap(), saved);
         }
+    }
+
+    #[test]
+    fn state_with_a_recovery_transcript_refuses_a_version_16_reader() {
+        let mut input: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v10/state.json"
+        )))
+        .unwrap();
+        input["version"] = json!(16);
+        let mut state = read_state(input, "state file").unwrap();
+        let cutover = state
+            .agents
+            .get_mut("sous")
+            .unwrap()
+            .cutover
+            .as_mut()
+            .unwrap();
+        assert!(cutover.original_transcript.is_none());
+        cutover.original_transcript = Some("/fixture/original.jsonl".into());
+        let saved = stamp_state(&state).unwrap();
+        assert_eq!(
+            saved["agents"]["sous"]["cutover"]["original_transcript"],
+            "/fixture/original.jsonl"
+        );
+        let error = read_up_to::<crate::state::State>(saved, "state file", 16)
+            .map(drop)
+            .unwrap_err();
+        assert!(format!("{error:#}").starts_with("UNSUPPORTED:"));
+        assert!(format!("{error:#}").contains("reads up to version 16"));
     }
 
     #[test]
