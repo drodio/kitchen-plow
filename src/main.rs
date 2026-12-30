@@ -103,7 +103,11 @@ enum Action {
     ResumeOnly,
     /// Undo an interrupted model/account change and resume the original conversation.
     /// Work stays held until start-delivery names the committed attempt.
-    RecoverChange,
+    RecoverChange {
+        /// Ask the running supervisor whether it supports recovery; starts and changes nothing.
+        #[arg(long)]
+        check: bool,
+    },
     /// Start the sous of a stopped kitchen on a new conversation, for a person who asked for one.
     ///
     /// The old conversation can't be gone back to afterwards; its record is kept in archive.jsonl. Notes, cooks and waiting tickets stay. If the new sous doesn't start, nothing changes. Programs and agents never run this on their own. The answer is like that of `kitchen resume-only`.
@@ -535,7 +539,13 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
     if matches!(cli.command, Action::Config) {
         return output(&serde_json::to_value(settings::for_kitchen(&home)?)?);
     }
-    if matches!(cli.command, Action::RecoverChange) {
+    if let Action::RecoverChange { check } = &cli.command {
+        if *check {
+            let answer =
+                platform::answer(&home, &Request::CheckChangeRecovery, Duration::from_secs(5))
+                    .context("the supervisor is not available to confirm safe change recovery")??;
+            return output(&answer);
+        }
         return output(&recover(&home, &Request::RecoverChange)?);
     }
     if matches!(cli.command, Action::ResumeOnly) {
@@ -792,7 +802,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
         | Action::Roles { .. }
         | Action::Ls
         | Action::ResumeOnly
-        | Action::RecoverChange
+        | Action::RecoverChange { .. }
         | Action::StartOver
         | Action::Update { .. }
         | Action::Config => {

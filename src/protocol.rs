@@ -95,6 +95,8 @@ pub enum Request {
     ResumeOnly,
     /// Undo an unfinished lead change and resume the saved conversation on its original binding.
     RecoverChange,
+    /// Read-only proof from the running supervisor, not just its client binary.
+    CheckChangeRecovery,
     /// The same, with the sous on a new conversation. Only for a person who asked for that.
     StartOver,
     Hire {
@@ -415,6 +417,10 @@ mod tests {
             stamp(&Request::RecoverChange).unwrap()["op"],
             fixture["operation"]
         );
+        assert_eq!(
+            decode_request(&fixture["probe_request"].to_string(), KITCHEN).unwrap(),
+            Request::CheckChangeRecovery
+        );
     }
 
     #[test]
@@ -505,6 +511,7 @@ mod tests {
             },
             Request::ResumeOnly,
             Request::RecoverChange,
+            Request::CheckChangeRecovery,
             Request::StartOver,
             Request::Withdraw {
                 ticket: "t1".into(),

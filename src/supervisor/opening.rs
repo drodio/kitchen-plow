@@ -119,6 +119,7 @@ pub(super) fn leaves_state_alone(request: &Request) -> bool {
     matches!(
         request,
         Request::Wake
+            | Request::CheckChangeRecovery
             | Request::Status { .. }
             | Request::StatusMetadata
             | Request::StatusChanges { .. }

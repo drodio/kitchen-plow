@@ -1666,6 +1666,33 @@ fn a_report_waiting_when_the_sous_goes_on_in_a_copy_is_told_to_it_once() {
 }
 
 #[test]
+fn recover_change_probe_never_starts_or_changes_a_supervisor() {
+    let k = Kitchen::new();
+    k.open();
+    let saved = fs::read(k.instance().join("state.json")).unwrap();
+    let answer = k.call(&["recover-change", "--check"]);
+    assert_eq!(answer["code"], "supported", "{answer}");
+    assert_eq!(fs::read(k.instance().join("state.json")).unwrap(), saved);
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    let saved = fs::read(k.instance().join("state.json")).unwrap();
+    let out = k
+        .command()
+        .args(["recover-change", "--check"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "a stopped supervisor cannot confirm capability"
+    );
+    assert_eq!(fs::read(k.instance().join("state.json")).unwrap(), saved);
+    assert!(
+        !k.instance().join("control.sock").exists()
+            || !k.command().arg("status").output().unwrap().status.success()
+    );
+}
+
+#[test]
 fn recover_change_keeps_a_ready_original_lead_before_its_change_stopped_it() {
     let k = Kitchen::new();
     k.open();

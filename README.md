@@ -180,7 +180,9 @@ It never falls back to a new conversation or a different account. A failed start
 untouched. Like `resume-only`, it commits only after the same session checks in, returns `resumed` with an
 `attempt`, and holds waiting work until `kitchen start-delivery ATTEMPT`. Asking again after a lost answer is safe.
 
-Programs that change a lead's model or account must require this operation before asking for the change.
+Programs that change a lead's model or account must require this operation and a successful read-only
+`kitchen recover-change --check` from the running supervisor before asking for the change. The check never starts
+a supervisor; a newer client attached to an older supervisor cannot grant this permission.
 Its request and response examples are in `tests/contracts/recover-change.json`.
 
 ### Starting over
