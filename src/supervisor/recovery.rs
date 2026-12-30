@@ -283,20 +283,16 @@ impl Supervisor {
             }
             Some(_) => {}
             None => {
-                if undo_change
+                let pending_change = undo_change
                     && self
                         .state
                         .agents
                         .get("sous")
-                        .is_some_and(|a| a.cutover.is_some() && a.handle.alive(&mut *self.host))
-                {
-                    return Ok(coded(
-                        "still_exiting",
-                        "The previous lead process has not exited; nothing was changed.",
-                    ));
-                }
-                if let Some(answer) = self.lead_up(starts_over)? {
-                    return Ok(answer);
+                        .is_some_and(|a| a.cutover.is_some());
+                if !pending_change {
+                    if let Some(answer) = self.lead_up(starts_over)? {
+                        return Ok(answer);
+                    }
                 }
                 self.drop_attempt()?;
                 self.opening = Some(Opening::for_resume(&self.state, false)?);
@@ -418,13 +414,21 @@ impl Supervisor {
             return Ok(());
         }
         let survives = lead.handle.alive(&mut *self.host);
-        if survives && self.undoing_change() && lead.cutover.is_some() {
+        let keeping_original = survives
+            && self.undoing_change()
+            && lead.cutover.as_ref().is_some_and(|p| {
+                p.phase == CutoverPhase::Requested && !p.failed_replacement && lead.ready
+            });
+        if survives && self.undoing_change() && lead.cutover.is_some() && !keeping_original {
             return Err(refuse(
                 "still_exiting",
                 "The previous lead process has not exited; nothing was changed.",
             ));
         }
-        if survives && self.restart_waits(&lead) {
+        if keeping_original {
+            self.can_start(&lead)?;
+        }
+        if survives && self.restart_waits(&lead) && !keeping_original {
             return Err(unfinished(&lead));
         }
         if survives && self.starting_over() {
@@ -703,6 +707,9 @@ impl Supervisor {
             // Someone may have signed in as somebody else since it started.
             self.same_login(&self.state.agents["sous"])?;
         }
+        if self.attempt.is_none() && self.undoing_change() {
+            self.can_start(&self.state.agents["sous"])?;
+        }
         let opening = self.opening.as_mut().context("no resume in progress")?;
         opening.committing = true;
         let fresh = opening.fresh;
@@ -713,6 +720,10 @@ impl Supervisor {
             .clone()
             .filter(|a| a.undo_change)
             .map(|a| self.replace_with(&a));
+        if self.attempt.is_none() && self.undoing_change() {
+            let lead = unchanged(&self.state.agents["sous"]);
+            self.state.agents.insert("sous".into(), lead);
+        }
         if fresh {
             self.start_up()?;
         } else {

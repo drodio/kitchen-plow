@@ -1666,6 +1666,33 @@ fn a_report_waiting_when_the_sous_goes_on_in_a_copy_is_told_to_it_once() {
 }
 
 #[test]
+fn recover_change_keeps_a_ready_original_lead_before_its_change_stopped_it() {
+    let k = Kitchen::new();
+    k.open();
+    let before = k.call(&["status", "--full"]);
+    kill_hard(before["supervisor_pid"].as_i64().unwrap());
+    let path = k.instance().join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["agents"]["sous"]["cutover"] = json!({
+        "account": "unavailable", "phase": "requested", "interrupted": false
+    });
+    fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let answer = resume_answer(start_recovery(&k, "recover-change", &[]));
+    assert_eq!(answer["code"], "already_running", "{answer}");
+    let back = k.call(&["status", "--full"]);
+    assert_eq!(
+        agent(&back, "sous")["execution"],
+        agent(&before, "sous")["execution"]
+    );
+    assert_eq!(
+        agent(&back, "sous")["session"],
+        agent(&before, "sous")["session"]
+    );
+    assert!(agent(&back, "sous")["cutover"].is_null());
+    assert_eq!(back["delivery"]["awaiting_release"], answer["attempt"]);
+}
+
+#[test]
 fn recover_change_refuses_a_surviving_previous_lead_without_changing_state() {
     let k = Kitchen::new();
     k.open();
