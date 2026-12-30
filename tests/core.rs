@@ -503,7 +503,8 @@ fn hook_ignores_state_from_a_newer_kitchen() {
         (14, true),
         (15, true),
         (16, true),
-        (17, false),
+        (17, true),
+        (18, false),
         (0, false),
     ] {
         let home = k.home.path().join(format!("kitchens/v{version}"));
@@ -2555,7 +2556,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     let saved = fs::read(&state_path).unwrap();
     close_keeping_record(&k);
     let mut state: Value = serde_json::from_slice(&saved).unwrap();
-    state["version"] = json!(17);
+    state["version"] = json!(18);
     state["supervisor"]["build"] = json!("9.1.0 (77)");
     let newer = serde_json::to_vec(&state).unwrap();
     fs::write(&state_path, &newer).unwrap();
@@ -2566,7 +2567,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
         for part in [
             "the kitchen was not opened or changed",
             "UNSUPPORTED: state file",
-            "uses kitchen format version 17",
+            "uses kitchen format version 18",
             "kitchen 9.1.0 (77)",
             "kitchen 0.1.0 (local)",
         ] {
