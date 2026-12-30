@@ -1,0 +1,30 @@
+name: Recover change red-green probe
+on:
+  push:
+    branches: [researcher/ow5s8-producer-b47c236e]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: Real failed model and account changes cannot recover without the fix
+        shell: bash
+        run: |
+          git restore --source=6be74234aef857cf7c001b84f673583140a7e65d -- src/main.rs src/protocol.rs src/supervisor.rs src/supervisor/opening.rs src/supervisor/recovery.rs
+          set +e
+          cargo test --locked --features test-host --test core -- --exact recover_change_restores_the_original_account_and_holds_work_until_release recover_change_restores_the_original_model_and_holds_work_until_release --nocapture > red.log 2>&1
+          result=$?
+          set -e
+          cat red.log
+          test "$result" -ne 0
+          grep -F "unrecognized subcommand 'recover-change'" red.log
+          git restore --source="$GITHUB_SHA" -- src/main.rs src/protocol.rs src/supervisor.rs src/supervisor/opening.rs src/supervisor/recovery.rs
+      - name: Recovery and interruption regressions with the fix
+        run: cargo test --locked --features test-host --test core recover_change_ -- --nocapture

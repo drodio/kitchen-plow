@@ -1666,6 +1666,60 @@ fn a_report_waiting_when_the_sous_goes_on_in_a_copy_is_told_to_it_once() {
 }
 
 #[test]
+fn recover_change_refuses_a_surviving_previous_lead_without_changing_state() {
+    let k = Kitchen::new();
+    k.open();
+    let before = k.call(&["status", "--full"]);
+    let pid = hosted(agent(&before, "sous"));
+    kill_hard(before["supervisor_pid"].as_i64().unwrap());
+    let path = k.instance().join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["agents"]["sous"]["cutover"] = json!({
+        "account": "work", "phase": "failed", "interrupted": false
+    });
+    let saved = serde_json::to_vec(&state).unwrap();
+    fs::write(&path, &saved).unwrap();
+    let answer = resume_answer(start_recovery(&k, "recover-change", &[]));
+    assert_eq!(answer["code"], "still_exiting", "{answer}");
+    assert_eq!(
+        unsafe { libc::kill(pid as i32, 0) },
+        0,
+        "the old lead stayed alive"
+    );
+    assert_eq!(fs::read(&path).unwrap(), saved);
+}
+
+#[test]
+fn recover_change_survives_a_cutoff_without_replacing_its_conversation() {
+    for phase in ["stopping", "failed"] {
+        for point in ["written", "recorded", "saving", "saved"] {
+            let mut c = Crashed::new();
+            let path = c.k.instance().join("state.json");
+            let mut saved: Value = serde_json::from_slice(&c.state).unwrap();
+            saved["agents"]["sous"]["cutover"] = json!({
+                "account": "unavailable", "model": "opus", "changes_model": true,
+                "phase": phase, "interrupted": false
+            });
+            c.state = serde_json::to_vec(&saved).unwrap();
+            fs::write(&path, &c.state).unwrap();
+            c.cut_off_in("recover-change", &format!("sous {point}"));
+            let answer = resume_answer(start_recovery(&c.k, "recover-change", &[]));
+            assert!(
+                ["resumed", "already_running"].contains(&answer["code"].as_str().unwrap()),
+                "{phase} {point}: {answer}"
+            );
+            let back = c.assert_back(point);
+            let sous = agent(&back, "sous");
+            assert!(sous["cutover"].is_null(), "{phase} {point}: {sous}");
+            assert_eq!(sous["model"], saved["agents"]["sous"]["model"]);
+            assert_eq!(sous["account"], saved["agents"]["sous"]["account"]);
+            assert_eq!(times_given(&c.k, "still queued"), 0);
+            assert!(!c.k.home.path().join("two-sous").exists());
+        }
+    }
+}
+
+#[test]
 fn recover_change_restores_the_original_account_and_holds_work_until_release() {
     recover_from_wrong_session_cutover(&["recover-change"]);
 }

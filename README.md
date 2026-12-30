@@ -171,6 +171,18 @@ after a later `kitchen open`. Runs and tickets for a cook that is still coming b
 - The supervisor it starts gets only a few of your shell's variables, such as `PATH` and `HOME`. Each agent's login comes from
   the saved kitchen.
 
+### Recovering an interrupted lead change
+
+Only when `kitchen ls` advertises `recover-change`, `kitchen recover-change` rolls back an unfinished
+lead model/account change and resumes the original saved conversation on its original account and model.
+It refuses while the previous process is alive, or if that account, binding or conversation cannot be verified.
+It never falls back to a new conversation or a different account. A failed start leaves the saved change and queue
+untouched. Like `resume-only`, it commits only after the same session checks in, returns `resumed` with an
+`attempt`, and holds waiting work until `kitchen start-delivery ATTEMPT`. Asking again after a lost answer is safe.
+
+Programs that change a lead's model or account must require this operation before asking for the change.
+Its request and response examples are in `tests/fixtures/recover-change.json`.
+
 ### Starting over
 
 `kitchen start-over` starts the sous of a stopped kitchen on a new conversation. It is for a person to decide: programs
