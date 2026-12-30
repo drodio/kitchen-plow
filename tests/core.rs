@@ -1918,10 +1918,18 @@ fn recover_from_wrong_session_cutover(retry: &[&str]) {
     });
 
     if retry == ["recover-change"] {
+        let rejected = Path::new(replacement["transcript"].as_str().unwrap());
+        assert_ne!(
+            replacement["transcript"], lead["transcript"],
+            "the failed move actually copied it"
+        );
+        fs::remove_file(rejected).unwrap();
+        fs::create_dir(rejected).unwrap();
         let answer = resume_answer(start_recovery(&k, "recover-change", &[]));
         assert_eq!(answer["code"], "resumed", "{answer}");
         let held = k.call(&["status", "--full"]);
         assert_eq!(agent(&held, "sous")["session"], session);
+        assert_eq!(agent(&held, "sous")["transcript"], lead["transcript"]);
         assert!(agent(&held, "sous")["account"].is_null());
         assert!(agent(&held, "sous")["cutover"].is_null());
         assert_eq!(times_given(&k, "WORK_AFTER_RECOVERY"), 0);

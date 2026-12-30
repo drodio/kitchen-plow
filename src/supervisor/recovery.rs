@@ -111,6 +111,26 @@ fn unchanged(a: &Agent) -> Agent {
     (a.cutover, a.moving, a.carry) = (None, false, false);
     a
 }
+/// A rejected account move may have copied the transcript and updated its path, while
+/// leaving the original binding effective. Invert carry_transcript's path mapping only
+/// inside that bound folder; never open the rejected account's copy to recover.
+fn original_lead(a: &Agent) -> Agent {
+    let mut old = unchanged(a);
+    if a.moving || a.carry || a.cutover.as_ref().is_some_and(|p| p.account != a.account) {
+        old.transcript = a.binding.as_ref().and_then(|binding| {
+            let path = a.transcript.as_ref()?;
+            Some(
+                binding
+                    .folder
+                    .path
+                    .join("projects")
+                    .join(path.parent()?.file_name()?)
+                    .join(path.file_name()?),
+            )
+        });
+    }
+    old
+}
 /// The answer to a caller whose resume failed with `e`.
 fn refusal(e: &anyhow::Error) -> Value {
     match e.downcast_ref::<Refusal>() {
@@ -495,7 +515,9 @@ impl Supervisor {
     }
     /// `a` as this recovery starts it. Starting over drops an unfinished change of its login.
     fn as_started(&self, a: &Agent) -> Agent {
-        if self.starting_over() || self.undoing_change() && a.name == "sous" {
+        if self.undoing_change() && a.name == "sous" {
+            original_lead(a)
+        } else if self.starting_over() {
             unchanged(a)
         } else {
             a.clone()
@@ -719,7 +741,7 @@ impl Supervisor {
             .filter(|a| a.undo_change)
             .map(|a| self.replace_with(&a));
         if self.attempt.is_none() && self.undoing_change() {
-            let lead = unchanged(&self.state.agents["sous"]);
+            let lead = original_lead(&self.state.agents["sous"]);
             self.state.agents.insert("sous".into(), lead);
         }
         if fresh {
@@ -802,7 +824,7 @@ impl Supervisor {
         a.copy = None;
         (a.prompt, a.ticket_prompt, a.active, a.released) = (None, None, None, None);
         if attempt.undo_change {
-            *a = unchanged(a);
+            *a = original_lead(a);
         }
         if attempt.starts_over {
             *a = unchanged(a);
