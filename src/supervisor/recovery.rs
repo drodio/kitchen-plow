@@ -506,6 +506,7 @@ impl Supervisor {
     /// Whether Claude agent `a` can start on the login it had, and on its conversation unless it
     /// starts over.
     fn can_start(&self, a: &Agent) -> Result<()> {
+        let a = &self.as_started(a);
         folder(a)?;
         if !self.starting_over() {
             conversation(a)?;
