@@ -289,10 +289,8 @@ impl Supervisor {
                         .agents
                         .get("sous")
                         .is_some_and(|a| a.cutover.is_some());
-                if !pending_change {
-                    if let Some(answer) = self.lead_up(starts_over)? {
-                        return Ok(answer);
-                    }
+                if !pending_change && let Some(answer) = self.lead_up(starts_over)? {
+                    return Ok(answer);
                 }
                 self.drop_attempt()?;
                 self.opening = Some(Opening::for_resume(&self.state, false)?);
