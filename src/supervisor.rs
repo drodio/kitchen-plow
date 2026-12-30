@@ -1152,6 +1152,10 @@ impl Supervisor {
         (told["from"], told["to"]) = (json!(from), json!(to));
         let interrupted = failed.is_some_and(|p| p.interrupted);
         let failed_replacement = failed.is_some_and(|p| p.failed_replacement);
+        let original_transcript = match &a.cutover {
+            Some(plan) => plan.original_transcript.clone(),
+            None => a.transcript.clone(),
+        };
         let previous = self
             .state
             .agents
@@ -1160,6 +1164,7 @@ impl Supervisor {
             .cutover
             .replace(LeadCutover {
                 account,
+                original_transcript,
                 changes_model: model.is_some(),
                 model,
                 phase: CutoverPhase::Requested,
@@ -2168,11 +2173,18 @@ impl Supervisor {
                 Ok(json!({"pressed":input}))
             }
             Request::Move { name, account } => self.move_agent(name, account.clone()),
-            Request::LeadModel { model } | Request::RecoverableLeadModel { model } => self
-                .change_lead_model(model)
-                .context("lead model change refused"),
+            Request::LeadModel { model } | Request::RecoverableLeadModel { model } => {
+                if matches!(request, Request::RecoverableLeadModel { .. }) {
+                    self.can_change_safely()?;
+                }
+                self.change_lead_model(model)
+                    .context("lead model change refused")
+            }
             Request::ConfirmAccount { name } => self.confirm_account(name),
             Request::Cutover { name, account } | Request::RecoverableCutover { name, account } => {
+                if matches!(request, Request::RecoverableCutover { .. }) {
+                    self.can_change_safely()?;
+                }
                 self.cutover_lead(name, account.clone())
                     .context("lead cutover refused")
             }

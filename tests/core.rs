@@ -1766,7 +1766,8 @@ fn recover_change_survives_a_cutoff_without_replacing_its_conversation() {
             let mut saved: Value = serde_json::from_slice(&c.state).unwrap();
             saved["agents"]["sous"]["cutover"] = json!({
                 "account": "unavailable", "model": "opus", "changes_model": true,
-                "phase": phase, "interrupted": false
+                "phase": phase, "interrupted": false,
+                "original_transcript": saved["agents"]["sous"]["transcript"]
             });
             c.state = serde_json::to_vec(&saved).unwrap();
             fs::write(&path, &c.state).unwrap();
