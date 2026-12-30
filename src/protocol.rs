@@ -93,6 +93,8 @@ pub enum Request {
     /// Brings the saved agents back with their own conversations, or changes nothing. An operation
     /// of its own: an older supervisor refuses it, and would have ignored a field of `Open`.
     ResumeOnly,
+    /// Undo an unfinished lead change and resume the saved conversation on its original binding.
+    RecoverChange,
     /// The same, with the sous on a new conversation. Only for a person who asked for that.
     StartOver,
     Hire {
@@ -402,6 +404,20 @@ pub fn decode_response(line: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn recover_change_uses_the_shared_wire_contract() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/recover-change.json")).unwrap();
+        assert_eq!(
+            decode_request(&fixture["request"].to_string(), KITCHEN).unwrap(),
+            Request::RecoverChange
+        );
+        assert_eq!(
+            stamp(&Request::RecoverChange).unwrap()["op"],
+            fixture["operation"]
+        );
+    }
+
+    #[test]
     fn a_hire_with_mcp_grants_from_an_older_cli_is_refused() {
         let line =
             r#"{"version":7,"op":"hire","name":"eng","role":"qa","cwd":"/w","mcp":["finance"]}"#;
@@ -488,6 +504,7 @@ mod tests {
                 attempt: "a1".into(),
             },
             Request::ResumeOnly,
+            Request::RecoverChange,
             Request::StartOver,
             Request::Withdraw {
                 ticket: "t1".into(),

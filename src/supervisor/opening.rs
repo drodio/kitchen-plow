@@ -19,6 +19,8 @@ pub(super) struct Opening {
     pub(super) resumes: bool,
     /// The sous it brings back starts a new conversation: `kitchen start-over`.
     pub(super) starts_over: bool,
+    /// Restore the lead's saved binding instead of an unfinished change.
+    pub(super) undo_change: bool,
     /// Since when that waits for a sous that outlived its supervisor.
     pub(super) survivor: Option<Instant>,
     pub(super) since: Instant,
@@ -40,6 +42,7 @@ impl Opening {
             fresh,
             resumes: false,
             starts_over: false,
+            undo_change: false,
             survivor: None,
             since: Instant::now(),
             before: serde_json::to_value(state)?,
@@ -105,7 +108,10 @@ fn stop(agent: &Agent, host: &mut dyn Host) -> Result<()> {
 }
 /// Brings the saved agents back as an attempt, and answers with a code whatever is in its way.
 pub(super) fn recovers(request: &Request) -> bool {
-    matches!(request, Request::ResumeOnly | Request::StartOver)
+    matches!(
+        request,
+        Request::ResumeOnly | Request::StartOver | Request::RecoverChange
+    )
 }
 /// Only looks at the kitchen, or at the screen of a sous waiting for an answer before it can start,
 /// or changes a hold, which has a file of its own: a stop never waits for an open.

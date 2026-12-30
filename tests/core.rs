@@ -1666,6 +1666,74 @@ fn a_report_waiting_when_the_sous_goes_on_in_a_copy_is_told_to_it_once() {
 }
 
 #[test]
+fn recover_change_restores_the_original_account_and_holds_work_until_release() {
+    recover_from_wrong_session_cutover(&["recover-change"]);
+}
+
+#[test]
+fn recover_change_restores_the_original_model_and_holds_work_until_release() {
+    let k = Kitchen::new();
+    let lead = open_on_work_account(&k);
+    fs::write(k.home.path().join("hold-sous-turn"), "").unwrap();
+    k.call(&["ticket", "sous", "HOLD_SOUS_TURN"]);
+    k.wait(|s| agent(s, "sous")["busy"] == true);
+    let queued = k.call(&["ticket", "sous", "WORK_AFTER_RECOVERY"])["ticket"].clone();
+    fs::write(k.home.path().join("sentinel"), "wrong-session").unwrap();
+    k.call(&["lead-model", "opus"]);
+    let failed = k.wait(|s| {
+        agent(s, "sous")["cutover"]["phase"] == "failed"
+            && s["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["agent"]["name"] == "sous" && a["alive"] == false)
+    });
+    assert_eq!(agent(&failed, "sous")["session"], lead["session"]);
+    assert_eq!(agent(&failed, "sous")["account"], lead["account"]);
+    assert_eq!(agent(&failed, "sous")["model"], lead["model"]);
+    fs::write(k.home.path().join("sentinel"), "right").unwrap();
+
+    // A failed rollback leaves both the failed change and its work on disk.
+    let state = fs::read(k.instance().join("state.json")).unwrap();
+    fs::write(k.home.path().join("exit-start"), "").unwrap();
+    let refused = resume_answer(start_recovery(&k, "recover-change", &[]));
+    assert_eq!(refused["code"], "start_timed_out", "{refused}");
+    assert_eq!(fs::read(k.instance().join("state.json")).unwrap(), state);
+    fs::remove_file(k.home.path().join("exit-start")).unwrap();
+    fs::write(k.home.path().join("copy-session"), "").unwrap();
+    let refused = resume_answer(start_recovery(&k, "recover-change", &[]));
+    assert_eq!(refused["code"], "conversation_missing", "{refused}");
+    assert_eq!(fs::read(k.instance().join("state.json")).unwrap(), state);
+    fs::remove_file(k.home.path().join("copy-session")).unwrap();
+
+    let answer = resume_answer(start_recovery(&k, "recover-change", &[]));
+    assert_eq!(answer["code"], "resumed", "{answer}");
+    let recovered = k.call(&["status", "--full"]);
+    let sous = agent(&recovered, "sous");
+    assert_eq!(
+        (&sous["session"], &sous["account"], &sous["model"]),
+        (&lead["session"], &lead["account"], &lead["model"])
+    );
+    assert!(sous["cutover"].is_null(), "{sous}");
+    assert_eq!(lead_model_flag(&k, &recovered).as_deref(), Some("default"));
+    assert_eq!(times_given(&k, "WORK_AFTER_RECOVERY"), 0);
+    assert_eq!(
+        ticket(&recovered, "WORK_AFTER_RECOVERY")["status"],
+        "queued"
+    );
+    assert_eq!(recovered["delivery"]["awaiting_release"], answer["attempt"]);
+    k.call(&["start-delivery", answer["attempt"].as_str().unwrap()]);
+    k.wait(|s| {
+        s["tickets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["full_id"] == queued && t["status"] == "completed")
+    });
+    assert_eq!(times_given(&k, "WORK_AFTER_RECOVERY"), 1);
+}
+
+#[test]
 fn a_wrong_session_cutover_stops_the_replacement_and_can_recover_on_the_original_account() {
     recover_from_wrong_session_cutover(&["move", "--cutover", "--", "sous"]);
 }
@@ -1727,7 +1795,19 @@ fn recover_from_wrong_session_cutover(retry: &[&str]) {
             .any(|a| a["agent"]["name"] == "sous" && a["alive"] == false)
     });
 
-    k.call(retry);
+    if retry == ["recover-change"] {
+        let answer = resume_answer(start_recovery(&k, "recover-change", &[]));
+        assert_eq!(answer["code"], "resumed", "{answer}");
+        let held = k.call(&["status", "--full"]);
+        assert_eq!(agent(&held, "sous")["session"], session);
+        assert!(agent(&held, "sous")["account"].is_null());
+        assert!(agent(&held, "sous")["cutover"].is_null());
+        assert_eq!(times_given(&k, "WORK_AFTER_RECOVERY"), 0);
+        assert_eq!(held["delivery"]["awaiting_release"], answer["attempt"]);
+        k.call(&["start-delivery", answer["attempt"].as_str().unwrap()]);
+    } else {
+        k.call(retry);
+    }
     let resumed = k.wait(|s| {
         agent(s, "sous")["ready"] == true
             && s["tickets"]

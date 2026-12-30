@@ -1,0 +1,7 @@
+{
+  "operation": "recover-change",
+  "request": { "op": "recover-change" },
+  "success": { "code": "resumed", "attempt": "a1" },
+  "refusal": { "code": "still_exiting", "text": "The previous lead process has not exited; nothing was changed." },
+  "unsupported": { "code": "version_unsupported" }
+}

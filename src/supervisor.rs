@@ -1272,9 +1272,9 @@ impl Supervisor {
         plan.phase = CutoverPhase::Failed;
         lead.copy = None;
         reason.push_str(if plan.changes_model {
-            " After the old process exits, run kitchen open --resume to restore the previous model, or kitchen lead-model MODEL to choose another."
+            " After the old process exits, run kitchen recover-change to restore the previous model, or kitchen lead-model MODEL to choose another."
         } else {
-            " After the old process exits, run kitchen open --resume to restore the previous login. Run kitchen move --cutover --account NAME -- sous to choose a named login, or kitchen move --cutover -- sous to use your own login."
+            " After the old process exits, run kitchen recover-change to restore the previous login. Run kitchen move --cutover --account NAME -- sous to choose a named login, or kitchen move --cutover -- sous to use your own login."
         });
         lead.blocked = None;
         lead.ready = false;
@@ -2208,8 +2208,9 @@ impl Supervisor {
             }
             Request::Hold { id } => hold::add(&self.home, id, Some(&self.state)),
             Request::LiftHold { id } => hold::lift(&self.home, id),
-            Request::ResumeOnly => self.recover(false),
-            Request::StartOver => self.recover(true),
+            Request::ResumeOnly => self.recover(false, false),
+            Request::RecoverChange => self.recover(false, true),
+            Request::StartOver => self.recover(true, false),
             Request::StartDelivery { attempt } => {
                 let answer = hold::release(&self.home, &mut self.state, attempt)?;
                 self.save()?;

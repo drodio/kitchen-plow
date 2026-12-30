@@ -101,6 +101,9 @@ enum Action {
     ///
     /// Never starts a new conversation. The answer's `code` says how it went. Work waits until `kitchen start-delivery` names the answer's `attempt`.
     ResumeOnly,
+    /// Undo an interrupted model/account change and resume the original conversation.
+    /// Work stays held until start-delivery names the committed attempt.
+    RecoverChange,
     /// Start the sous of a stopped kitchen on a new conversation, for a person who asked for one.
     ///
     /// The old conversation can't be gone back to afterwards; its record is kept in archive.jsonl. Notes, cooks and waiting tickets stay. If the new sous doesn't start, nothing changes. Programs and agents never run this on their own. The answer is like that of `kitchen resume-only`.
@@ -532,6 +535,9 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
     if matches!(cli.command, Action::Config) {
         return output(&serde_json::to_value(settings::for_kitchen(&home)?)?);
     }
+    if matches!(cli.command, Action::RecoverChange) {
+        return output(&recover(&home, &Request::RecoverChange)?);
+    }
     if matches!(cli.command, Action::ResumeOnly) {
         return output(&recover(&home, &Request::ResumeOnly)?);
     }
@@ -786,6 +792,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
         | Action::Roles { .. }
         | Action::Ls
         | Action::ResumeOnly
+        | Action::RecoverChange
         | Action::StartOver
         | Action::Update { .. }
         | Action::Config => {
