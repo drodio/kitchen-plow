@@ -1666,6 +1666,20 @@ fn a_report_waiting_when_the_sous_goes_on_in_a_copy_is_told_to_it_once() {
 }
 
 #[test]
+fn recover_change_mutation_commands_use_recovery_capable_operations() {
+    let k = Kitchen::new();
+    let lead = open_on_work_account(&k);
+    assert_eq!(k.call(&["recover-change", "--check"])["code"], "supported");
+    k.call(&["lead-model", "--recoverable", "opus"]);
+    k.wait(|s| agent(s, "sous")["model"] == "opus" && agent(s, "sous")["cutover"].is_null());
+    k.call(&["move", "--cutover", "--recoverable", "--", "sous"]);
+    let back =
+        k.wait(|s| agent(s, "sous")["account"].is_null() && agent(s, "sous")["cutover"].is_null());
+    assert_eq!(agent(&back, "sous")["session"], lead["session"]);
+    assert_eq!(agent(&back, "sous")["model"], "opus");
+}
+
+#[test]
 fn recover_change_probe_never_starts_or_changes_a_supervisor() {
     let k = Kitchen::new();
     k.open();

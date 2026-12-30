@@ -183,6 +183,10 @@ untouched. Like `resume-only`, it commits only after the same session checks in,
 Programs that change a lead's model or account must require this operation and a successful read-only
 `kitchen recover-change --check` from the running supervisor before asking for the change. The check never starts
 a supervisor; a newer client attached to an older supervisor cannot grant this permission.
+Use `lead-model --recoverable MODEL` and `move --cutover --recoverable --account NAME -- sous` for
+those changes: they send distinct requests, so an old supervisor refuses rather than ignoring a new field,
+even if it replaced the checked supervisor before the mutation.
+
 Its request and response examples are in `tests/contracts/recover-change.json`.
 
 ### Starting over

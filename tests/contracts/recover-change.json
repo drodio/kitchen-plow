@@ -19,5 +19,14 @@
   },
   "supported": {
     "code": "supported"
+  },
+  "model_request": {
+    "op": "recoverable-lead-model",
+    "model": "opus"
+  },
+  "account_request": {
+    "op": "recoverable-cutover",
+    "name": "sous",
+    "account": "work"
   }
 }

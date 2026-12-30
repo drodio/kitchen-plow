@@ -2168,13 +2168,14 @@ impl Supervisor {
                 Ok(json!({"pressed":input}))
             }
             Request::Move { name, account } => self.move_agent(name, account.clone()),
-            Request::LeadModel { model } => self
+            Request::LeadModel { model } | Request::RecoverableLeadModel { model } => self
                 .change_lead_model(model)
                 .context("lead model change refused"),
             Request::ConfirmAccount { name } => self.confirm_account(name),
-            Request::Cutover { name, account } => self
-                .cutover_lead(name, account.clone())
-                .context("lead cutover refused"),
+            Request::Cutover { name, account } | Request::RecoverableCutover { name, account } => {
+                self.cutover_lead(name, account.clone())
+                    .context("lead cutover refused")
+            }
             Request::ClockOut { name } | Request::ClockOutIdle { name } => {
                 if name == "sous" {
                     bail!("use close to stop the sous");

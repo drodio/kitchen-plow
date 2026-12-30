@@ -156,12 +156,18 @@ enum Action {
         /// Resume the sous on the new account now, interrupting any active turn.
         #[arg(long)]
         cutover: bool,
+        /// Require a supervisor with transactional change recovery.
+        #[arg(long, requires = "cutover")]
+        recoverable: bool,
     },
     /// Restart the sous on MODEL now, interrupting any active turn and keeping its conversation,
     /// account, waiting tickets and unread reports.
     LeadModel {
         /// A model Claude Code takes, such as opus; default is its own default.
         model: String,
+        /// Require a supervisor with transactional change recovery.
+        #[arg(long)]
+        recoverable: bool,
     },
     /// Save the Claude login an agent's account is signed in to now as the agent's own. Kitchen
     /// then refuses to start it on any other login.
@@ -682,14 +688,23 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             name,
             account,
             cutover,
+            recoverable,
         } => {
-            if cutover {
+            if recoverable {
+                Request::RecoverableCutover { name, account }
+            } else if cutover {
                 Request::Cutover { name, account }
             } else {
                 Request::Move { name, account }
             }
         }
-        Action::LeadModel { model } => Request::LeadModel { model },
+        Action::LeadModel { model, recoverable } => {
+            if recoverable {
+                Request::RecoverableLeadModel { model }
+            } else {
+                Request::LeadModel { model }
+            }
+        }
         Action::ConfirmAccount { name } => Request::ConfirmAccount { name },
         Action::Ticket {
             name,

@@ -137,6 +137,15 @@ pub enum Request {
     LeadModel {
         model: String,
     },
+    /// Model/account mutations with recovery guaranteed by the receiving supervisor.
+    RecoverableLeadModel {
+        model: String,
+    },
+    RecoverableCutover {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+    },
     /// Save the login signed in now as the one an agent belongs to.
     ConfirmAccount {
         name: String,
@@ -421,6 +430,19 @@ mod tests {
             decode_request(&fixture["probe_request"].to_string(), KITCHEN).unwrap(),
             Request::CheckChangeRecovery
         );
+        assert_eq!(
+            decode_request(&fixture["model_request"].to_string(), KITCHEN).unwrap(),
+            Request::RecoverableLeadModel {
+                model: "opus".into()
+            }
+        );
+        assert_eq!(
+            decode_request(&fixture["account_request"].to_string(), KITCHEN).unwrap(),
+            Request::RecoverableCutover {
+                name: "sous".into(),
+                account: Some("work".into())
+            }
+        );
     }
 
     #[test]
@@ -512,6 +534,13 @@ mod tests {
             Request::ResumeOnly,
             Request::RecoverChange,
             Request::CheckChangeRecovery,
+            Request::RecoverableLeadModel {
+                model: "opus".into(),
+            },
+            Request::RecoverableCutover {
+                name: "sous".into(),
+                account: Some("work".into()),
+            },
             Request::StartOver,
             Request::Withdraw {
                 ticket: "t1".into(),
