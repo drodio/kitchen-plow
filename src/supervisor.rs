@@ -2223,10 +2223,13 @@ impl Supervisor {
             Request::LiftHold { id } => hold::lift(&self.home, id),
             Request::ResumeOnly => self.recover(false, false),
             Request::RecoverChange => self.recover(false, true),
-            Request::CheckChangeRecovery => Ok(recovery::coded(
-                "supported",
-                "This supervisor can recover an interrupted lead change.",
-            )),
+            Request::CheckChangeRecovery => {
+                self.can_change_safely()?;
+                Ok(recovery::coded(
+                    "supported",
+                    "This supervisor can recover this lead's change.",
+                ))
+            }
             Request::StartOver => self.recover(true, false),
             Request::StartDelivery { attempt } => {
                 let answer = hold::release(&self.home, &mut self.state, attempt)?;
