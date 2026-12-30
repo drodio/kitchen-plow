@@ -178,7 +178,9 @@ Only when `kitchen ls` advertises `recover-change`, `kitchen recover-change` rol
 lead model/account change and resumes the original saved conversation on its original account and model.
 A ready original lead that has not been stopped is kept in place. An exiting or rejected replacement must be gone
 before another process starts. It refuses if the original account, binding or conversation cannot be verified.
-It never falls back to a new conversation or a different account. A failed start leaves the saved change and queue
+It never falls back to a new conversation or a different account. The exact original transcript path is saved before a change can copy it.
+An older failed account change without that record is kept and refused as `binding_unknown`; no account-folder
+path is guessed. A failed start leaves the saved change and queue
 untouched. Like `resume-only`, it commits only after the same session checks in, returns `resumed` with an
 `attempt`, and holds waiting work until `kitchen start-delivery ATTEMPT`. Asking again after a lost answer is safe.
 

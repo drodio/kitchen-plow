@@ -1707,6 +1707,21 @@ fn recover_change_probe_never_starts_or_changes_a_supervisor() {
 }
 
 #[test]
+fn recover_change_keeps_ambiguous_legacy_account_changes_untouched() {
+    let mut c = Crashed::new();
+    let path = c.k.instance().join("state.json");
+    let mut saved: Value = serde_json::from_slice(&c.state).unwrap();
+    saved["agents"]["sous"]["cutover"] = json!({
+        "account": "unavailable", "phase": "failed", "interrupted": false
+    });
+    c.state = serde_json::to_vec(&saved).unwrap();
+    fs::write(&path, &c.state).unwrap();
+    let answer = resume_answer(start_recovery(&c.k, "recover-change", &[]));
+    assert_eq!(answer["code"], "binding_unknown", "{answer}");
+    c.assert_still_saved("a legacy change without its original path");
+}
+
+#[test]
 fn recover_change_keeps_a_ready_original_lead_before_its_change_stopped_it() {
     let k = Kitchen::new();
     k.open();
@@ -1920,6 +1935,10 @@ fn recover_from_wrong_session_cutover(retry: &[&str]) {
 
     if retry == ["recover-change"] {
         let rejected = Path::new(replacement["transcript"].as_str().unwrap());
+        assert_eq!(
+            replacement["cutover"]["original_transcript"],
+            lead["transcript"]
+        );
         assert_ne!(
             replacement["transcript"], lead["transcript"],
             "the failed move actually copied it"
