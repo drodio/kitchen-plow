@@ -59,3 +59,9 @@ Run `just test` for formatting, Clippy and tests. Report live login and agent
 checks separately. Treat missing credentials as untested. Agents share the
 local user’s permissions and filesystem. Flag changes that widen that exposure
 or break a supported CLI version. Future upstream drift alone is out of scope.
+
+## Repository charter
+Help operators run teams of coding agents.
+Keep session management, worker execution and ticket delivery here.
+Put reusable roles in agent templates and ask tracking in the task board.
+Owner-specific behavior belongs in the owner’s private configuration.
