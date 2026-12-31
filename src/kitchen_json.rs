@@ -17,6 +17,9 @@ pub const GLOBAL: &str = "kitchen.json";
 pub struct File {
     #[serde(rename = "defaultCookBackend")]
     pub default_cook_backend: Option<crate::session::Backend>,
+    /// `false` in the folder's file drops the global file's plugin folders for this kitchen.
+    #[serde(rename = "globalPluginDirs", deserialize_with = "present_bool")]
+    global_plugin_dirs: Option<bool>,
     sous: Role,
     pub cooks: Role,
 }
@@ -58,12 +61,18 @@ pub fn paths(home: &Path) -> Result<(PathBuf, PathBuf)> {
 }
 
 /// The kitchen folder's file laid over the global one: settings and Codex config merge, plugin
-/// folders add up, and a server named in both files is the folder's alone.
+/// folders add up unless the folder's file sets `globalPluginDirs` to `false`, and a server
+/// named in both files is the folder's alone.
 pub fn read(home: &Path) -> Result<File> {
     let (global, folder) = paths(home)?;
     let mut file = load(&global, true)?;
     file.layer(load(&folder, false)?);
     Ok(file)
+}
+
+/// A key that, when present, must be a boolean: an explicit `null` is refused like any other type.
+fn present_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(d).map(Some)
 }
 
 /// Whether the user owns what `meta` describes and no one else has the `others` mode bits on it.
@@ -189,14 +198,15 @@ impl File {
     /// Lays the blocks agents use, the sous's Claude block and the cooks' three, over this one's.
     fn layer(&mut self, top: File) {
         self.default_cook_backend = top.default_cook_backend.or(self.default_cook_backend);
-        self.sous.claude.layer(top.sous.claude);
-        self.cooks.claude.layer(top.cooks.claude);
+        let inherit = top.global_plugin_dirs != Some(false);
+        self.sous.claude.layer(top.sous.claude, inherit);
+        self.cooks.claude.layer(top.cooks.claude, inherit);
         // agy copies plugins into one workspace by folder name, so a folder plugin replaces a
         // global one of its folder name.
         let agy = &top.cooks.agy.plugin_dirs;
         (self.cooks.agy.plugin_dirs)
             .retain(|dir| !agy.iter().any(|d| d.file_name() == dir.file_name()));
-        self.cooks.agy.layer(top.cooks.agy);
+        self.cooks.agy.layer(top.cooks.agy, inherit);
         let (codex, top) = (&mut self.cooks.codex, top.cooks.codex);
         // A server the folder defines, in `mcpServers` or in raw `config` under either of
         // Codex's spellings, replaces the global one whole: none of its fields, such as
@@ -220,8 +230,12 @@ impl File {
 }
 
 impl Block {
-    fn layer(&mut self, top: Block) {
+    /// Lays `top` over this block; without `inherit_plugins`, only `top`'s plugin folders stay.
+    fn layer(&mut self, top: Block, inherit_plugins: bool) {
         merge_map(&mut self.settings, top.settings);
+        if !inherit_plugins {
+            self.plugin_dirs.clear();
+        }
         self.plugin_dirs.extend(top.plugin_dirs);
         self.mcp_servers.extend(top.mcp_servers);
     }

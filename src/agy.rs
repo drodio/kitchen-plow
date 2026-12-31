@@ -562,6 +562,14 @@ mod tests {
             serde_json::from_slice(&fs::read(agents.join("mcp_config.json")).unwrap()).unwrap();
         assert_eq!(servers, json!({"mcpServers": {"x": {"command": "x-mcp"}}}));
         assert!(agents.join("plugins/q").is_dir());
+        // globalPluginDirs false leaves only the folder's plugins.
+        let file =
+            json!({"globalPluginDirs": false, "cooks": {"agy": {"pluginDirs": ["tools/p"]}}});
+        fs::write(home.join(".kitchen.json"), file.to_string()).unwrap();
+        agent.execution = "e5".into();
+        Agy::default().launch(&home, &agent, false).unwrap();
+        let agents = dir(&home, &agent).join("agy/.agents");
+        assert!(agents.join("plugins/p").is_dir() && !agents.join("plugins/q").exists());
         fs::remove_file(root.join("kitchen.json")).unwrap();
         fs::create_dir_all(home.join("other/p")).unwrap();
         let file = json!({"cooks": {"agy": {"pluginDirs": ["tools/p", "other/p"]}}});
