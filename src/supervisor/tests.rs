@@ -3000,6 +3000,71 @@ fn a_cook_that_exits_while_its_queue_is_held_is_reported_once() {
         assert!(!saved.exists(), "{hold}");
     }
 }
+/// A Mac's restart ends every cook at once, and the sous took each report minutes after `kitchen
+/// open --resume` had brought that cook back, so each looked like a new failure to check.
+#[test]
+fn an_exit_a_resume_has_fixed_is_not_told_to_the_sous() {
+    // Whether the sous was sent the report before the cook was back, and had begun to read it.
+    for (sent, claimed) in [(false, false), (true, false), (true, true)] {
+        let case = format!("sent {sent}, claimed {claimed}");
+        let (_home, mut s) = active();
+        let cook_box = idle_with_queued_ticket(&mut s);
+        fs::create_dir_all(&cook_box).unwrap();
+        fs::write(cook_box.join("ready"), "").unwrap();
+        let mut sous = s.state.agents["eng"].clone();
+        (sous.name, sous.role) = ("sous".into(), "sous".into());
+        (sous.execution, sous.ready) = ("sous-session".into(), sent);
+        s.state.agents.insert("sous".into(), sous);
+        let sous_box = s.home.join("agents/sous-session/mailbox");
+        fs::create_dir_all(&sous_box).unwrap();
+        fs::write(sous_box.join("ready"), "").unwrap();
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let process = platform::Process::capture(gone.id()).unwrap();
+        gone.wait().unwrap();
+        s.state.agents.get_mut("eng").unwrap().handle = Handle::Terminal(process);
+        s.last_liveness = None;
+        s.tick().unwrap();
+        assert_eq!(reports_saying(&s, "Claude exited"), 1, "{case}");
+        let key = format!(
+            "report-{}-{}",
+            s.state.reports[0].id,
+            s.state.agents["sous"].conversation()
+        );
+        let post = sous_box.join(format!("{key}.json"));
+        assert_eq!(post.exists(), sent, "{case}");
+        if claimed {
+            fs::rename(&post, sous_box.join(format!("{key}.claimed"))).unwrap();
+        }
+        // The old session's own check-in, read late, brings nothing back.
+        s.state.check_in("eng");
+        s.last_liveness = Some(std::time::Instant::now());
+        s.tick().unwrap();
+        assert!(!s.state.reports[0].acknowledged, "{case}");
+        s.state.agents.get_mut("eng").unwrap().ready = false;
+        // Started again, but not back until it checks in: this start may fail too.
+        let running = platform::Process::capture(std::process::id()).unwrap();
+        let a = s.state.agents.get_mut("eng").unwrap();
+        (a.execution, a.handle) = ("second-session".into(), Handle::Terminal(running));
+        a.startup_deadline = Some(crate::pause::now() + 30);
+        s.tick().unwrap();
+        assert!(!s.state.reports[0].acknowledged, "{case}");
+        assert_eq!(post.exists(), sent && !claimed, "{case}");
+        s.state.check_in("eng");
+        s.state.agents.get_mut("sous").unwrap().ready = true;
+        s.tick().unwrap();
+        assert!(s.state.reports[0].acknowledged, "{case}");
+        assert!(!post.exists(), "{case}");
+        // Its next exit is news again.
+        let a = s.state.agents.get_mut("eng").unwrap();
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        a.handle = Handle::Terminal(platform::Process::capture(gone.id()).unwrap());
+        gone.wait().unwrap();
+        s.last_liveness = None;
+        s.tick().unwrap();
+        let unread = s.state.reports.iter().filter(|r| !r.acknowledged);
+        assert_eq!(unread.count(), 1, "{case}");
+    }
+}
 /// A move stops the cook's Claude itself and starts it again, so that exit is no news.
 #[test]
 fn a_cook_kitchen_is_restarting_is_not_reported_as_exited() {
