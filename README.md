@@ -243,7 +243,7 @@ kitchens on the new build; after installing another way, `kitchen update --resta
 A folder's `.kitchen.json` with the top-level `"globalPluginDirs": false` drops the global file's `pluginDirs` for that
 kitchen; its own `pluginDirs` and everything else in the global file still apply. The value must be `true` or `false`.
 
-Every kitchen's agents get the global file's servers and plugins, so kitchen refuses it unless it is a regular file
+Every kitchen's agents get the global file's servers and plugins (unless the folder sets `globalPluginDirs` to `false`, which drops its `pluginDirs`), so kitchen refuses it unless it is a regular file
 at that path, not a symlink, that you own and whose mode gives group and others no access: create it owner-only (`touch` it, then `chmod 600` it) before you
 put credentials in it. Kitchen doesn't read macOS ACLs. On macOS, check the global file for ACL entries with
 `ls -le` on that path. Keep every global plugin folder, relative or absolute, its

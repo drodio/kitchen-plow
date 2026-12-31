@@ -995,12 +995,14 @@ fn kitchen_json_layers_each_role_its_own_claude_overlay() {
             "mcpServers": {"ledger": {"type": "http", "url": "http://global", "headers": {"G": "GLOBAL"}},
                            "shared": {"command": "shared-mcp"}}}},
         "cooks": {"claude": {"settings": {"enabledPlugins": {"texts@market": true, "kept@market": true},
-                                          "env": {"GLOBAL_VAR": "g"}}}}
+                                          "env": {"GLOBAL_VAR": "g"}},
+                             "pluginDirs": ["tools/cook-plugin"]}}
     });
     write_global(&k, global.to_string());
     fs::write(
         k.cwd.join(".kitchen.json"),
         r#"{
+          "globalPluginDirs": false,
           "sous": {"claude": {
             "settings": {"enabledPlugins": {"helper@market": true}, "env": {"BASH_MAX_TIMEOUT_MS": "600000"}},
             "pluginDirs": ["tools/sous-plugin"],
@@ -1018,7 +1020,8 @@ fn kitchen_json_layers_each_role_its_own_claude_overlay() {
     k.open();
     k.call(&["hire", "cook"]);
     let s = k.wait(|s| agent(s, "cook")["ready"] == true);
-    // A cook loses only the plugin and server the file names; every other plugin, server and
+    // globalPluginDirs false drops the global file's plugin folders from every role and keeps
+    // the rest of it. A cook loses only the plugin and server the file names; every other plugin, server and
     // connector stays as Claude gives the folder, and its permissions gain the file's rule.
     let cook = launch_settings(&k, agent(&s, "cook"));
     assert_eq!(
@@ -1069,10 +1072,19 @@ fn kitchen_json_layers_each_role_its_own_claude_overlay() {
     assert!(sous.get("deniedMcpServers").is_none(), "{sous}");
     assert_eq!(
         extra_plugin_dirs(&k, agent(&s, "sous")),
+        [folder.join("tools/sous-plugin").display().to_string()]
+    );
+    // Without the key, the global plugin folders come before the folder's own.
+    let file = k.cwd.join(".kitchen.json");
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, text.replace(r#""globalPluginDirs": false,"#, "")).unwrap();
+    k.call(&["hire", "cook2"]);
+    let s2 = k.wait(|s| agent(s, "cook2")["ready"] == true);
+    assert_eq!(
+        extra_plugin_dirs(&k, agent(&s2, "cook2")),
         [
             root.join("tools/cook-plugin").display().to_string(),
-            root.join("tools/sous-plugin").display().to_string(),
-            folder.join("tools/sous-plugin").display().to_string()
+            folder.join("tools/cook-plugin").display().to_string()
         ]
     );
     let args = launch_args(&k, agent(&s, "sous"));

@@ -282,31 +282,3 @@ pub fn merge(base: &mut Value, top: Value) {
         (base, top) => *base = top,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn global_plugin_dirs_false_drops_only_the_global_files_plugin_folders() {
-        let root = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(root.path()).unwrap();
-        let home = root.join("kitchens/k");
-        std::fs::create_dir_all(&home).unwrap();
-        let project = serde_json::json!({"name": "k", "cwd": home, "wiki": "w"});
-        std::fs::write(home.join("project.json"), project.to_string()).unwrap();
-        let global = root.join(GLOBAL);
-        let shared = r#"{"sous":{"claude":{"pluginDirs":["/g/sous"],"settings":{"a":1}}},
-            "cooks":{"claude":{"pluginDirs":["/g/cook"]},"agy":{"pluginDirs":["/g/agy"]}}}"#;
-        std::fs::write(&global, shared).unwrap();
-        std::fs::set_permissions(&global, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let own = r#"{"globalPluginDirs":false,"cooks":{"claude":{"pluginDirs":["/f/cook"]}}}"#;
-        std::fs::write(home.join(FILE), own).unwrap();
-        let file = read(&home).unwrap();
-        assert!(file.claude(true).plugin_dirs.is_empty());
-        assert_eq!(file.claude(false).plugin_dirs, [PathBuf::from("/f/cook")]);
-        assert!(file.agy().plugin_dirs.is_empty());
-        assert_eq!(file.claude(true).settings["a"], 1);
-    }
-}
