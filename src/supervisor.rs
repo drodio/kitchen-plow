@@ -215,6 +215,14 @@ fn state_of(a: &Agent, alive: bool, returning: &VecDeque<String>) -> &'static st
     }
     a.state(alive)
 }
+/// The key of the one report that the Claude of `execution` exited.
+fn exit_key(execution: &str) -> String {
+    format!("{execution}:stalled")
+}
+/// The key a report has in the mailbox of the sous's conversation.
+fn report_key(id: &str, sous: &Agent) -> String {
+    format!("report-{id}-{}", sous.conversation())
+}
 /// Whether a move chose the account its next launch uses.
 fn moved(a: &Agent) -> bool {
     a.moving || a.carry || *target(a) != a.account
@@ -3329,7 +3337,7 @@ impl Supervisor {
                     a.busy = false;
                     a.prompt = None;
                     if a.backend == Backend::Claude && (queued > 0 || starting) && name != "sous" {
-                        let key = format!("{}:stalled", a.execution);
+                        let key = exit_key(&a.execution);
                         let when = if starting {
                             " before it could take tickets"
                         } else {
@@ -3455,6 +3463,7 @@ impl Supervisor {
             }
             self.save()?;
         }
+        self.drop_fixed_exits()?;
         let Some(sous) = self.state.agents.get("sous").cloned() else {
             return Ok(());
         };
@@ -3473,7 +3482,7 @@ impl Supervisor {
             // A report counts as sent once the sous's mod says its turn started. A refused one
             // is not offered again in this conversation; kitchen reports shows why.
             let session = sous.conversation().to_owned();
-            let key = format!("report-{}-{session}", r.id);
+            let key = report_key(&r.id, &sous);
             match claude::pickup(&self.home, &sous, &key) {
                 claude::Pickup::Waiting if !claude::posted(&self.home, &sous, &key) => {}
                 claude::Pickup::Accepted => {
@@ -3519,6 +3528,40 @@ impl Supervisor {
             );
             // kitchen-view (plugin-view/hooks/view.tsx) draws the row from this text's layout.
             let _ = claude::post(&self.home, &sous, &key, &text);
+        }
+        Ok(())
+    }
+    /// Counts as read each report that a cook's Claude exited once that cook has checked in on a new
+    /// one, taking it back from the sous's mailbox. After a Mac's restart the sous would otherwise
+    /// look into every cook, all of them already back. One the sous has begun to read stays, as its
+    /// outcome is still to be settled.
+    fn drop_fixed_exits(&mut self) -> Result<()> {
+        let sous = self.state.agents.get("sous");
+        let mut dropped = false;
+        for r in self.state.reports.iter_mut().filter(|r| !r.acknowledged) {
+            let (Some(exited), Some(cook)) = (&r.execution, self.state.agents.get(&r.cook)) else {
+                continue;
+            };
+            let is_exit = r.prompt.as_ref() == Some(&exit_key(exited));
+            if !is_exit || !cook.ready || cook.execution == *exited {
+                continue;
+            }
+            if let Some(sous) = sous {
+                let key = report_key(&r.id, sous);
+                let untaken = if claude::posted(&self.home, sous, &key) {
+                    claude::withdraw(&self.home, sous, &key)
+                } else {
+                    claude::pickup(&self.home, sous, &key) == claude::Pickup::Waiting
+                };
+                if !untaken {
+                    continue;
+                }
+            }
+            r.acknowledged = true;
+            dropped = true;
+        }
+        if dropped {
+            self.save()?;
         }
         Ok(())
     }
