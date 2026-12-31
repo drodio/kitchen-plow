@@ -3532,8 +3532,9 @@ impl Supervisor {
         Ok(())
     }
     /// Counts as read each report that a cook's Claude exited once that cook has checked in on a new
-    /// one, and takes it back from the sous's mailbox unless the sous has begun to read it. After a
-    /// Mac's restart the sous would otherwise look into every cook, all of them already back.
+    /// one, taking it back from the sous's mailbox. After a Mac's restart the sous would otherwise
+    /// look into every cook, all of them already back. One the sous has begun to read stays, as its
+    /// outcome is still to be settled.
     fn drop_fixed_exits(&mut self) -> Result<()> {
         let sous = self.state.agents.get("sous");
         let mut dropped = false;
@@ -3546,7 +3547,15 @@ impl Supervisor {
                 continue;
             }
             if let Some(sous) = sous {
-                claude::withdraw(&self.home, sous, &report_key(&r.id, sous));
+                let key = report_key(&r.id, sous);
+                let untaken = if claude::posted(&self.home, sous, &key) {
+                    claude::withdraw(&self.home, sous, &key)
+                } else {
+                    claude::pickup(&self.home, sous, &key) == claude::Pickup::Waiting
+                };
+                if !untaken {
+                    continue;
+                }
             }
             r.acknowledged = true;
             dropped = true;

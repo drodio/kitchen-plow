@@ -3052,8 +3052,16 @@ fn an_exit_a_resume_has_fixed_is_not_told_to_the_sous() {
         s.state.check_in("eng");
         s.state.agents.get_mut("sous").unwrap().ready = true;
         s.tick().unwrap();
-        assert!(s.state.reports[0].acknowledged, "{case}");
         assert!(!post.exists(), "{case}");
+        assert_eq!(s.state.reports[0].acknowledged, !claimed, "{case}");
+        if claimed {
+            // Claude refused it after all, which is still taken in: the sous isn't left busy.
+            let a = s.state.agents.get_mut("sous").unwrap();
+            (a.busy, a.prompt) = (true, Some("p2".into()));
+            fs::write(sous_box.join(format!("{key}.not_submitted")), "no").unwrap();
+            s.tick().unwrap();
+            assert!(!s.state.agents["sous"].busy, "{case}");
+        }
         // Its next exit is news again.
         let a = s.state.agents.get_mut("eng").unwrap();
         let mut gone = std::process::Command::new("true").spawn().unwrap();
@@ -3061,8 +3069,8 @@ fn an_exit_a_resume_has_fixed_is_not_told_to_the_sous() {
         gone.wait().unwrap();
         s.last_liveness = None;
         s.tick().unwrap();
-        let unread = s.state.reports.iter().filter(|r| !r.acknowledged);
-        assert_eq!(unread.count(), 1, "{case}");
+        assert_eq!(s.state.reports.len(), 2, "{case}");
+        assert!(!s.state.reports[1].acknowledged, "{case}");
     }
 }
 /// A move stops the cook's Claude itself and starts it again, so that exit is no news.
