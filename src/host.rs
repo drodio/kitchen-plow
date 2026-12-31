@@ -228,6 +228,15 @@ impl Host for Multiplexer {
             .join(" ")
     }
     fn attach(&self, h: &str) -> Result<Vec<String>> {
+        if !self
+            .socket
+            .try_exists()
+            .context("cannot check the background-session socket")?
+        {
+            bail!(
+                "Kitchen cannot reach its background sessions. Resume this kitchen, then try attaching again."
+            );
+        }
         self.target(h)?;
         Ok(self.attach_args(h))
     }
@@ -316,6 +325,49 @@ impl Drop for Multiplexer {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    #[test]
+    fn attach_without_a_socket_says_to_resume_without_calling_the_host() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let program = home.path().join("host");
+        let called = home.path().join("called");
+        fs::write(
+            &program,
+            format!("#!/bin/sh\ntouch {}\necho 'error connecting: No such file or directory' >&2\nexit 1\n", quote(&called.to_string_lossy())),
+        ).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let host = Multiplexer::with_program(home.path(), program).unwrap();
+        assert!(!host.socket.exists());
+        let error = host.attach("%1:42").unwrap_err().to_string();
+        assert!(error.contains("Resume this kitchen"), "{error}");
+        assert!(error.contains("try attaching again"), "{error}");
+        assert!(!called.exists(), "a missing socket must not call the host");
+        let whole = host.attach_kitchen().unwrap_err().to_string();
+        assert!(
+            whole.contains("no agent in this kitchen is running in the background yet"),
+            "{whole}"
+        );
+    }
+
+    #[test]
+    fn attach_with_a_socket_keeps_the_existing_host_commands() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let program = home.path().join("host");
+        fs::write(
+            &program,
+            "#!/bin/sh\ncase \"$3\" in display-message) echo '%1:42:0' ;; esac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let host = Multiplexer::with_program(home.path(), program).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(&host.socket).unwrap();
+        let agent = host.attach("%1:42").unwrap();
+        assert_eq!(agent, host.attach_args("%1:42"));
+        let kitchen = host.attach_kitchen().unwrap();
+        assert!(kitchen.ends_with(&["attach-session".into(), "-t".into(), "=kitchen".into()]));
+    }
+
     #[test]
     #[ignore = "live host check: requires the installed session host"]
     fn handles_windows_and_socket_cleanup() {
