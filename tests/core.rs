@@ -1236,6 +1236,19 @@ fn a_kitchen_json_that_isnt_json_of_its_shape_stops_a_launch_naming_it() {
             "invalid type or shape at line 1 column 42",
         ),
         (&folder, b"\xff", 0o644, "valid UTF-8"),
+        // globalPluginDirs is true or false; an explicit null is not leaving it out.
+        (
+            &folder,
+            br#"{"globalPluginDirs":null}"#,
+            0o644,
+            "invalid type or shape",
+        ),
+        (
+            &folder,
+            br#"{"globalPluginDirs":"no"}"#,
+            0o644,
+            "invalid type or shape",
+        ),
         (&global, shape, 0o600, "invalid type or shape"),
         // Every kitchen's agents get the global file's servers, so it must be the user's alone.
         (&global, b"{}", 0o640, "chmod 600"),
