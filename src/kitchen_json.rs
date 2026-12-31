@@ -17,6 +17,9 @@ pub const GLOBAL: &str = "kitchen.json";
 pub struct File {
     #[serde(rename = "defaultCookBackend")]
     pub default_cook_backend: Option<crate::session::Backend>,
+    /// `false` in the folder's file drops the global file's plugin folders for this kitchen.
+    #[serde(rename = "globalPluginDirs")]
+    global_plugin_dirs: Option<bool>,
     sous: Role,
     pub cooks: Role,
 }
@@ -58,11 +61,22 @@ pub fn paths(home: &Path) -> Result<(PathBuf, PathBuf)> {
 }
 
 /// The kitchen folder's file laid over the global one: settings and Codex config merge, plugin
-/// folders add up, and a server named in both files is the folder's alone.
+/// folders add up unless the folder's file sets `globalPluginDirs` to `false`, and a server
+/// named in both files is the folder's alone.
 pub fn read(home: &Path) -> Result<File> {
     let (global, folder) = paths(home)?;
     let mut file = load(&global, true)?;
-    file.layer(load(&folder, false)?);
+    let top = load(&folder, false)?;
+    if top.global_plugin_dirs == Some(false) {
+        for block in [
+            &mut file.sous.claude,
+            &mut file.cooks.claude,
+            &mut file.cooks.agy,
+        ] {
+            block.plugin_dirs.clear();
+        }
+    }
+    file.layer(top);
     Ok(file)
 }
 
@@ -266,5 +280,43 @@ pub fn merge(base: &mut Value, top: Value) {
             }
         }
         (base, top) => *base = top,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn global_plugin_dirs_false_drops_only_the_global_files_plugin_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let home = root.join("kitchens/k");
+        std::fs::create_dir_all(&home).unwrap();
+        let project = serde_json::json!({"name": "k", "cwd": home, "wiki": "w"});
+        std::fs::write(home.join("project.json"), project.to_string()).unwrap();
+        let global = root.join(GLOBAL);
+        let shared = r#"{"sous":{"claude":{"pluginDirs":["/g/sous"],"settings":{"a":1}}},
+            "cooks":{"claude":{"pluginDirs":["/g/cook"]},"agy":{"pluginDirs":["/g/agy"]}}}"#;
+        std::fs::write(&global, shared).unwrap();
+        std::fs::set_permissions(&global, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let folder = home.join(FILE);
+        let dirs = |file: &File| {
+            let blocks = [&file.sous.claude, &file.cooks.claude, &file.cooks.agy];
+            blocks.map(|b| b.plugin_dirs.clone()).concat()
+        };
+        let own = r#""cooks":{"claude":{"pluginDirs":["/f/cook"]}}"#;
+        std::fs::write(&folder, format!("{{{own}}}")).unwrap();
+        let file = read(&home).unwrap();
+        let all = ["/g/sous", "/g/cook", "/f/cook", "/g/agy"].map(PathBuf::from);
+        assert_eq!(dirs(&file), all);
+        std::fs::write(&folder, format!(r#"{{"globalPluginDirs":false,{own}}}"#)).unwrap();
+        let file = read(&home).unwrap();
+        assert_eq!(dirs(&file), [PathBuf::from("/f/cook")]);
+        assert_eq!(file.sous.claude.settings["a"], 1);
+        std::fs::write(&folder, r#"{"globalPluginDirs":"no"}"#).unwrap();
+        let error = format!("{:#}", read(&home).err().unwrap());
+        assert!(error.contains("invalid type or shape"), "{error}");
     }
 }
