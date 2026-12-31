@@ -924,6 +924,34 @@ pub fn withdrawn(home: &Path, agent: &Agent, key: &str) -> bool {
         && !posted(home, agent, key)
 }
 
+/// Removes what the mod left of deliveries whose ticket or report is no longer in `state`: it lists
+/// the whole mailbox every second, so in a long session these would slow every later claim. One
+/// still in `state` keeps its files, since they are what stops it going out twice.
+pub fn clear_settled(home: &Path, agent: &Agent, state: &State) -> Result<()> {
+    let mailbox = mailbox(home, agent);
+    let part_of = |key: &str, id: &str| {
+        (key.strip_prefix(id)).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    };
+    for entry in fs::read_dir(&mailbox)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        let Some((key, end)) = name.rsplit_once('.') else {
+            continue;
+        };
+        let left = matches!(
+            end,
+            "claimed" | "accepted" | "not_submitted" | "unknown" | "refused" | "withdrawn"
+        );
+        let known = match key.strip_prefix("report-") {
+            Some(key) => state.reports.iter().any(|r| part_of(key, &r.id)),
+            None => state.tickets.iter().any(|t| part_of(key, &t.id)),
+        };
+        if left && !known && !mailbox.join(format!("{key}.json")).exists() {
+            fs::remove_file(mailbox.join(&name))?;
+        }
+    }
+    Ok(())
+}
+
 /// Removes the mailbox of an execution that has stopped or been replaced.
 pub fn retire(home: &Path, agent: &Agent) {
     retire_execution(home, &agent.execution);
