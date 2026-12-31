@@ -3203,6 +3203,14 @@ impl Supervisor {
             if let Err(e) = self.prune_state(crate::pause::now()) {
                 eprintln!("{e:#}");
             }
+            for a in self.state.agents.values() {
+                if a.backend == Backend::Claude
+                    && claude::mailbox(&self.home, a).exists()
+                    && let Err(e) = claude::clear_settled(&self.home, a, &self.state)
+                {
+                    eprintln!("clearing {}'s mailbox: {e:#}", a.name);
+                }
+            }
         }
         self.relaunch_without_mod()?;
         self.fire_schedules(crate::pause::now())?;

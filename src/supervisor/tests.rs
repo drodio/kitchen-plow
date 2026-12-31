@@ -2011,6 +2011,49 @@ fn backdate(path: &Path, seconds: u64) {
         .unwrap();
 }
 
+/// The delivery mod lists the whole mailbox every second: one session's had grown to 13,000 files,
+/// and its tickets waited many seconds, once a quarter of an hour, to be taken.
+#[test]
+fn a_mailbox_keeps_only_the_deliveries_the_state_still_has() {
+    let (_home, mut s, mailbox) = claimed_ticket("sous");
+    s.state
+        .untracked("eng", "p1".into(), "unread".into(), "completed");
+    let unread = s.state.reports[0].id.clone();
+    let kept = [
+        "ready".into(),
+        "tick".into(),
+        "t1.claimed".into(),
+        "t1-2.claimed".into(),
+        "t1-2.accepted".into(),
+        format!("report-{unread}-sess.claimed"),
+        format!("report-{unread}-sess.accepted"),
+        "waiting.json".into(),
+        "waiting.not_submitted".into(),
+    ];
+    let gone = [
+        "t10.claimed",
+        "t10.accepted",
+        "old.claimed",
+        "old.not_submitted",
+        "old-2.withdrawn",
+        "older.unknown",
+        "older.refused",
+        "report-read-sess.claimed",
+        "report-read-sess.accepted",
+    ];
+    for name in kept.iter().map(String::as_str).chain(gone) {
+        fs::write(mailbox.join(name), "").unwrap();
+    }
+    s.last_prune = None;
+    s.tick().unwrap();
+    for name in &kept {
+        assert!(mailbox.join(name).exists(), "{name} went");
+    }
+    for name in gone {
+        assert!(!mailbox.join(name).exists(), "{name} stayed");
+    }
+}
+
 /// The shape a lost outcome leaves, as seen on a sous stuck for a day: `<id>.json` and the
 /// `<id>.claimed` with no `.accepted` or `.refused`, while its mod kept delivering reports.
 #[test]
