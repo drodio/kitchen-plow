@@ -54,12 +54,17 @@ const REPLY = /^Reply when ready: kitchen ticket sous --kitchen-id '(?:[^']|'\\'
 // A notice's route line (NOTICE in src/claude.rs), to a sous from a peer kitchen's sous or outside.
 const NOTICE = 'Notice: information only. This is not a new work ticket; do not answer it.'
 
+// What an agent is told ahead of a ticket sent again (Ticket::sent_again_note in src/attempt.rs).
+const AGAIN =
+  /^Sent again \(attempt \d+\): an earlier attempt may have run in full or in part\..* Check what was already done before repeating any of it\.$/
+
 // A ticket as kitchen delivers it (Claude::deliver in src/claude.rs):
 //   Kitchen ticket <id>        (eight hex digits, src/state.rs short_id)
 //   From: <sender>
 //   [a route line, only to a sous: NOTICE for a notice from a peer kitchen's sous, outside or a
 //    schedule; otherwise from a peer kitchen's sous, ANSWER when the ticket answers one, else
 //    REPLY naming this ticket's own id]
+//   [AGAIN, for one that an earlier attempt may have run]
 //   [from a schedule that isn't sending a notice, `Scheduled run: <name>` (Supervisor::fire_schedules
 //    in src/supervisor.rs), to any agent; the row already names the schedule]
 //   <the ticket's text>
@@ -76,9 +81,11 @@ function ticket(text: string): string | undefined {
   const schedule = /^schedule:(.+)$/.exec(sender)?.[1]
   // Kitchen ends a route line with a newline even before an empty text, so a last line is body.
   const routed =
-    lines.length > 3 &&
-    (((peer || sender === 'outside' || schedule) && route === NOTICE) ||
-      (schedule !== undefined && route === `Scheduled run: ${schedule}`) ||
-      (peer && (ANSWER.test(route) || REPLY.exec(route)?.[1] === id)))
-  return row(sender, lines.slice(routed ? 3 : 2))
+    ((peer || sender === 'outside' || schedule) && route === NOTICE) ||
+    (peer && (ANSWER.test(route) || REPLY.exec(route)?.[1] === id))
+  const body = lines.slice(2)
+  if (routed && body.length > 1) body.shift()
+  if (AGAIN.test(body[0]!) && body.length > 1) body.shift()
+  if (schedule && body[0] === `Scheduled run: ${schedule}` && body.length > 1) body.shift()
+  return row(sender, body)
 }

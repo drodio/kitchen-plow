@@ -84,12 +84,20 @@ pub fn named_key(key: &str) -> Result<bool> {
     }
 }
 
+/// The handles of the agents a host found running.
+pub type Living = std::collections::HashSet<String>;
+
 pub trait Host {
     fn process(&self, _handle: &str) -> Option<crate::platform::Process> {
         None
     }
     fn start(&mut self, launch: &Launch) -> Result<String>;
     fn alive(&mut self, handle: &str) -> bool;
+    /// Every running agent, from one look at the host, or None if the host can't tell that way.
+    /// It ages at once: ask `alive` about an agent before typing into it or stopping it.
+    fn living(&mut self) -> Option<Living> {
+        None
+    }
     fn owns_hook(&self, _handle: &str, _parent: u32) -> bool {
         false
     }
@@ -145,6 +153,13 @@ impl Handle {
             Self::Terminal(p) => p.alive(),
         }
     }
+    /// `alive`, answered from `living` where the host gave one.
+    pub fn alive_in(&self, living: Option<&Living>, host: &mut dyn Host) -> bool {
+        match (self, living) {
+            (Self::Hosted(h), Some(living)) => living.contains(h),
+            _ => self.alive(host),
+        }
+    }
     pub fn stop(&self, host: &mut dyn Host) -> Result<()> {
         match self {
             Self::Starting => Ok(()),
@@ -192,6 +207,15 @@ pub fn environment(home: &Path, name: &str, execution: &str) -> Result<BTreeMap<
     Ok(vars)
 }
 
+/// Whether `kitchen open --resume` has a conversation of `agent`'s to go back to. Codex keeps its
+/// own, so there it only looks whether one was begun.
+pub fn can_resume(agent: &Agent) -> bool {
+    match agent.backend {
+        Backend::Codex => agent.session.is_some(),
+        _ => crate::claude::can_resume(agent),
+    }
+}
+
 /// The kitchen's notes and wiki folders. They sit outside every project folder, so agents
 /// must be granted them explicitly to read and write handoffs without a permission prompt.
 pub fn shared_dirs(home: &Path) -> Result<[PathBuf; 2]> {
@@ -210,6 +234,7 @@ pub enum Backend {
     Claude,
     Codex,
     Agy,
+    Hermes,
 }
 
 impl Backend {
@@ -218,6 +243,10 @@ impl Backend {
             Self::Claude => &crate::codex::TIERS,
             Self::Codex => &["fable", "sonnet", "opus"],
             Self::Agy => &[],
+            Self::Hermes if model.is_some() => {
+                bail!("Hermes runs the model chosen in `hermes setup`; hire it without --model")
+            }
+            Self::Hermes => &[],
         };
         if model.is_some_and(|m| other.contains(&m)) {
             bail!("model shorthand belongs to the other backend; select the matching backend")
@@ -237,7 +266,7 @@ impl Backend {
 }
 
 /// The variables naming where this process was started: the terminal Rex gave it, and the agent
-/// it ran as. Every agent is given its own, so supervisors and Codex's shared daemon drop them.
+/// and session it ran as. Every agent is given its own, so supervisors and Codex's shared daemon drop them.
 pub fn inherited_vars() -> Vec<std::ffi::OsString> {
     const AGENT: &[&str] = &[
         "KITCHEN_AGENT",
@@ -253,6 +282,7 @@ pub fn inherited_vars() -> Vec<std::ffi::OsString> {
             || name.starts_with("OSC7577_")
             || (in_rex && name.starts_with("TERM_PROGRAM"))
             || AGENT.contains(&name.as_ref())
+            || SESSION_VARS.contains(&name.as_ref())
     };
     env::vars_os()
         .map(|(name, _)| name)
@@ -312,13 +342,30 @@ pub fn wait_for_exit(processes: &[(String, crate::platform::Process)]) -> Vec<St
     }
 }
 
+/// What the runtime did with a ticket it was handed.
+pub enum Taken {
+    /// Its turn started.
+    Accepted,
+    /// Proof that it never took it, and why.
+    NotSubmitted(String),
+    /// An error, which proves nothing either way.
+    Unknown(String),
+}
+
 pub enum Lifecycle<'a> {
     Started {
         session: &'a str,
     },
+    /// It started in a copy of the conversation it was told to resume.
+    Copied {
+        session: &'a str,
+        transcript: &'a str,
+    },
     Prompt {
         prompt: Option<&'a str>,
         tickets: Vec<&'a str>,
+        /// The attempt the prompt says it is, for a ticket sent again.
+        attempt: Option<u32>,
     },
     Finished {
         silent: bool,
@@ -330,7 +377,9 @@ pub enum Lifecycle<'a> {
         prompt: Option<&'a str>,
         text: String,
     },
+    /// Claude waits on a permission prompt. `again` is its reminder of one it already raised.
     Blocked {
+        again: bool,
         prompt: &'a str,
         text: String,
     },
@@ -367,17 +416,26 @@ pub enum Lifecycle<'a> {
     /// The agent's Claude was stopped and takes no tickets until a person types at it, marked
     /// with when; `None` once it takes them again.
     Stopped(Option<String>),
-    /// A posted ticket's turn started, or its prompt was refused for the given reason.
+    /// One of Claude's dialogs holds the session (an account choice, the usage-limit menu), marked
+    /// with when it opened; `None` once it closes.
+    Dialog(Option<String>),
+    /// What became of a posted ticket.
     Delivery {
         ticket: String,
-        refused: Option<String>,
+        taken: Taken,
     },
     /// A posted ticket's claim has had no outcome for `UNCONFIRMED`.
     Unconfirmed {
         ticket: String,
     },
-    /// A cook's posted ticket has waited `UNCONFIRMED` without its delivery mod claiming it.
+    /// A cook's ticket, posted at the unix time `posted`, has waited `UNCONFIRMED` without its
+    /// delivery mod claiming it.
     Unclaimed {
+        ticket: String,
+        posted: u64,
+    },
+    /// The delivery mod took a stalled ticket.
+    Claimed {
         ticket: String,
     },
 }
@@ -402,7 +460,7 @@ pub trait Adapter {
     fn bootstrap(&mut self, _home: &Path, _agent: &Agent) -> Result<String> {
         bail!("invariant: only an agent hired without a UI is bootstrapped")
     }
-    /// Reattaches a saved conversation. An error means it cannot resume and a fresh one starts.
+    /// Reattaches a saved conversation. An error means it can't be resumed.
     fn reopen(&mut self, home: &Path, state: &crate::state::State, agent: &Agent) -> Result<()>;
     /// The UI launch for an agent whose conversation already exists.
     fn launch(&mut self, home: &Path, agent: &Agent, resume: bool) -> Result<Launch>;

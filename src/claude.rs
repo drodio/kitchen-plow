@@ -1,6 +1,11 @@
-use crate::session::{Adapter, Backend, Events, Lifecycle};
-use crate::state::{Agent, State, Ticket};
-use crate::{platform, session::Launch, settings::Permissions};
+use crate::session::{Adapter, Backend, Events, Lifecycle, Taken};
+use crate::state::{Agent, BlockKind, CutoverPhase, Report, State, Ticket};
+use crate::{
+    binding::{self, Binding, Folder, Refusal, Who},
+    platform,
+    session::Launch,
+    settings::Permissions,
+};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,7 +21,19 @@ pub struct Event<'a> {
     pub session: &'a str,
     pub owned: bool,
     pub transcript: Option<&'a str>,
+    /// Claude says its session is a copy of another one.
+    pub forked: bool,
     pub kind: Lifecycle<'a>,
+}
+/// The attempt a ticket's prompt says it is, from the one line where `deliver` writes that. The
+/// ticket's own text below it may quote another's.
+fn sent_again(prompt: &str) -> Option<u32> {
+    let mut lines = prompt.lines();
+    lines.find(|l| l.starts_with("Kitchen ticket "))?;
+    lines.next().filter(|l| l.starts_with("From: "))?;
+    let line = lines.next()?;
+    let reply = [ANSWER, REPLY, NOTICE].iter().any(|r| line.starts_with(r));
+    crate::attempt::noted(if reply { lines.next()? } else { line })
 }
 pub fn decode<'a>(event: &'a Value, key: &'a str) -> Option<Event<'a>> {
     let p = &event["payload"];
@@ -26,6 +43,7 @@ pub fn decode<'a>(event: &'a Value, key: &'a str) -> Option<Event<'a>> {
         "SessionStart" => Lifecycle::Started { session },
         "UserPromptSubmit" => Lifecycle::Prompt {
             prompt,
+            attempt: sent_again(p["prompt"].as_str().unwrap_or("")),
             tickets: p["prompt"]
                 .as_str()
                 .unwrap_or("")
@@ -65,10 +83,14 @@ pub fn decode<'a>(event: &'a Value, key: &'a str) -> Option<Event<'a>> {
                 || p["notification_type"] == "permission_prompt" =>
         {
             Lifecycle::Blocked {
+                again: p["hook_event_name"] == "Notification",
                 prompt: prompt?,
                 text: format!(
                     "Claude blocked, needs approval: {}",
-                    p["message"].as_str().unwrap_or("PermissionRequest")
+                    p["message"]
+                        .as_str()
+                        .or(p["tool_name"].as_str())
+                        .unwrap_or("PermissionRequest")
                 ),
             }
         }
@@ -89,6 +111,7 @@ pub fn decode<'a>(event: &'a Value, key: &'a str) -> Option<Event<'a>> {
         session,
         owned: event["owned"].as_bool().unwrap_or(false),
         transcript: p["transcript_path"].as_str(),
+        forked: p["source"] == "fork",
         kind,
     })
 }
@@ -106,13 +129,30 @@ pub fn signals<'a>(state: &State, event: &'a Value, key: &'a str) -> Events<'a> 
         return vec![];
     }
     let started = matches!(e.kind, Lifecycle::Started { .. });
-    let current = a.session.as_deref().unwrap_or(e.execution);
+    let current = a.conversation();
     if e.session != current && !(started && e.owned) {
         return vec![];
     }
+    // A fork is a copy of the conversation the agent is in: the one it was resumed on, if it has
+    // named no other yet. It is held as a copy until its file exists. A lead being moved that has
+    // named its conversation should make no other, so there it counts as a different one.
+    let named = (a.cutover.as_ref()).is_some_and(|p| p.phase == CutoverPhase::AwaitingMailbox);
+    if let (true, true, false, Some(transcript)) = (started, e.forked, named, e.transcript)
+        && e.session != current
+    {
+        let session = e.session;
+        let copied = Lifecycle::Copied {
+            session,
+            transcript,
+        };
+        return vec![(a.name.clone(), copied)];
+    }
     let mut facts = Vec::new();
+    let in_copy = a.copy.as_ref().is_some_and(|c| c.session == e.session);
     if let Some(path) = e.transcript.filter(|_| {
-        !a.cutover.as_ref().is_some_and(|p| p.checking_replacement()) || e.session == current
+        !in_copy
+            && (!a.cutover.as_ref().is_some_and(|p| p.checking_replacement())
+                || e.session == current)
     }) {
         facts.push((a.name.clone(), Lifecycle::Transcript(path)));
     }
@@ -120,13 +160,48 @@ pub fn signals<'a>(state: &State, event: &'a Value, key: &'a str) -> Events<'a> 
     facts
 }
 
-#[derive(Default)]
-pub struct Claude {
-    /// Set for one launch whose caller has just checked the login itself.
-    pub login_checked: bool,
+/// A ticket as `agent` reads it: who it is from and how to answer it, then its text.
+pub fn envelope(agent: &Agent, t: &Ticket) -> String {
+    let sender = t.origin.as_ref().and_then(|p| crate::project::read(p).ok());
+    let selector = t
+        .origin
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|id| id.to_string_lossy());
+    let reply = match (&t.reply_to, &selector) {
+        _ if t.notice => format!("\n{NOTICE}"),
+        (Some(id), _) => {
+            format!("\n{ANSWER}{id}. This is not a new work ticket; do not answer it.")
+        }
+        (None, Some(p)) => format!(
+            "\n{REPLY}kitchen ticket sous --kitchen-id {} --reply-to {} \"your answer\"",
+            platform::quote(p),
+            t.id
+        ),
+        _ => String::new(),
+    };
+    // A ticket to the sous with no sending kitchen came from a shell or a script; the sous role
+    // says how to answer one.
+    let outside = agent.name == "sous" && t.origin.is_none();
+    let sender = match (&t.from, sender) {
+        (Some(from), _) => from.clone(),
+        (None, Some(p)) => format!("{}/sous", p.name),
+        (None, None) if outside => "outside".into(),
+        (None, None) => "sous".into(),
+    };
+    let short = crate::state::short(&t.id);
+    // kitchen-view (plugin-view/hooks/view.tsx) draws the row from this text's layout.
+    let again = t.sent_again_note();
+    format!(
+        "Kitchen ticket {short}\nFrom: {sender}{reply}\n{again}{}",
+        t.text
+    )
 }
+
+pub struct Claude;
 impl Adapter for Claude {
     fn hire(&mut self, home: &Path, _: &State, agent: &mut Agent) -> Result<Option<Launch>> {
+        agent.binding = Some(bind(home, agent, &agent.account, check_login)?);
         self.launch(home, agent, false).map(Some)
     }
     fn reopen(&mut self, _: &Path, _: &State, agent: &Agent) -> Result<()> {
@@ -136,9 +211,6 @@ impl Adapter for Claude {
         Ok(())
     }
     fn launch(&mut self, home: &Path, agent: &Agent, resume: bool) -> Result<Launch> {
-        if !std::mem::take(&mut self.login_checked) {
-            check_login()?;
-        }
         launch(home, agent, agent.session.as_deref().filter(|_| resume))
     }
     fn turns_outlive_ui(&self) -> bool {
@@ -148,37 +220,7 @@ impl Adapter for Claude {
         true
     }
     fn deliver(&mut self, home: &Path, agent: &Agent, t: &Ticket) -> Result<Option<String>> {
-        let sender = t.origin.as_ref().and_then(|p| crate::project::read(p).ok());
-        let selector = t
-            .origin
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|id| id.to_string_lossy());
-        let reply = match (&t.reply_to, &selector) {
-            _ if t.notice => format!("\n{NOTICE}"),
-            (Some(id), _) => format!(
-                "\nAnswer to your ticket {id}. This is not a new work ticket; do not answer it."
-            ),
-            (None, Some(p)) => format!(
-                "\nReply when ready: kitchen ticket sous --kitchen-id {} --reply-to {} \"your answer\"",
-                platform::quote(p),
-                t.id
-            ),
-            _ => String::new(),
-        };
-        // A ticket to the sous with no sending kitchen came from a shell or a script; the sous role
-        // says how to answer one.
-        let outside = agent.name == "sous" && t.origin.is_none();
-        let sender = match (&t.from, sender) {
-            (Some(from), _) => from.clone(),
-            (None, Some(p)) => format!("{}/sous", p.name),
-            (None, None) if outside => "outside".into(),
-            (None, None) => "sous".into(),
-        };
-        let short = crate::state::short(&t.id);
-        // kitchen-view (plugin-view/hooks/view.tsx) draws the row from this text's layout.
-        let text = format!("Kitchen ticket {short}\nFrom: {sender}{reply}\n{}", t.text);
-        post(home, agent, &t.id, &text)?;
+        post(home, agent, &t.delivery_key(), &envelope(agent, t))?;
         Ok(None)
     }
     fn context(&self, home: &Path, agent: &Agent) -> Option<crate::context::Usage> {
@@ -192,25 +234,64 @@ impl Adapter for Claude {
             .values()
             .filter(|a| a.backend == Backend::Claude)
         {
-            if a.startup_deadline.is_some() && mod_ready(home, a) {
+            let checked_in = a.startup_deadline.is_some() && mod_ready(home, a);
+            if checked_in {
                 facts.push((a.name.clone(), Lifecycle::CheckedIn));
             }
-            let stopped = fs::read_to_string(mailbox(home, a).join("stopped")).ok();
-            let blocked = a.blocked.as_ref().is_some_and(|b| b.id == STOPPED);
-            if a.name != "sous" && stopped.is_some() != blocked {
-                facts.push((a.name.clone(), Lifecycle::Stopped(stopped)));
+            // The sous is never blocked by a Stop or a dialog: its mod still holds its deliveries.
+            if a.name != "sous" {
+                let mark = |id: &str| fs::read_to_string(mailbox(home, a).join(id)).ok();
+                let blocked = |id: &str| a.blocked.as_ref().is_some_and(|b| b.id == id);
+                let (stopped, dialog) = (mark(STOPPED), mark(DIALOG));
+                // A failed start or restart comes first; a dialog still open after it is told then.
+                let unstarted = a.blocked.as_ref().and_then(|b| b.kind) == Some(BlockKind::Startup)
+                    && !checked_in;
+                // Each is told only when the block in place differs, and a hold that ended goes
+                // first, so the other takes over in the same poll and no ticket is sent between
+                // them. A dialog shows over a Stop: the Stop's advice is to type and press Enter,
+                // which could answer the dialog.
+                let mut holds = Vec::new();
+                if blocked(STOPPED) && stopped.is_none() {
+                    holds.push(Lifecycle::Stopped(None));
+                }
+                if blocked(DIALOG) && dialog.is_none() {
+                    holds.push(Lifecycle::Dialog(None));
+                }
+                if dialog.is_some() {
+                    if !blocked(DIALOG) && !unstarted {
+                        holds.push(Lifecycle::Dialog(dialog));
+                    }
+                } else if let Some(mark) = stopped
+                    && !blocked(STOPPED)
+                {
+                    // Behind another block a Stop is told once, not saved again on every poll. The
+                    // dialog that just closed covers it no longer.
+                    let covered = a.blocked.is_some() && !a.is_stalled() && !blocked(DIALOG);
+                    let key = stop_key(&mark);
+                    let told = |r: &Report| r.cook == a.name && r.prompt.as_ref() == Some(&key);
+                    if !covered || !state.reports.iter().any(told) {
+                        holds.push(Lifecycle::Stopped(Some(mark)));
+                    }
+                }
+                facts.extend(holds.into_iter().map(|hold| (a.name.clone(), hold)));
             }
-            let delivering =
-                |t: &&Ticket| a.active.as_ref() == Some(&t.id) && t.status == "delivering";
-            let Some(t) = state.tickets.iter().find(delivering) else {
+            let Some(t) = state.tickets.iter().find(|t| t.is_posted_to(a)) else {
                 continue;
             };
-            let refused = match pickup(home, a, &t.id) {
-                Pickup::Accepted => None,
-                Pickup::Refused(why) => Some(why),
+            let key = t.delivery_key();
+            let taken = match pickup(home, a, &key) {
+                Pickup::Accepted => Taken::Accepted,
+                Pickup::NotSubmitted(why) => Taken::NotSubmitted(why),
+                Pickup::Unknown(why) => Taken::Unknown(why),
+                // Only a stalled ticket is queued while posted.
+                Pickup::Claimed if t.status == "queued" => {
+                    let ticket = t.id.clone();
+                    facts.push((a.name.clone(), Lifecycle::Claimed { ticket }));
+                    continue;
+                }
                 // Once the agent is blocked or its ticket turn started, the event changes nothing.
                 Pickup::Claimed
-                    if claimed_for(home, a, &t.id) > Some(UNCONFIRMED)
+                    if claimed_for(home, a, &key) > Some(UNCONFIRMED)
                         && (a.name == "sous"
                             || (a.ticket_prompt.is_none() && a.blocked.is_none())) =>
                 {
@@ -223,16 +304,17 @@ impl Adapter for Claude {
                 Pickup::Waiting
                     if a.name != "sous"
                         && a.blocked.is_none()
-                        && posted_for(home, a, &t.id) > Some(UNCONFIRMED) =>
+                        && posted_for(home, a, &key) > Some(UNCONFIRMED) =>
                 {
                     let ticket = t.id.clone();
-                    facts.push((a.name.clone(), Lifecycle::Unclaimed { ticket }));
+                    let posted = posted_at(home, a, &key);
+                    facts.push((a.name.clone(), Lifecycle::Unclaimed { ticket, posted }));
                     continue;
                 }
                 Pickup::Waiting | Pickup::Claimed => continue,
             };
             let ticket = t.id.clone();
-            facts.push((a.name.clone(), Lifecycle::Delivery { ticket, refused }));
+            facts.push((a.name.clone(), Lifecycle::Delivery { ticket, taken }));
         }
         Ok(facts)
     }
@@ -344,37 +426,102 @@ pub fn check_login() -> Result<()> {
     }
     login_status(Command::new("claude"), std::time::Duration::from_secs(30))
 }
+/// Whether the shell that starts agents finds Claude Code.
+pub fn installed() -> Result<()> {
+    let program = String::from("claude");
+    #[cfg(feature = "test-host")]
+    let program = env::var("KITCHEN_TEST_AGENT").unwrap_or(program);
+    let mut look = Command::new("bash");
+    look.args(["-lc", r#"command -v -- "$0""#, &program]);
+    match output_within(&mut look, std::time::Duration::from_secs(30))? {
+        Some((status, _)) if status.success() => Ok(()),
+        Some(_) => bail!("Claude Code isn't installed, or isn't on PATH."),
+        None => bail!("The login shell didn't say in time whether Claude Code is installed."),
+    }
+}
 /// Runs `claude auth status`, killing it if it hasn't finished within `timeout`.
 fn login_status(mut command: Command, timeout: std::time::Duration) -> Result<()> {
+    let run = output_within(command.args(["auth", "status"]), timeout).with_context(|| {
+        let path = env::var("PATH").unwrap_or_default();
+        format!("Claude Code not found in PATH {path}; install it or add its directory to PATH")
+    })?;
+    let Some((status, stdout)) = run else {
+        bail!("claude auth status didn't finish in time");
+    };
+    let v: Value = serde_json::from_slice(&stdout)
+        .context("cannot read Claude login status; check claude auth status")?;
+    if !status.success() || v["loggedIn"] != true {
+        bail!("Claude is not logged in; sign in before opening a kitchen");
+    }
+    Ok(())
+}
+/// Runs `command` for its exit status and output, or kills it with what it started and returns
+/// None if it hasn't finished within `timeout`.
+fn output_within(
+    command: &mut Command,
+    timeout: std::time::Duration,
+) -> Result<Option<(std::process::ExitStatus, Vec<u8>)>> {
     use std::io::Seek;
     let deadline = std::time::Instant::now() + timeout;
     // A file, not a pipe: a descendant that keeps its output open can't hold up the read.
     let mut output = tempfile::tempfile()?;
-    let mut child = (command.args(["auth", "status"]))
-        .stdout(output.try_clone()?)
-        .spawn()
-        .with_context(|| {
-            let path = env::var("PATH").unwrap_or_default();
-            format!("Claude Code not found in PATH {path}; install it or add its directory to PATH")
-        })?;
+    use std::os::unix::process::CommandExt;
+    let mut child = (command.stdout(output.try_clone()?).process_group(0)).spawn()?;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            child.wait()?;
-            bail!("claude auth status didn't finish in time");
+            platform::kill_group(&mut child)?;
+            return Ok(None);
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     let mut stdout = Vec::new();
     output.rewind()?;
     output.read_to_end(&mut stdout)?;
-    let v: Value = serde_json::from_slice(&stdout)
-        .context("cannot read Claude login status; check claude auth status")?;
-    if !status.success() || v["loggedIn"] != true {
-        bail!("Claude is not logged in; sign in before opening a kitchen");
+    Ok(Some((status, stdout)))
+}
+/// Checks that Claude started through `account`'s launcher reads the config folder a move copies
+/// the conversation to. Only the launcher knows which folder it sets, so it is run as for Claude,
+/// with a command that prints that folder in Claude's place.
+pub fn check_account_config(home: &Path, agent: &crate::state::Agent, account: &str) -> Result<()> {
+    const FOLDER: &str = "kitchen reads config folder ";
+    let file = crate::kitchen_json::read(home)?;
+    let mut probe = Launch {
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            r#"printf '\n%s%s\n' "$0" "${CLAUDE_CONFIG_DIR-$HOME/.claude}""#.into(),
+            FOLDER.into(),
+        ],
+        env: crate::session::environment(home, &agent.name, &agent.execution)?,
+        unset: Vec::new(),
+        cwd: agent.cwd.clone(),
+    };
+    let copied_to = through_account(&mut probe, &file, home, account)?;
+    let mut command = probe.command();
+    // A launcher handles credentials, so nothing it says is logged or reported.
+    (command.stdin(std::process::Stdio::null())).stderr(std::process::Stdio::null());
+    let run = output_within(&mut command, std::time::Duration::from_secs(30))?;
+    let Some((status, stdout)) = run else {
+        bail!("the launcher of account {account} in kitchen.json didn't start a command in time");
+    };
+    let stdout = String::from_utf8_lossy(&stdout);
+    let read = (stdout.lines().next_back())
+        .and_then(|line| line.strip_prefix(FOLDER))
+        .filter(|read| status.success() && !read.is_empty());
+    let Some(read) = read else {
+        bail!(
+            "the launcher of account {account} in kitchen.json didn't run the command it was given with a config folder set ({status})"
+        );
+    };
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    if real(Path::new(read)) != real(&copied_to) {
+        bail!(
+            "its launcher has Claude read the config folder {read}, but the conversation would be copied to {}. Set config_dir to {read} for account {account} in the global kitchen.json",
+            copied_to.display()
+        );
     }
     Ok(())
 }
@@ -402,8 +549,7 @@ pub fn launch(home: &Path, agent: &crate::state::Agent, resume: Option<&str>) ->
         env_home.as_deref(),
     )?);
     if role == "sous" {
-        let root = crate::project::kitchen_root(home).context("invalid kitchen home")?;
-        fs::write(home.join("plugin/roles/sous.md"), sous_instructions(root)?)?;
+        write_sous_role(home)?;
     }
     let file = crate::kitchen_json::read(home)?;
     let overlay = file.claude(name == "sous");
@@ -490,27 +636,56 @@ pub fn launch(home: &Path, agent: &crate::state::Agent, resume: Option<&str>) ->
             launch.args.extend([flag.into(), value.clone()]);
         }
     }
-    // The account's launcher chooses the login, then execs Claude's command line. The supervisor's
-    // own login must not reach it: Claude would prefer an inherited token over the account's.
     if let Some(account) = &agent.account {
-        let launcher = file.launcher(account)?;
-        launch.unset = ACCOUNT_VARS.iter().map(|v| v.to_string()).collect();
-        // Without a config folder Claude would read ~/.claude, the default account's settings and
-        // credentials; this one is the account's own unless its launcher names another.
-        let config = file.account_config_dir(home, account)?;
-        launch
-            .env
-            .insert("CLAUDE_CONFIG_DIR".into(), config.display().to_string());
-        let claude = std::mem::replace(&mut launch.program, launcher[0].clone());
-        let args = std::mem::take(&mut launch.args);
-        launch.args = launcher[1..]
-            .iter()
-            .cloned()
-            .chain([claude])
-            .chain(args)
-            .collect();
+        through_account(&mut launch, &file, home, account)?;
+    } else if let Some(binding) = &agent.binding {
+        on_own_login(&mut launch, binding);
     }
     Ok(launch)
+}
+/// Starts `launch` on the user's own login as `binding` saved it, whatever this supervisor or its
+/// host inherited.
+fn on_own_login(launch: &mut Launch, binding: &Binding) {
+    launch.unset = vec!["CLAUDE_CONFIG_DIR".into()];
+    if let Some(folder) = &binding.folder.set {
+        launch
+            .env
+            .insert("CLAUDE_CONFIG_DIR".into(), folder.display().to_string());
+    }
+    if binding.who.is_some() {
+        (launch.unset).extend(binding::LOGIN_VARS.iter().map(|v| v.to_string()));
+        if !binding.endpoint {
+            (launch.unset).extend(binding::ENDPOINT_VARS.iter().map(|v| v.to_string()));
+        }
+    }
+}
+/// Starts `launch` through `account`'s launcher, which chooses the login, then execs the command
+/// line it is given. Returns the config folder the launcher is handed.
+fn through_account(
+    launch: &mut Launch,
+    file: &crate::kitchen_json::File,
+    home: &Path,
+    account: &str,
+) -> Result<PathBuf> {
+    let launcher = file.launcher(account)?;
+    // The supervisor's own login must not reach the launcher: Claude would prefer an inherited
+    // token over the account's.
+    launch.unset = ACCOUNT_VARS.iter().map(|v| v.to_string()).collect();
+    // Without a config folder Claude would read ~/.claude, the default account's settings and
+    // credentials; this one is the account's own unless its launcher names another.
+    let config = file.account_config_dir(home, account)?;
+    launch
+        .env
+        .insert("CLAUDE_CONFIG_DIR".into(), config.display().to_string());
+    let program = std::mem::replace(&mut launch.program, launcher[0].clone());
+    let args = std::mem::take(&mut launch.args);
+    launch.args = launcher[1..]
+        .iter()
+        .cloned()
+        .chain([program])
+        .chain(args)
+        .collect();
+    Ok(config)
 }
 
 /// The variables that choose which Claude login, endpoint or configuration a cook runs with.
@@ -525,8 +700,11 @@ const ACCOUNT_VARS: &[&str] = &[
     "AWS_*",
 ];
 
+const ANSWER: &str = "Answer to your ticket ";
+const REPLY: &str = "Reply when ready: ";
 /// The route line of a notice; kitchen-view (plugin-view/hooks/view.tsx) matches it exactly.
-const NOTICE: &str = "Notice: information only. This is not a new work ticket; do not answer it.";
+pub const NOTICE: &str =
+    "Notice: information only. This is not a new work ticket; do not answer it.";
 
 /// Read and Edit allow rules for whole folders. Rule paths are gitignore-style patterns, so a
 /// pattern character in a folder's path could match its siblings too; such a path is refused.
@@ -607,7 +785,10 @@ fn grantable(tree: &Path, protected: &[PathBuf]) -> bool {
 /// The folder where kitchen's delivery mod (`plugin/hooks/delivery.ts`) in one Claude execution
 /// picks up its deliveries and leaves its readiness, claims and refusals.
 pub fn mailbox(home: &Path, agent: &Agent) -> PathBuf {
-    home.join("agents").join(&agent.execution).join("mailbox")
+    mailbox_of(home, &agent.execution)
+}
+fn mailbox_of(home: &Path, execution: &str) -> PathBuf {
+    home.join("agents").join(execution).join("mailbox")
 }
 
 /// Leaves `text` for the agent's delivery mod to submit as a prompt of its own.
@@ -621,6 +802,25 @@ pub fn post(home: &Path, agent: &Agent, key: &str, text: &str) -> Result<()> {
 
 /// The block id of a cook whose Claude was stopped; its delivery mod marks the stop in the mailbox.
 pub const STOPPED: &str = "stopped";
+/// The key of the one report a Stop gets, from its mark.
+pub fn stop_key(mark: &str) -> String {
+    format!("{STOPPED}:{mark}")
+}
+/// The block id of a cook held by one of Claude's dialogs; its delivery mod marks it in the mailbox.
+pub const DIALOG: &str = "dialog";
+/// The mark of the dialog that holds `agent`, if one is open.
+pub fn dialog_mark(home: &Path, agent: &Agent) -> Option<String> {
+    fs::read_to_string(mailbox(home, agent).join(DIALOG)).ok()
+}
+/// The key of the one report a dialog gets, from its mark.
+pub fn dialog_key(mark: &str) -> String {
+    format!("{DIALOG}:{mark}")
+}
+/// Which hold a report's key is for, if it is a Stop's or a dialog's.
+pub fn hold_of(key: &str) -> Option<&'static str> {
+    let (hold, _) = key.split_once(':')?;
+    [STOPPED, DIALOG].into_iter().find(|id| *id == hold)
+}
 
 /// What the delivery mod did with a posted delivery.
 #[derive(Debug, PartialEq)]
@@ -630,15 +830,24 @@ pub enum Pickup {
     Claimed,
     /// Its prompt's turn started.
     Accepted,
-    Refused(String),
+    /// It says it never submitted the prompt, or a prompt hook dropped it.
+    NotSubmitted(String),
+    /// Submitting gave an error, which can come after Claude took the prompt.
+    Unknown(String),
 }
 pub fn pickup(home: &Path, agent: &Agent, key: &str) -> Pickup {
     let file = |end: &str| mailbox(home, agent).join(format!("{key}.{end}"));
-    match fs::read_to_string(file("refused")) {
-        Ok(reason) => Pickup::Refused(reason),
-        Err(_) if file("accepted").exists() => Pickup::Accepted,
-        Err(_) if file("claimed").exists() => Pickup::Claimed,
-        Err(_) => Pickup::Waiting,
+    let read = |end| fs::read_to_string(file(end)).ok();
+    if let Some(reason) = read("not_submitted") {
+        return Pickup::NotSubmitted(reason);
+    }
+    // An older mod wrote `refused` both for a prompt it never submitted and for one that gave an
+    // error after Claude may have taken it.
+    match read("unknown").or_else(|| read("refused")) {
+        Some(reason) => Pickup::Unknown(reason),
+        None if file("accepted").exists() => Pickup::Accepted,
+        None if file("claimed").exists() => Pickup::Claimed,
+        None => Pickup::Waiting,
     }
 }
 
@@ -655,6 +864,23 @@ pub fn posted_for(home: &Path, agent: &Agent, key: &str) -> Option<std::time::Du
 pub fn claimed_for(home: &Path, agent: &Agent, key: &str) -> Option<std::time::Duration> {
     age(&mailbox(home, agent).join(format!("{key}.claimed")))
 }
+/// When a delivery for `key` was posted, unix seconds; 0 if it is gone.
+fn posted_at(home: &Path, agent: &Agent, key: &str) -> u64 {
+    let post = mailbox(home, agent).join(format!("{key}.json"));
+    let at = fs::metadata(post).and_then(|m| m.modified()).ok();
+    at.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |at| at.as_secs())
+}
+/// Counts the wait of a post or its claim from now. A claim is the renamed post, so until the mod
+/// touches it, it carries the time of a post that may already have waited longer than
+/// `UNCONFIRMED`; time spent behind a Stop or a dialog is no sign of trouble either.
+pub fn restart_wait(home: &Path, agent: &Agent, key: &str) {
+    for end in ["json", "claimed"] {
+        if let Ok(file) = fs::File::open(mailbox(home, agent).join(format!("{key}.{end}"))) {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
+    }
+}
 fn age(path: &Path) -> Option<std::time::Duration> {
     let made = fs::metadata(path).and_then(|m| m.modified()).ok()?;
     Some(made.elapsed().unwrap_or_default())
@@ -665,19 +891,76 @@ pub const UNCONFIRMED: std::time::Duration = std::time::Duration::from_secs(120)
 
 /// Whether the delivery mod has loaded in the agent's Claude.
 pub fn mod_ready(home: &Path, agent: &Agent) -> bool {
-    mailbox(home, agent).join("ready").exists()
+    ready_in(home, &agent.execution)
+}
+/// The same for an execution that isn't an agent's yet.
+pub fn ready_in(home: &Path, execution: &str) -> bool {
+    mailbox_of(home, execution).join("ready").exists()
 }
 
-/// Withdraws a delivery the mod has not claimed yet; true if it was withdrawn before a claim.
-/// The mod claims by renaming the posted file, so removing it first leaves nothing to claim.
+/// What the delivery mod last recorded about its once-a-second check, and how long ago; None for a
+/// mod too old to record it, or one that hasn't yet.
+pub fn last_check(home: &Path, agent: &Agent) -> Option<String> {
+    let record = fs::read_to_string(mailbox(home, agent).join("tick")).ok()?;
+    let (taken, doing) = record.split_once(' ')?;
+    let taken = std::time::Duration::from_millis(taken.parse().ok()?);
+    let ago = std::time::UNIX_EPOCH.elapsed().ok()?.saturating_sub(taken);
+    Some(format!("{} s ago: {doing}", ago.as_secs()))
+}
+
+/// Takes back a delivery the mod has not claimed yet; true only if that proves it never will. The
+/// mod claims by renaming the same file, so only one of the two renames can succeed. A file that
+/// is gone, a claim beside it, or any other failure proves nothing. One already taken back, by a
+/// supervisor that ended before it saved that, still counts.
 pub fn withdraw(home: &Path, agent: &Agent, key: &str) -> bool {
-    let _ = fs::remove_file(mailbox(home, agent).join(format!("{key}.json")));
-    pickup(home, agent, key) == Pickup::Waiting
+    let file = |end: &str| mailbox(home, agent).join(format!("{key}.{end}"));
+    let untouched = || pickup(home, agent, key) == Pickup::Waiting;
+    untouched()
+        && (fs::rename(file("json"), file("withdrawn")).is_ok() || withdrawn(home, agent, key))
+        && untouched()
+}
+/// Whether kitchen took the delivery for `key` back and hasn't posted it again.
+pub fn withdrawn(home: &Path, agent: &Agent, key: &str) -> bool {
+    mailbox(home, agent)
+        .join(format!("{key}.withdrawn"))
+        .exists()
+        && !posted(home, agent, key)
+}
+
+/// Removes what the mod left of deliveries whose ticket or report is no longer in `state`: it lists
+/// the whole mailbox every second, so in a long session these would slow every later claim. One
+/// still in `state` keeps its files, since they are what stops it going out twice.
+pub fn clear_settled(home: &Path, agent: &Agent, state: &State) -> Result<()> {
+    let mailbox = mailbox(home, agent);
+    let part_of = |key: &str, id: &str| {
+        (key.strip_prefix(id)).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    };
+    for entry in fs::read_dir(&mailbox)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        let Some((key, end)) = name.rsplit_once('.') else {
+            continue;
+        };
+        let left = matches!(
+            end,
+            "claimed" | "accepted" | "not_submitted" | "unknown" | "refused" | "withdrawn"
+        );
+        let known = match key.strip_prefix("report-") {
+            Some(key) => state.reports.iter().any(|r| part_of(key, &r.id)),
+            None => state.tickets.iter().any(|t| part_of(key, &t.id)),
+        };
+        if left && !known && !mailbox.join(format!("{key}.json")).exists() {
+            fs::remove_file(mailbox.join(&name))?;
+        }
+    }
+    Ok(())
 }
 
 /// Removes the mailbox of an execution that has stopped or been replaced.
 pub fn retire(home: &Path, agent: &Agent) {
-    let _ = fs::remove_dir_all(mailbox(home, agent));
+    retire_execution(home, &agent.execution);
+}
+pub fn retire_execution(home: &Path, execution: &str) {
+    let _ = fs::remove_dir_all(mailbox_of(home, execution));
 }
 
 /// Why a Claude session never confirmed that kitchen's delivery mod loaded.
@@ -724,8 +1007,25 @@ pub fn hook() -> Result<()> {
             }
             Err(_) => None,
         };
+        // One that kitchen resume-only just started isn't in the saved state until it checks in.
         if let Some(state) = &state
-            && let Some(agent) = state.agents.values().find(|a| a.execution == execution)
+            && let Some(handle) = crate::supervisor::recovery::starting(&home, &execution)
+        {
+            // Its handle is written down a moment after it starts.
+            if !matches!(handle, crate::session::Handle::Starting) {
+                let host = crate::supervisor::host_for(&home, state)?;
+                if !handle.owns_hook(&*host, platform::parent_pid()) {
+                    return Ok(());
+                }
+                break;
+            }
+        }
+        // Nor is a sous that kitchen open just started.
+        let starting = crate::supervisor::opening::starting(&home);
+        let states = state.iter().chain(&starting);
+        if let Some((state, agent)) = states
+            .flat_map(|state| state.agents.values().map(move |a| (state, a)))
+            .find(|(_, a)| a.execution == execution)
         {
             let host = crate::supervisor::host_for(&home, state)?;
             if !agent.handle.owns_hook(&*host, platform::parent_pid()) {
@@ -965,6 +1265,13 @@ fn role_lines() -> Result<String> {
     ))
 }
 
+/// Writes the sous's instructions where every backend reads a role, and returns them.
+pub fn write_sous_role(home: &Path) -> Result<String> {
+    let root = crate::project::kitchen_root(home).context("invalid kitchen home")?;
+    let text = sous_instructions(root)?;
+    fs::write(crate::session::role_prompt_path(home, "sous"), &text)?;
+    Ok(text)
+}
 /// The sous's instructions, with the review guidance the global settings in `root` choose.
 fn sous_instructions(root: &Path) -> Result<String> {
     let review = match crate::settings::review(root)? {
@@ -996,12 +1303,256 @@ pub fn catalog(home: Option<&Path>) -> Result<Value> {
     Ok(json!({"specVersion":"0.9","entries":entries,"errors":roles.errors()}))
 }
 
-/// The config folder a cook on the user's own login reads: the supervisor's `CLAUDE_CONFIG_DIR`,
+/// The config folder an agent on the user's own login reads: `CLAUDE_CONFIG_DIR` when it is set,
 /// else `~/.claude`.
+fn own_folder(set: Option<PathBuf>) -> Folder {
+    let path = (set.clone())
+        .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".claude"));
+    Folder { set, path }
+}
+/// The folder of the user's own Claude login, as this process's environment names it.
+pub fn own_login_folder() -> Folder {
+    own_folder(env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
+}
 pub fn own_config_dir() -> PathBuf {
-    env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".claude"))
+    own_folder(env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from)).path
+}
+
+/// What Claude says about the login a launch would use.
+struct SignIn {
+    /// `CLAUDE_CONFIG_DIR` as Claude was given it.
+    folder: Option<PathBuf>,
+    /// Whether a variable, rather than the folder, may sign it in.
+    in_environment: bool,
+    /// Whether a variable chose where it sends its login.
+    endpoint: bool,
+    /// None when Claude gave no answer.
+    logged_in: Option<bool>,
+    /// The email and organization, which Claude gives for a login kept in a folder.
+    who: Option<[String; 2]>,
+}
+/// Asks Claude who is signed in, started just as `agent` would be on `account` with `saved`, or
+/// with what it inherits when nothing is saved. None if it can't be asked.
+fn ask_sign_in(
+    home: &Path,
+    agent: &Agent,
+    account: &Option<String>,
+    saved: Option<&Binding>,
+) -> Result<Option<SignIn>> {
+    const MARK: &str = "kitchen asks who is signed in";
+    let program = String::from("claude");
+    #[cfg(feature = "test-host")]
+    let program = env::var("KITCHEN_TEST_AGENT").unwrap_or(program);
+    // Unit tests never reach the login of whoever runs them.
+    #[cfg(test)]
+    if program == "claude" {
+        return Ok(None);
+    }
+    let script = format!(
+        r#"printf '\n%s\n' "$1"
+if [ -n "${{CLAUDE_CONFIG_DIR+x}}" ]; then printf 'set %s\n' "$CLAUDE_CONFIG_DIR"; else echo unset; fi
+login=folder; endpoint=none
+for v in $(compgen -e); do case $v in {}) login=environment;; {}) endpoint=set;; esac; done
+echo $login; echo $endpoint
+exec "$0" auth status --json"#,
+        binding::LOGIN_VARS.join("|"),
+        binding::ENDPOINT_VARS.join("|")
+    );
+    let mut ask = Launch {
+        program: "bash".into(),
+        args: vec!["-c".into(), script, program, MARK.into()],
+        env: crate::session::environment(home, &agent.name, &agent.execution)?,
+        unset: Vec::new(),
+        cwd: agent.cwd.clone(),
+    };
+    match (account, saved) {
+        (Some(account), _) => {
+            let file = crate::kitchen_json::read(home)?;
+            through_account(&mut ask, &file, home, account)?;
+        }
+        (None, Some(binding)) => on_own_login(&mut ask, binding),
+        (None, None) => {}
+    }
+    let mut command = ask.command();
+    // A launcher handles credentials, so nothing it says is logged or reported.
+    (command.stdin(std::process::Stdio::null())).stderr(std::process::Stdio::null());
+    let run = output_within(&mut command, std::time::Duration::from_secs(30))
+        .context("asking Claude who is signed in")?;
+    let Some((_, stdout)) = run else {
+        return Ok(None);
+    };
+    let stdout = String::from_utf8_lossy(&stdout);
+    let Some((_, answer)) = stdout.rsplit_once(&format!("\n{MARK}\n")) else {
+        return Ok(None);
+    };
+    let mut lines = answer.splitn(4, '\n');
+    let folder = lines.next().and_then(|l| l.strip_prefix("set "));
+    let in_environment = lines.next() == Some("environment");
+    let endpoint = lines.next() == Some("set");
+    let status: Value = serde_json::from_str(lines.next().unwrap_or("")).unwrap_or_default();
+    let text = |key: &str| status[key].as_str().filter(|v| !v.is_empty());
+    Ok(Some(SignIn {
+        folder: folder.map(PathBuf::from),
+        in_environment,
+        endpoint,
+        logged_in: status["loggedIn"].as_bool(),
+        who: text("email").map(|email| [email.into(), text("orgId").unwrap_or("").into()]),
+    }))
+}
+/// The folder and launcher `account` names now, the launcher as a keyed hash.
+fn named_login(home: &Path, account: &str, create: bool) -> Result<(Folder, String)> {
+    let file = crate::kitchen_json::read(home)?;
+    let folder = Folder::named(file.account_config_dir(home, account)?);
+    let launcher: Vec<&str> = file.launcher(account)?.iter().map(String::as_str).collect();
+    Ok((folder, binding::keyed(home, &launcher, create)?))
+}
+/// Who `found` says is signed in, or else who kitchen.json says `account` is.
+fn who(
+    home: &Path,
+    account: &Option<String>,
+    found: Option<&SignIn>,
+    create: bool,
+) -> Result<Option<Who>> {
+    if let Some([email, organization]) = found.and_then(|f| f.who.as_ref()) {
+        let hash = binding::keyed(home, &["claude", email, organization], create)?;
+        return Ok(Some(Who::Reported(hash)));
+    }
+    let Some(account) = account else {
+        return Ok(None);
+    };
+    let file = crate::kitchen_json::read(home)?;
+    (file.identity(account))
+        .map(|id| binding::keyed(home, &["declared", id], create).map(Who::Declared))
+        .transpose()
+}
+/// The login `agent` would start on now under `account`, to be saved as its own.
+pub fn bind(
+    home: &Path,
+    agent: &Agent,
+    account: &Option<String>,
+    own_login: fn() -> Result<()>,
+) -> Result<Binding> {
+    let named = (account.as_ref())
+        .map(|account| named_login(home, account, true))
+        .transpose()?;
+    let found = ask_sign_in(home, agent, account, None)?;
+    let signed_out = found.as_ref().is_some_and(|f| f.logged_in == Some(false));
+    if let Some((folder, launcher)) = named {
+        // A new account's folder has no login until someone answers Claude's first screens.
+        let who = if signed_out {
+            None
+        } else {
+            who(home, account, found.as_ref(), true)?
+        };
+        return Ok(Binding {
+            account: account.clone(),
+            folder,
+            launcher: Some(launcher),
+            who,
+            endpoint: false,
+        });
+    }
+    if signed_out {
+        bail!("Claude is not logged in; sign in before opening a kitchen");
+    }
+    let in_folder = found.as_ref().filter(|f| !f.in_environment);
+    let who = who(home, account, in_folder, true)?;
+    if who.is_none() {
+        own_login()?;
+    }
+    let endpoint = found.as_ref().is_some_and(|f| f.endpoint);
+    let set = match found {
+        Some(found) => found.folder,
+        None => env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from),
+    };
+    Ok(Binding {
+        account: None,
+        folder: own_folder(set),
+        launcher: None,
+        who,
+        endpoint,
+    })
+}
+/// Refuses `agent` when its saved login is no longer the one it would start on.
+fn verify(
+    home: &Path,
+    agent: &Agent,
+    saved: &Binding,
+    own_login: fn() -> Result<()>,
+) -> Result<()> {
+    let name = &agent.name;
+    let accept = format!(
+        "Sign in to the right account, or run kitchen confirm-account {name} to continue on this one"
+    );
+    let uncompared = |e: anyhow::Error| {
+        Refusal::unknown(format!(
+            "kitchen can't tell whether {name}'s login is the one it was hired on: {e:#}. {accept}."
+        ))
+    };
+    if let Some(account) = &saved.account {
+        // An account that is gone or unusable says so itself.
+        crate::kitchen_json::read(home)?.account_config_dir(home, account)?;
+        let (folder, launcher) = named_login(home, account, false).map_err(uncompared)?;
+        if folder != saved.folder || Some(launcher) != saved.launcher {
+            return Err(Refusal::mismatch(format!(
+                "account {account} in kitchen.json has another launcher or config_dir than when {name} was hired on it. Put it back, or run kitchen confirm-account {name} to continue on the new one."
+            )));
+        }
+    } else if saved.folder.set.is_none() && own_folder(None) != saved.folder {
+        return Err(Refusal::mismatch(format!(
+            "{name} was hired on the login in {}, but HOME now names another folder",
+            saved.folder.path.display()
+        )));
+    }
+    let Some(was) = &saved.who else {
+        return if saved.account.is_none() {
+            own_login()
+        } else {
+            Ok(())
+        };
+    };
+    let found = ask_sign_in(home, agent, &saved.account, Some(saved))?;
+    let folder = saved.folder.path.display();
+    if found.as_ref().is_some_and(|f| f.logged_in == Some(false)) {
+        return Err(Refusal::signed_out(format!(
+            "Claude is signed out in {folder}, where {name} was hired. Sign in there again."
+        )));
+    }
+    match (
+        was,
+        who(home, &saved.account, found.as_ref(), false).map_err(uncompared)?,
+    ) {
+        (was, Some(is)) if *was == is => Ok(()),
+        (Who::Reported(_), Some(Who::Reported(_))) => Err(Refusal::mismatch(format!(
+            "Claude in {folder} is signed in to a different account than when {name} was hired. {accept}."
+        ))),
+        _ => Err(Refusal::unknown(format!(
+            "kitchen can't confirm that Claude's account in {folder} is the one {name} was hired on. {accept}."
+        ))),
+    }
+}
+/// The login check for one launch, done.
+pub struct Checked(
+    /// The login to save with the agent; none for one saved before logins were, which starts on
+    /// whatever its account names until someone confirms it.
+    pub Option<Binding>,
+);
+/// Checks the login `agent` starts on next, under `account`. `moved` says that a move chose it.
+pub fn check_binding(
+    home: &Path,
+    agent: &Agent,
+    account: &Option<String>,
+    moved: bool,
+    own_login: fn() -> Result<()>,
+) -> Result<Checked> {
+    match &agent.binding {
+        Some(saved) if saved.account == *account => {
+            verify(home, agent, saved, own_login)?;
+            Ok(Checked(Some(saved.clone())))
+        }
+        None if !moved => own_login().map(|()| Checked(None)),
+        _ => bind(home, agent, account, own_login).map(|new| Checked(Some(new))),
+    }
 }
 
 pub fn can_resume(agent: &crate::state::Agent) -> bool {
@@ -1011,6 +1562,55 @@ pub fn can_resume(agent: &crate::state::Agent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A tmux server keeps the variables of the shell that first started it, whatever the
+    /// supervisor's are now.
+    #[test]
+    fn an_agent_on_your_own_login_drops_the_login_its_host_inherited() {
+        let run = |set: Option<&str>, who: Option<Who>| {
+            let mut launch = Launch {
+                program: "/usr/bin/env".into(),
+                args: Vec::new(),
+                env: Default::default(),
+                unset: Vec::new(),
+                cwd: "/".into(),
+            };
+            let binding = Binding {
+                account: None,
+                folder: own_folder(set.map(PathBuf::from)),
+                launcher: None,
+                who,
+                endpoint: false,
+            };
+            on_own_login(&mut launch, &binding);
+            let mut command = launch.command();
+            command
+                .env_clear()
+                .env("PATH", env::var_os("PATH").unwrap());
+            for name in ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"] {
+                command.env(name, "/other");
+            }
+            let out = command.env("AWS_PROFILE", "/other").output().unwrap();
+            let out = String::from_utf8(out.stdout).unwrap();
+            let mut kept: Vec<_> = out
+                .lines()
+                .filter(|l| l.starts_with("CLAUDE") || l.starts_with("AWS"))
+                .map(String::from)
+                .collect();
+            kept.sort();
+            kept
+        };
+        let known = || Some(Who::Reported("hash".into()));
+        assert_eq!(run(None, known()), ["AWS_PROFILE=/other"]);
+        assert_eq!(
+            run(Some("/mine"), known()),
+            ["AWS_PROFILE=/other", "CLAUDE_CONFIG_DIR=/mine"]
+        );
+        // Here the variables may be the login itself.
+        assert_eq!(
+            run(None, None),
+            ["AWS_PROFILE=/other", "CLAUDE_CODE_OAUTH_TOKEN=/other"]
+        );
+    }
     #[test]
     fn the_global_review_setting_chooses_the_sous_review_guidance() {
         let root = tempfile::tempdir().unwrap();
@@ -1064,6 +1664,15 @@ mod tests {
             !run("exec sleep 60", "didn't finish"),
             "claude auth status still runs"
         );
+        run("sleep 60 & echo $! > \"$0.child\"; wait", "didn't finish");
+        let child = fs::read_to_string(dir.path().join("claude.child")).unwrap();
+        let child = child.trim().parse().unwrap();
+        // Orphaned, it still counts as alive until init reaps it.
+        let killed = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            !platform::alive(child)
+        });
+        assert!(killed, "what it started still runs");
     }
 
     #[test]

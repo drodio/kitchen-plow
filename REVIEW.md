@@ -12,9 +12,9 @@ Fix at the cause; never with a workaround that leaves the cause in place. A guar
 ## Product context
 
 **What it is.** `kitchen`, one Rust binary that runs a team of coding agents
-on one machine. A **sous** (always Claude) takes work from a person (the head
-chef) and dispatches it as **tickets** to **cooks** (Claude, Codex, or
-Antigravity sessions it hires); each cook's finished turn comes back to the
+on one machine. A **sous** (on Claude or Codex) takes work from a person (the head
+chef) and dispatches it as **tickets** to **cooks** (Claude, Codex,
+Antigravity or Hermes sessions it hires); each cook's finished turn comes back to the
 sous as a **report**. Agents live in a **session host** (tmux first), where a
 person can attach and watch or take over any of them.
 
@@ -45,7 +45,8 @@ speculative abstractions, error taxonomy, or flags beyond the stated scope.
 - **Tickets go through each agent's own message interface**, not typed
   keystrokes: for Claude, a mailbox file kitchen's delivery mod submits as a
   prompt; for Codex, the app-server's `turn/start`; for Antigravity (`agy`),
-  its local server.
+  its local server; for Hermes, ACP's `session/prompt` on the `hermes acp`
+  process the supervisor owns.
 - **Reports come back through hooks** (`kitchen hook`) or backend events, saved
   to state before the sous is told through its mailbox, and replayed until the
   sous acknowledges them. The fallback is the sous pulling `kitchen reports`,
@@ -127,10 +128,15 @@ above is resolved. Product and design changes belong in the README.
 
 Covers the saved state file, socket requests and status JSON.
 
-- **Adding a field never bumps the version.** New fields are optional and take a serde default when absent;
-  readers ignore fields they don't know. No struct on these formats uses `deny_unknown_fields`.
-- **Bump only for a breaking change:** a field removed, renamed or given a new meaning, or a new field an
-  older reader must not ignore. The bump ships with the code that reads the previous version, in the same PR.
+- **New fields are optional** and take a serde default when absent; readers ignore fields they don't know.
+  No struct on these formats uses `deny_unknown_fields`.
+- **A new field in saved state bumps `STATE_VERSION`.** An older build that takes over ignores the field, then
+  drops it when it saves. Skip the bump only if the PR reports a replay: the previous build takes over while the
+  field is set and in use, saves, and hands back, and nothing is lost or misreported. A default when the field
+  is absent only shows that this build reads older state, not that an older build can take over.
+- **Otherwise, bump only for a breaking change:** a field in any of these formats removed, renamed or given a
+  new meaning, or a new request or status field an older reader must not ignore.
+- **A bump ships with the code that reads the previous version**, in the same PR.
 - **Release N reads release N-1's state.** Each released state format has a saved fixture in `tests/`, and
   `just test` loads every one. Older formats stay readable as long as their fixtures stay in `tests/`.
 - **A supervisor refuses a newer request with an error naming both versions and how to restart the
@@ -140,4 +146,5 @@ Covers the saved state file, socket requests and status JSON.
   bump an old supervisor refuses every request from the new binary.
 
 Worth blocking on: a change that breaks N reading N-1 without a bump and reader; a fixture edited to make a
-test pass; a required new field. Scope creep: a reader for a format with no fixture; a migration framework.
+test pass; a required new field; a new saved field with neither a `STATE_VERSION` bump nor that
+replay. Scope creep: a reader for a format with no fixture; a migration framework.

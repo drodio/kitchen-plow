@@ -223,8 +223,30 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::rename(tmp, path)?;
     Ok(())
 }
+/// Whether `child` has exited, leaving it unreaped so the group it leads keeps its id.
+pub fn exited(child: &std::process::Child) -> bool {
+    // SAFETY: waitid only fills `info`; WNOWAIT leaves the child to be reaped by `kill_group`.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        libc::waitid(libc::P_PID, child.id(), &mut info, flags) != 0 || info.si_pid() != 0
+    }
+}
+/// Kills the process group `child` leads, then reaps it. Call it once: after that the group's id
+/// may belong to another process.
+pub fn kill_group(child: &mut std::process::Child) -> std::io::Result<std::process::ExitStatus> {
+    // SAFETY: kill only sends a signal. The child is not reaped yet, so the group id is still the
+    // one made at spawn.
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    child.wait()
+}
 pub fn request(home: &Path, request: &Request) -> Result<Value> {
     request_timeout(home, request, Duration::from_secs(20))
+}
+/// The supervisor's answer, or None when none was there to give one, or it went away first.
+pub fn answer(home: &Path, request: &Request, timeout: Duration) -> Option<Result<Value>> {
+    let line = exchange(home, request, timeout).ok()?;
+    (!line.is_empty()).then(|| crate::protocol::decode_response(&line))
 }
 pub fn request_timeout(home: &Path, request: &Request, timeout: Duration) -> Result<Value> {
     crate::protocol::decode_response(&exchange(home, request, timeout)?)
@@ -233,6 +255,12 @@ pub fn request_timeout(home: &Path, request: &Request, timeout: Duration) -> Res
 /// newer than this binary answers with a line this binary refuses to read, but it is running.
 pub fn answers(home: &Path) -> bool {
     exchange(home, &Request::Wake, Duration::from_secs(5)).is_ok_and(|line| !line.is_empty())
+}
+/// The build that `home`'s supervisor says it runs; None if it gives no answer, or predates saying.
+pub fn supervisor_build(home: &Path) -> Option<String> {
+    let line = exchange(home, &Request::Wake, Duration::from_secs(5)).ok()?;
+    let answer: Value = serde_json::from_str(&line).ok()?;
+    answer["build"].as_str().map(str::to_owned)
 }
 fn exchange(home: &Path, request: &Request, timeout: Duration) -> Result<String> {
     let mut stream = match UnixStream::connect(crate::runtime::socket_path(home, "control.sock")?) {
@@ -411,31 +439,27 @@ pub fn supervisor_pids(home: &Path) -> Vec<u32> {
     let Ok(home) = fs::canonicalize(home) else {
         return Vec::new();
     };
-    processes()
+    // ps escapes the letters its locale doesn't have, so its list only narrows the search: the
+    // command and the folder are read as they were given.
+    command_lines(false)
+        .unwrap_or_default()
         .into_iter()
-        .filter(|(pid, argv, env)| {
+        .filter(|(pid, line)| {
             *pid != std::process::id()
-                && is_supervisor_command(argv)
-                && instances(env).any(|instance| instance == home)
+                && line.trim_end().ends_with(" supervisor")
+                && process_args(*pid).is_some_and(|argv| is_supervisor_command(&argv))
+                && process_env(*pid).is_some_and(|env| names_instance(&env, &home))
         })
-        .map(|(pid, _, _)| pid)
+        .map(|(pid, _)| pid)
         .collect()
 }
-/// The canonical KITCHEN_INSTANCE folders in `env`, whose variables are separated by
-/// ENV_SEPARATOR. Where that is a space a value may contain it too, so the value is the longest
-/// text up to a separator that names an existing folder.
-fn instances(env: &str) -> impl Iterator<Item = PathBuf> + '_ {
-    const NAME: &str = "KITCHEN_INSTANCE=";
-    env.match_indices(NAME)
-        .filter(move |(at, _)| *at == 0 || env[..*at].ends_with(ENV_SEPARATOR))
-        .filter_map(move |(at, _)| {
-            let rest = &env[at + NAME.len()..];
-            let ends = rest.match_indices(ENV_SEPARATOR).map(|(end, _)| end);
-            ends.chain(std::iter::once(rest.len()))
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .find_map(|end| fs::canonicalize(&rest[..end]).ok())
+/// Whether a KITCHEN_INSTANCE in `env` names the canonical folder `home`.
+fn names_instance(env: &[std::ffi::OsString], home: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    env.iter()
+        .filter_map(|variable| variable.as_bytes().strip_prefix(b"KITCHEN_INSTANCE="))
+        .any(|value| {
+            fs::canonicalize(std::ffi::OsStr::from_bytes(value)).is_ok_and(|path| path == home)
         })
 }
 /// Names a kitchen binary runs under: installed, or as downloaded from a release (release.yml).
@@ -446,336 +470,97 @@ const PROGRAM_NAMES: &[&str] = &[
     "kitchen-linux-x86_64",
     "kitchen-linux-aarch64",
 ];
-fn is_supervisor_command(argv: &[String]) -> bool {
+fn is_supervisor_command(argv: &[std::ffi::OsString]) -> bool {
     matches!(argv, [program, command] if command == "supervisor"
         && Path::new(program).file_name().is_some_and(|name| PROGRAM_NAMES.iter().any(|n| name == *n)))
 }
+/// Every visible process as its pid and its command line, joined with spaces, and then, with
+/// `environment`, the variables it was started with.
 #[cfg(target_os = "linux")]
-const ENV_SEPARATOR: char = '\0';
-#[cfg(not(target_os = "linux"))]
-const ENV_SEPARATOR: char = ' ';
-/// Every visible process as its pid, argv and environment text.
-#[cfg(target_os = "linux")]
-fn processes() -> Vec<(u32, Vec<String>, String)> {
-    let split = |bytes: Vec<u8>| -> Vec<String> {
-        bytes
-            .split(|b| *b == 0)
-            .filter(|part| !part.is_empty())
-            .map(|part| String::from_utf8_lossy(part).into_owned())
-            .collect()
-    };
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let pid = entry.file_name().to_str()?.parse().ok()?;
-            let argv = split(fs::read(entry.path().join("cmdline")).ok()?);
-            let env = String::from_utf8_lossy(&fs::read(entry.path().join("environ")).ok()?)
-                .trim_end_matches('\0')
-                .to_owned();
-            Some((pid, argv, env))
-        })
-        .collect()
+fn command_lines(environment: bool) -> Result<Vec<(u32, String)>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir("/proc")?.flatten() {
+        // Other files, and processes that have just exited, have none.
+        if let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+            && let Ok(mut line) = fs::read(entry.path().join("cmdline"))
+        {
+            if environment {
+                line.extend(fs::read(entry.path().join("environ")).unwrap_or_default());
+            }
+            found.push((pid, String::from_utf8_lossy(&line).replace('\0', " ")));
+        }
+    }
+    Ok(found)
 }
-/// Every visible process as its pid, argv and environment text. ps joins argv with spaces, so
-/// only a command ending in ` supervisor` is split back out; its program path may hold spaces.
 #[cfg(not(target_os = "linux"))]
-fn processes() -> Vec<(u32, Vec<String>, String)> {
-    let ps = |args: &[&str]| {
-        Command::new("ps")
-            .args(args)
-            .output()
-            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-            .unwrap_or_default()
+fn command_lines(environment: bool) -> Result<Vec<(u32, String)>> {
+    let list = if environment { "-axwwE" } else { "-axww" };
+    let out = Command::new("ps")
+        .args([list, "-o", "pid=,args="])
+        .output()?;
+    if !out.status.success() {
+        bail!("kitchen can't list the running processes: ps failed");
+    }
+    let split = |line: &str| {
+        let (pid, args) = line.trim_start().split_once(' ')?;
+        Some((pid.parse().ok()?, args.to_owned()))
     };
-    ps(&["-axww", "-o", "pid=,args="])
-        .lines()
-        .filter_map(|line| {
-            let (pid, args) = line.trim_start().split_once(' ')?;
-            let pid: u32 = pid.parse().ok()?;
-            let program = args.trim_end().strip_suffix(" supervisor")?;
-            // With -E, ps appends the environment to the same args, separated by spaces.
-            let full = ps(&["-E", "-ww", "-o", "args=", "-p", &pid.to_string()]);
-            let env = full.trim_end().strip_prefix(args.trim_end())?.trim_start();
-            Some((
-                pid,
-                vec![program.to_owned(), "supervisor".to_owned()],
-                env.to_owned(),
-            ))
-        })
-        .collect()
+    let lines = String::from_utf8_lossy(&out.stdout);
+    Ok(lines.lines().filter_map(split).collect())
+}
+/// Every process whose command line or environment names `execution`, this one aside: what starts
+/// the agent, the agent, and what it has started.
+pub fn naming(execution: &str) -> Result<Vec<Process>> {
+    let named = command_lines(true)?
+        .into_iter()
+        .filter(|(pid, line)| *pid != std::process::id() && line.contains(execution));
+    // One that has exited since has no start time.
+    Ok(named
+        .filter_map(|(pid, _)| Process::capture(pid).ok())
+        .collect())
+}
+/// The running agents of kitchen `home` whose command line names their execution, by pid.
+pub fn agents_of(home: &Path) -> Result<Vec<(u32, String)>> {
+    const FILE: &str = "/settings.json";
+    let settings = format!("--settings {}/agents/", home.display());
+    let agent = |(pid, line): (u32, String)| {
+        if !line.contains(FILE) {
+            return None;
+        }
+        // ps escapes the letters its locale doesn't have, so the folder is compared as it was given.
+        let line = match process_args(pid) {
+            Some(args) => args.join(" ".as_ref()).to_string_lossy().into_owned(),
+            None => line,
+        };
+        // What starts an agent carries its whole launch script, and a host can outlive the agent.
+        if line.contains("KITCHEN_EXECUTION=") {
+            return None;
+        }
+        let (_, rest) = line.split_once(&settings)?;
+        let (execution, _) = rest.split_once(FILE)?;
+        Some((pid, execution.to_owned()))
+    };
+    Ok(command_lines(false)?
+        .into_iter()
+        .filter_map(agent)
+        .collect())
+}
+/// The processes agent `execution` of kitchen `home` runs as.
+pub fn running_as(home: &Path, execution: &str) -> Result<Vec<Process>> {
+    let agents = agents_of(home)?.into_iter();
+    let own = agents.filter(|(_, named)| named == execution);
+    Ok(own
+        .filter_map(|(pid, _)| Process::capture(pid).ok())
+        .collect())
 }
 impl Drop for Endpoint {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
         // A concurrently spawning child can hold an inherited descriptor until exec.
         unlock(&self._lock);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn a_kitchen_replaced_by_an_update_still_names_its_install_path() {
-        let path = |p: &str| PathBuf::from(p);
-        let replaced = installed_path(path("/home/u/.local/bin/kitchen (deleted)"));
-        assert_eq!(replaced, path("/home/u/.local/bin/kitchen"));
-        assert_eq!(
-            installed_path(path("/usr/bin/kitchen")),
-            path("/usr/bin/kitchen")
-        );
-    }
-    #[test]
-    fn the_resume_report_is_signed_as_osc_7577_specifies() {
-        let argv = ["/bin/kitchen", "open", "--resume"].map(String::from);
-        let report = resume_report("tok", 42, 1700000000, &argv, Path::new("/w/proj"));
-        let body =
-            "pid=42:time=1700000000:argv=L2Jpbi9raXRjaGVu,b3Blbg==,LS1yZXN1bWU=:cwd=L3cvcHJvag==";
-        let mac = "91070c3c0915109a55bb150353fa6e886c07490f2825ed1c7834c61a2be7a1c6";
-        assert_eq!(report, format!("\x1b]7577;{body}:mac={mac}\x1b\\"));
-        assert_eq!(base64(b"f"), "Zg==");
-    }
-    #[test]
-    fn instance_values_are_whole_canonical_folders() {
-        let root = tempfile::tempdir().unwrap();
-        let short = root.path().join("foo");
-        let spaced = root.path().join("foo bar");
-        fs::create_dir(&short).unwrap();
-        fs::create_dir(&spaced).unwrap();
-        let canonical = |p: &Path| fs::canonicalize(p).unwrap();
-        let sep = ENV_SEPARATOR;
-        let env = format!("A=1{sep}KITCHEN_INSTANCE={}{sep}B=2", spaced.display());
-        assert_eq!(instances(&env).collect::<Vec<_>>(), [canonical(&spaced)]);
-        let env = format!("KITCHEN_INSTANCE={}", short.display());
-        assert_eq!(instances(&env).collect::<Vec<_>>(), [canonical(&short)]);
-        assert_eq!(instances("XKITCHEN_INSTANCE=/").count(), 0);
-    }
-    #[test]
-    fn only_a_kitchen_supervisor_command_counts() {
-        let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
-        assert!(is_supervisor_command(&argv(&[
-            "/opt/my tools/kitchen",
-            "supervisor"
-        ])));
-        assert!(is_supervisor_command(&argv(&["kitchen", "supervisor"])));
-        for asset in [
-            "kitchen-darwin-arm64",
-            "kitchen-darwin-x86_64",
-            "kitchen-linux-x86_64",
-            "kitchen-linux-aarch64",
-        ] {
-            let program = format!("/Users/me/Downloads/{asset}");
-            assert!(
-                is_supervisor_command(&argv(&[&program, "supervisor"])),
-                "{asset}"
-            );
-        }
-        for other in [
-            &["python3", "decoy.py", "supervisor"][..],
-            &["/usr/bin/python3", "supervisor"],
-            &["kitchen", "hook"],
-            &["kitchen-old", "supervisor"],
-            &["kitchen-linux-arm64", "supervisor"],
-            &["kitchen-darwin-arm64", "hook"],
-        ] {
-            assert!(!is_supervisor_command(&argv(other)), "{other:?}");
-        }
-    }
-    #[test]
-    fn the_kitchen_lock_outlasts_the_kitchen_folder_and_excludes_a_second_holder() {
-        let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("kitchens/k1");
-        fs::create_dir_all(&home).unwrap();
-        let held = lock_kitchen(&home, Duration::ZERO).unwrap();
-        let error = lock_kitchen(&home, Duration::from_millis(100))
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("is busy"), "{error}");
-        fs::remove_dir_all(&home).unwrap();
-        assert!(root.path().join("locks/k1.lock").exists());
-        assert!(lock_kitchen(&home, Duration::ZERO).is_err());
-        drop(held);
-        let again = lock_kitchen(&home, Duration::ZERO).unwrap();
-        drop(again);
-    }
-    #[test]
-    fn endpoint_lock_and_stale_cleanup() {
-        let root = tempfile::tempdir().unwrap();
-        // The lifecycle lock lives in <root>/locks, so the kitchen sits at <root>/kitchens/<id>.
-        let home = tempfile::TempDir::new_in({
-            let kitchens = root.path().join("kitchens");
-            fs::create_dir_all(&kitchens).unwrap();
-            kitchens
-        })
-        .unwrap();
-        let lock = || lock_kitchen(home.path(), Duration::ZERO).unwrap();
-        let first = Endpoint::bind(home.path(), lock()).unwrap();
-        // A second supervisor is refused at the lifecycle lock, before it touches the folder.
-        assert!(lock_kitchen(home.path(), Duration::ZERO).is_err());
-        assert!(
-            UnixStream::connect(crate::runtime::socket_path(home.path(), "control.sock").unwrap())
-                .is_ok()
-        );
-        let inherited = first._lock.try_clone().unwrap();
-        drop(first);
-        assert!(
-            !crate::runtime::socket_path(home.path(), "control.sock")
-                .unwrap()
-                .exists()
-        );
-        let stale =
-            UnixListener::bind(crate::runtime::socket_path(home.path(), "control.sock").unwrap())
-                .unwrap();
-        drop(stale);
-        let restarted = Endpoint::bind(home.path(), lock()).unwrap();
-        drop(inherited);
-        drop(restarted);
-        assert!(
-            !crate::runtime::socket_path(home.path(), "control.sock")
-                .unwrap()
-                .exists()
-        );
-    }
-    #[test]
-    fn owning_process_rejects_nested_clone() {
-        if let Ok(owner) = std::env::var("KITCHEN_TEST_OWNER") {
-            assert!(!owned_hook(std::process::id(), owner.parse().unwrap()));
-            return;
-        }
-        assert!(owned_hook(std::process::id(), std::process::id()));
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "platform::tests::owning_process_rejects_nested_clone",
-            ])
-            .env("KITCHEN_TEST_OWNER", std::process::id().to_string())
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
-    /// A made-up process tree: pid -> (parent, executable, arguments).
-    struct Tree(std::collections::HashMap<u32, (u32, &'static str, &'static [&'static str])>);
-    impl Processes for Tree {
-        fn path(&self, pid: u32) -> Option<PathBuf> {
-            self.0.get(&pid).map(|p| PathBuf::from(p.1))
-        }
-        fn parent(&self, pid: u32) -> Option<u32> {
-            self.0.get(&pid).map(|p| p.0)
-        }
-        fn args(&self, pid: u32) -> Option<Vec<std::ffi::OsString>> {
-            self.0
-                .get(&pid)
-                .map(|p| p.2.iter().map(Into::into).collect())
-        }
-    }
-    #[test]
-    fn hook_under_claudes_own_relaunch_is_owned_and_a_nested_agent_is_not() {
-        const CLAUDE: &str = "/Users/x/.local/share/claude/versions/2.1.348";
-        const RESUME: &[&str] = &["claude", "--resume", "bbd60a67", "--remote-control=sous"];
-        let tree = Tree(
-            [
-                (10, (1, "/usr/bin/tmux", &[][..])),
-                // The pane process, and the copy of itself it started, which runs the hooks.
-                (100, (10, CLAUDE, RESUME)),
-                (
-                    101,
-                    (
-                        100,
-                        CLAUDE,
-                        &[
-                            "/Users/x/.local/bin/claude",
-                            "--resume",
-                            "bbd60a67",
-                            "--remote-control=sous",
-                        ][..],
-                    ),
-                ),
-                (102, (101, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
-                // A nested agent started from a tool shell inside the copy, and its hook.
-                (103, (101, "/bin/zsh", &["zsh", "-c", "claude -p hi"][..])),
-                (104, (103, CLAUDE, &["claude", "-p", "hi"][..])),
-                (105, (104, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
-                // One the pane process started itself, with other arguments, and its hook.
-                (106, (100, CLAUDE, &["claude", "mcp", "serve"][..])),
-                (107, (106, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
-                // A copy with the same arguments that the pane process didn't start.
-                (108, (103, CLAUDE, RESUME)),
-                (109, (108, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
-                // A hook straight under the pane process, as for every fresh cook.
-                (110, (100, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
-                // A same-argument copy of the copy: only one relaunch is accepted.
-                (111, (101, CLAUDE, RESUME)),
-                (112, (111, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
-                // A bare owner and a bare direct child: no arguments to tell them apart.
-                (200, (10, CLAUDE, &["claude"][..])),
-                (201, (200, CLAUDE, &["claude"][..])),
-                (202, (201, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
-            ]
-            .into_iter()
-            .collect(),
-        );
-        let owned = |hook| hook_owned_by(hook, 100, &tree);
-        assert!(owned(102), "the relaunched copy's hook");
-        assert!(owned(110), "the pane process's own hook");
-        assert!(!owned(105), "a nested agent under a shell");
-        assert!(!owned(107), "a direct child with other arguments");
-        assert!(!owned(109), "a same-argument copy under a shell");
-        assert!(!owned(112), "a copy of the copy");
-        assert!(
-            !hook_owned_by(202, 200, &tree),
-            "a bare child of a bare owner"
-        );
-        assert!(!hook_owned_by(102, 999, &tree), "an unknown owner");
-    }
-    #[test]
-    fn reads_a_live_process_arguments() {
-        let ours: Vec<_> = std::env::args_os().collect();
-        assert_eq!(process_args(std::process::id()), Some(ours));
-        let mut sleeper = Command::new("sleep")
-            .args(["30", "two words"])
-            .spawn()
-            .unwrap();
-        // On Linux, spawn can return before the new program's arguments can be read.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let args = loop {
-            let args = process_args(sleeper.id());
-            if args.is_some() || std::time::Instant::now() >= deadline {
-                break args;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        };
-        sleeper.kill().unwrap();
-        sleeper.wait().unwrap();
-        assert_eq!(
-            args,
-            Some(vec!["sleep".into(), "30".into(), "two words".into()])
-        );
-    }
-    #[test]
-    fn pids_that_name_a_group_or_every_process_are_never_signalled() {
-        // kill(0, _) targets our own group and kill(-1, _) every process we may signal, so both
-        // would report alive here if they reached kill.
-        for pid in [0, 1 << 31, u32::MAX] {
-            assert!(!alive(pid), "{pid}");
-            assert_eq!(signal_target(pid), None, "{pid}");
-        }
-        assert_eq!(signal_target(1), Some(1));
-        assert_eq!(signal_target(i32::MAX as u32), Some(i32::MAX));
-    }
-    #[test]
-    fn mismatched_process_start_cannot_signal_live_pid() {
-        let current = Process::capture(std::process::id()).unwrap();
-        assert!(current.alive());
-        let wrong = Process {
-            pid: current.pid,
-            started: current.started + 1,
-        };
-        assert!(!wrong.alive());
-        wrong.stop();
-        assert!(current.alive());
     }
 }
 
@@ -799,6 +584,33 @@ impl Process {
             stop(self.pid);
         }
     }
+}
+/// The id the system gave this boot. Unlike the boot time, it stays the same when the clock is set.
+#[cfg(target_os = "macos")]
+pub fn boot_id() -> Option<String> {
+    let mut id = [0u8; 64];
+    let mut size = id.len();
+    // SAFETY: the name is NUL-terminated, `id` provides `size` writable bytes, and nothing is set.
+    let read = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            id.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if read != 0 {
+        return None;
+    }
+    let id = std::ffi::CStr::from_bytes_until_nul(&id).ok()?;
+    Some(id.to_str().ok()?.to_owned())
+}
+/// The id the system gave this boot.
+#[cfg(target_os = "linux")]
+pub fn boot_id() -> Option<String> {
+    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(id.trim().to_owned())
 }
 #[cfg(target_os = "macos")]
 fn process_info(pid: u32) -> Option<libc::proc_bsdinfo> {
@@ -980,6 +792,16 @@ pub fn process_parent(pid: u32) -> Option<u32> {
 }
 #[cfg(target_os = "macos")]
 fn process_args(pid: u32) -> Option<Vec<std::ffi::OsString>> {
+    Some(process_strings(pid)?.0)
+}
+#[cfg(target_os = "macos")]
+fn process_env(pid: u32) -> Option<Vec<std::ffi::OsString>> {
+    Some(process_strings(pid)?.1)
+}
+/// The arguments and the environment `pid` was started with. The system adds a few strings of its
+/// own after the environment, and leaves the environment out for its own programs.
+#[cfg(target_os = "macos")]
+fn process_strings(pid: u32) -> Option<(Vec<std::ffi::OsString>, Vec<std::ffi::OsString>)> {
     use std::os::unix::ffi::OsStringExt;
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
     let mut size: libc::size_t = 0;
@@ -1014,18 +836,31 @@ fn process_args(pid: u32) -> Option<Vec<std::ffi::OsString>> {
         return None;
     }
     bytes.truncate(size);
-    // An argument count, the executable's path, NUL padding, then each argument NUL-terminated.
+    // An argument count, the executable's path, NUL padding, then each argument and
+    // each variable NUL-terminated.
     let argc = i32::from_ne_bytes(bytes[..4].try_into().ok()?);
     let mut rest = bytes[4..].splitn(2, |b| *b == 0).nth(1)?;
     while let [0, tail @ ..] = rest {
         rest = tail;
     }
-    let args: Vec<_> = rest
+    let argc = usize::try_from(argc).ok()?;
+    let mut args: Vec<_> = rest
         .split(|b| *b == 0)
-        .take(usize::try_from(argc).ok()?)
         .map(|a| std::ffi::OsString::from_vec(a.to_vec()))
         .collect();
-    (args.len() == argc as usize).then_some(args)
+    let env = (args.len() >= argc).then(|| args.split_off(argc))?;
+    Some((args, env))
+}
+#[cfg(target_os = "linux")]
+fn process_env(pid: u32) -> Option<Vec<std::ffi::OsString>> {
+    use std::os::unix::ffi::OsStringExt;
+    let bytes = fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let variables = bytes.split(|b| *b == 0);
+    Some(
+        variables
+            .map(|v| std::ffi::OsString::from_vec(v.to_vec()))
+            .collect(),
+    )
 }
 #[cfg(target_os = "linux")]
 fn process_args(pid: u32) -> Option<Vec<std::ffi::OsString>> {
@@ -1071,4 +906,278 @@ pub fn codex_socket(path: &Path) -> Result<CodexSocket> {
             error => anyhow::Error::new(error),
         })?;
     Ok(socket)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_kitchen_replaced_by_an_update_still_names_its_install_path() {
+        let path = |p: &str| PathBuf::from(p);
+        let replaced = installed_path(path("/home/u/.local/bin/kitchen (deleted)"));
+        assert_eq!(replaced, path("/home/u/.local/bin/kitchen"));
+        assert_eq!(
+            installed_path(path("/usr/bin/kitchen")),
+            path("/usr/bin/kitchen")
+        );
+    }
+    #[test]
+    fn the_resume_report_is_signed_as_osc_7577_specifies() {
+        let argv = ["/bin/kitchen", "open", "--resume"].map(String::from);
+        let report = resume_report("tok", 42, 1700000000, &argv, Path::new("/w/proj"));
+        let body =
+            "pid=42:time=1700000000:argv=L2Jpbi9raXRjaGVu,b3Blbg==,LS1yZXN1bWU=:cwd=L3cvcHJvag==";
+        let mac = "91070c3c0915109a55bb150353fa6e886c07490f2825ed1c7834c61a2be7a1c6";
+        assert_eq!(report, format!("\x1b]7577;{body}:mac={mac}\x1b\\"));
+        assert_eq!(base64(b"f"), "Zg==");
+    }
+    #[test]
+    fn instance_values_are_whole_canonical_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let short = root.path().join("foo");
+        let spaced = root.path().join("foo bar");
+        fs::create_dir(&short).unwrap();
+        fs::create_dir(&spaced).unwrap();
+        let canonical = |p: &Path| fs::canonicalize(p).unwrap();
+        let env = |text: String| [std::ffi::OsString::from("A=1"), text.into()];
+        let named = env(format!("KITCHEN_INSTANCE={}", spaced.display()));
+        assert!(names_instance(&named, &canonical(&spaced)));
+        assert!(!names_instance(&named, &canonical(&short)));
+        let other = env(format!("XKITCHEN_INSTANCE={}", short.display()));
+        assert!(!names_instance(&other, &canonical(&short)));
+    }
+    #[test]
+    fn only_a_kitchen_supervisor_command_counts() {
+        let argv = |words: &[&str]| words.iter().map(Into::into).collect::<Vec<_>>();
+        assert!(is_supervisor_command(&argv(&[
+            "/opt/my tools/kitchen",
+            "supervisor"
+        ])));
+        assert!(is_supervisor_command(&argv(&["kitchen", "supervisor"])));
+        for asset in [
+            "kitchen-darwin-arm64",
+            "kitchen-darwin-x86_64",
+            "kitchen-linux-x86_64",
+            "kitchen-linux-aarch64",
+        ] {
+            let program = format!("/Users/me/Downloads/{asset}");
+            assert!(
+                is_supervisor_command(&argv(&[&program, "supervisor"])),
+                "{asset}"
+            );
+        }
+        for other in [
+            &["python3", "decoy.py", "supervisor"][..],
+            &["/usr/bin/python3", "supervisor"],
+            &["kitchen", "hook"],
+            &["kitchen-old", "supervisor"],
+            &["kitchen-linux-arm64", "supervisor"],
+            &["kitchen-darwin-arm64", "hook"],
+        ] {
+            assert!(!is_supervisor_command(&argv(other)), "{other:?}");
+        }
+    }
+    #[test]
+    fn the_kitchen_lock_outlasts_the_kitchen_folder_and_excludes_a_second_holder() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("kitchens/k1");
+        fs::create_dir_all(&home).unwrap();
+        let held = lock_kitchen(&home, Duration::ZERO).unwrap();
+        let error = lock_kitchen(&home, Duration::from_millis(100))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("is busy"), "{error}");
+        fs::remove_dir_all(&home).unwrap();
+        assert!(root.path().join("locks/k1.lock").exists());
+        assert!(lock_kitchen(&home, Duration::ZERO).is_err());
+        drop(held);
+        let again = lock_kitchen(&home, Duration::ZERO).unwrap();
+        drop(again);
+    }
+    #[test]
+    fn endpoint_lock_and_stale_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        // The lifecycle lock lives in <root>/locks, so the kitchen sits at <root>/kitchens/<id>.
+        let home = tempfile::TempDir::new_in({
+            let kitchens = root.path().join("kitchens");
+            fs::create_dir_all(&kitchens).unwrap();
+            kitchens
+        })
+        .unwrap();
+        let lock = || lock_kitchen(home.path(), Duration::ZERO).unwrap();
+        let first = Endpoint::bind(home.path(), lock()).unwrap();
+        // A second supervisor is refused at the lifecycle lock, before it touches the folder.
+        assert!(lock_kitchen(home.path(), Duration::ZERO).is_err());
+        assert!(
+            UnixStream::connect(crate::runtime::socket_path(home.path(), "control.sock").unwrap())
+                .is_ok()
+        );
+        let inherited = first._lock.try_clone().unwrap();
+        drop(first);
+        assert!(
+            !crate::runtime::socket_path(home.path(), "control.sock")
+                .unwrap()
+                .exists()
+        );
+        let stale =
+            UnixListener::bind(crate::runtime::socket_path(home.path(), "control.sock").unwrap())
+                .unwrap();
+        drop(stale);
+        let restarted = Endpoint::bind(home.path(), lock()).unwrap();
+        drop(inherited);
+        drop(restarted);
+        assert!(
+            !crate::runtime::socket_path(home.path(), "control.sock")
+                .unwrap()
+                .exists()
+        );
+    }
+    #[test]
+    fn owning_process_rejects_nested_clone() {
+        if let Ok(owner) = std::env::var("KITCHEN_TEST_OWNER") {
+            assert!(!owned_hook(std::process::id(), owner.parse().unwrap()));
+            return;
+        }
+        assert!(owned_hook(std::process::id(), std::process::id()));
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::tests::owning_process_rejects_nested_clone",
+            ])
+            .env("KITCHEN_TEST_OWNER", std::process::id().to_string())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    /// A made-up process tree: pid -> (parent, executable, arguments).
+    struct Tree(std::collections::HashMap<u32, (u32, &'static str, &'static [&'static str])>);
+    impl Processes for Tree {
+        fn path(&self, pid: u32) -> Option<PathBuf> {
+            self.0.get(&pid).map(|p| PathBuf::from(p.1))
+        }
+        fn parent(&self, pid: u32) -> Option<u32> {
+            self.0.get(&pid).map(|p| p.0)
+        }
+        fn args(&self, pid: u32) -> Option<Vec<std::ffi::OsString>> {
+            self.0
+                .get(&pid)
+                .map(|p| p.2.iter().map(Into::into).collect())
+        }
+    }
+    #[test]
+    fn hook_under_claudes_own_relaunch_is_owned_and_a_nested_agent_is_not() {
+        const CLAUDE: &str = "/Users/x/.local/share/claude/versions/2.1.348";
+        const RESUME: &[&str] = &["claude", "--resume", "bbd60a67", "--remote-control=sous"];
+        let tree = Tree(
+            [
+                (10, (1, "/usr/bin/tmux", &[][..])),
+                // The pane process, and the copy of itself it started, which runs the hooks.
+                (100, (10, CLAUDE, RESUME)),
+                (
+                    101,
+                    (
+                        100,
+                        CLAUDE,
+                        &[
+                            "/Users/x/.local/bin/claude",
+                            "--resume",
+                            "bbd60a67",
+                            "--remote-control=sous",
+                        ][..],
+                    ),
+                ),
+                (102, (101, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
+                // A nested agent started from a tool shell inside the copy, and its hook.
+                (103, (101, "/bin/zsh", &["zsh", "-c", "claude -p hi"][..])),
+                (104, (103, CLAUDE, &["claude", "-p", "hi"][..])),
+                (105, (104, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
+                // One the pane process started itself, with other arguments, and its hook.
+                (106, (100, CLAUDE, &["claude", "mcp", "serve"][..])),
+                (107, (106, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
+                // A copy with the same arguments that the pane process didn't start.
+                (108, (103, CLAUDE, RESUME)),
+                (109, (108, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
+                // A hook straight under the pane process, as for every fresh cook.
+                (110, (100, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
+                // A same-argument copy of the copy: only one relaunch is accepted.
+                (111, (101, CLAUDE, RESUME)),
+                (112, (111, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
+                // A bare owner and a bare direct child: no arguments to tell them apart.
+                (200, (10, CLAUDE, &["claude"][..])),
+                (201, (200, CLAUDE, &["claude"][..])),
+                (202, (201, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let owned = |hook| hook_owned_by(hook, 100, &tree);
+        assert!(owned(102), "the relaunched copy's hook");
+        assert!(owned(110), "the pane process's own hook");
+        assert!(!owned(105), "a nested agent under a shell");
+        assert!(!owned(107), "a direct child with other arguments");
+        assert!(!owned(109), "a same-argument copy under a shell");
+        assert!(!owned(112), "a copy of the copy");
+        assert!(
+            !hook_owned_by(202, 200, &tree),
+            "a bare child of a bare owner"
+        );
+        assert!(!hook_owned_by(102, 999, &tree), "an unknown owner");
+    }
+    #[test]
+    fn reads_a_live_process_arguments() {
+        let ours: Vec<_> = std::env::args_os().collect();
+        assert_eq!(process_args(std::process::id()), Some(ours));
+        // Both are valid lengths: Linux's sleep exits at once on anything else.
+        let mut sleeper = Command::new("sleep").args(["30", " 0"]).spawn().unwrap();
+        // On Linux they read as empty until the child's exec has finished.
+        let args = (0..500).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            process_args(sleeper.id())
+        });
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
+        assert_eq!(args, Some(vec!["sleep".into(), "30".into(), " 0".into()]));
+    }
+    #[test]
+    fn finds_an_agent_whose_kitchen_folder_ps_escapes() {
+        // ps escapes the emoji in every locale, and the letter where there is no UTF-8 one.
+        let home = Path::new("/no/such/Zoë 🧑‍🍳/kitchens/one");
+        let mut agent = Command::new("sh")
+            .args(["-c", "sleep 30; :", "claude", "--settings"])
+            .arg(home.join("agents/an-execution/settings.json"))
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        // It names its arguments once its exec has finished.
+        let found = (0..50).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            Some(agents_of(home).unwrap()).filter(|found| !found.is_empty())
+        });
+        let _ = kill_group(&mut agent);
+        assert_eq!(found, Some(vec![(agent.id(), "an-execution".to_owned())]));
+        assert_eq!(agents_of(Path::new("/no/such")).unwrap(), vec![]);
+    }
+    #[test]
+    fn pids_that_name_a_group_or_every_process_are_never_signalled() {
+        // kill(0, _) targets our own group and kill(-1, _) every process we may signal, so both
+        // would report alive here if they reached kill.
+        for pid in [0, 1 << 31, u32::MAX] {
+            assert!(!alive(pid), "{pid}");
+            assert_eq!(signal_target(pid), None, "{pid}");
+        }
+        assert_eq!(signal_target(1), Some(1));
+        assert_eq!(signal_target(i32::MAX as u32), Some(i32::MAX));
+    }
+    #[test]
+    fn mismatched_process_start_cannot_signal_live_pid() {
+        let current = Process::capture(std::process::id()).unwrap();
+        assert!(current.alive());
+        let wrong = Process {
+            pid: current.pid,
+            started: current.started + 1,
+        };
+        assert!(!wrong.alive());
+        wrong.stop();
+        assert!(current.alive());
+    }
 }

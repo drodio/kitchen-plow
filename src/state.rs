@@ -1,4 +1,7 @@
-use crate::session::Handle;
+use crate::{
+    attempt::{Outcome, Standing},
+    session::Handle,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -34,7 +37,7 @@ pub struct Agent {
     pub session: Option<String>,
     #[serde(default)]
     pub last_observed_turn: Option<String>,
-    /// The turn running when the sous released the cook; its reply becomes an untracked report.
+    /// The turn running when the sous released the cook; its reply is reported on its own.
     #[serde(default)]
     pub released: Option<String>,
     #[serde(default)]
@@ -52,38 +55,120 @@ pub struct Agent {
     /// A Codex cook's `.kitchen.json` thread config from its hire, sent again on every resume.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub overlay: serde_json::Value,
-    /// The kitchen.json account a Claude cook was hired under, kept for every relaunch.
+    /// The kitchen.json account a Claude or Codex cook was hired under, kept for every relaunch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// The login it was hired, moved or confirmed on. Absent on an agent saved before logins were,
+    /// which starts on whatever its account names now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<crate::binding::Binding>,
     /// `kitchen move` changed `account`; the session relaunches on it once its turn has ended.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub moving: bool,
+    /// While `moving`, the account its session still runs on, which a move that fails goes back to.
+    /// Absent when a build that didn't record it began the move, or left an earlier one failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving_from: Option<RunsOn>,
+    /// Kitchen stopped its Claude to restart it and has not started the new one, so a supervisor
+    /// that starts meanwhile finishes the restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restarting: bool,
     /// `kitchen move` changed `account` and its transcript is not yet in that account's config
     /// folder; the next resume copies it there, whether or not the queued relaunch succeeded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub carry: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cutover: Option<LeadCutover>,
+    /// The copy of its conversation that Claude went on in, until the copy's file exists. Until then `session` and `transcript` stay the original's, which is all there is to
+    /// come back to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<Copied>,
 }
 
-/// An account change stays separate from the effective account until the new lead checks in.
+/// A conversation Claude started as a copy of another.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Copied {
+    pub session: String,
+    pub transcript: PathBuf,
+}
+
+/// The account a session runs on; none is the user's own login.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RunsOn {
+    pub account: Option<String>,
+}
+
+/// A change of account or model stays separate from the effective one until the new lead checks in.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LeadCutover {
     pub account: Option<String>,
+    /// Exact pre-change path, before carry_transcript can point at another account's copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_transcript: Option<PathBuf>,
+    /// The model to change to; none keeps the sous's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Whether the model is what was asked to change, for the words it is told in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changes_model: bool,
     pub phase: CutoverPhase,
     pub interrupted: bool,
     /// This execution belongs to a rejected replacement, even while an explicit retry stops it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub failed_replacement: bool,
+    /// The replacement's login, which becomes the sous's once it checks in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<crate::binding::Binding>,
 }
 
 impl LeadCutover {
+    /// What it changes, as people read it.
+    pub fn changes(&self) -> &'static str {
+        if self.changes_model {
+            "model"
+        } else {
+            "account"
+        }
+    }
     pub fn checking_replacement(&self) -> bool {
         matches!(
             self.phase,
             CutoverPhase::AwaitingSession | CutoverPhase::AwaitingMailbox
         )
     }
+}
+
+/// The sous is moving between Claude and Codex. Neither can open the other's conversation, so a new
+/// sous takes over from a written handoff, and the old one is kept until it has checked in.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LeadSwitch {
+    pub phase: SwitchPhase,
+    /// The sous that isn't in `State::agents`: the new one while the old one stops, then the old
+    /// one while the new one starts.
+    pub other: Box<Agent>,
+    /// The old sous was in a turn when it was stopped.
+    #[serde(default)]
+    pub interrupted: bool,
+    /// Codex didn't confirm that it stopped that turn.
+    #[serde(default)]
+    pub unstopped: bool,
+    /// The old sous's process, once it was told to stop.
+    #[serde(default)]
+    pub process: Option<crate::platform::Process>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchPhase {
+    Stopping,
+    Starting,
+}
+/// What the sous last ran with on the backend it isn't on now, for a switch back.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LeadProfile {
+    pub backend: crate::session::Backend,
+    pub account: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +181,31 @@ pub enum CutoverPhase {
     Failed,
 }
 impl Agent {
+    /// Blocked only because its delivery mod takes no tickets. Anything else that blocks it
+    /// takes over, since that is what someone must act on.
+    pub fn is_stalled(&self) -> bool {
+        self.blocked.as_ref().and_then(|b| b.kind) == Some(BlockKind::Unclaimed)
+    }
+    /// The permission prompt that blocks it, whether it shows or one of Claude's dialogs does.
+    pub fn permission_prompt(&self) -> Option<&Blocked> {
+        let shown = self.blocked.as_ref()?;
+        if shown.id == crate::claude::DIALOG {
+            return shown.behind.as_deref();
+        }
+        (shown.kind == Some(BlockKind::Approval)).then_some(shown)
+    }
+    /// Whether the turn that ended, `prompt`, is the released one. That ends the permission prompt it
+    /// raised too; a newer turn's own stays.
+    pub fn end_released(&mut self, prompt: Option<&str>) -> bool {
+        let ended = prompt.is_some() && self.released.as_deref() == prompt;
+        if ended {
+            self.released = None;
+            if self.prompt.is_none() && self.permission_prompt().is_some() {
+                self.blocked = None;
+            }
+        }
+        ended
+    }
     /// The lifecycle label shown by `status` and `peek`; `alive` is the host's
     /// view of whether the session process is still running.
     pub fn state(&self, alive: bool) -> &'static str {
@@ -116,13 +226,36 @@ impl Agent {
         }
     }
 }
+/// Why an agent is blocked, for programs that read `status`; `reason` says it to people.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockKind {
+    /// Its session waits for someone to allow or refuse something, or to answer one of Claude's
+    /// dialogs (the block's id is then `dialog`).
+    Approval,
+    /// It has not checked in, or could not be restarted.
+    Startup,
+    /// Its Claude was stopped and takes no tickets until someone types at it.
+    Stopped,
+    /// Its delivery mod leaves a posted ticket unclaimed. The block ends if the mod takes it.
+    Unclaimed,
+    /// A ticket it claimed has had no outcome, so it may have run or may still run.
+    Unconfirmed,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Blocked {
     pub id: String,
+    /// Absent on a block saved before kinds were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<BlockKind>,
     pub reason: String,
     pub since: u64,
     /// Always true: a block is reported when it starts. Version 2 readers require the field.
     pub reported: bool,
+    /// The permission prompt one of Claude's dialogs is shown in front of. It shows again when the
+    /// dialog closes: kitchen isn't told when a prompt is answered, so it may still wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind: Option<Box<Blocked>>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Ticket {
@@ -145,6 +278,13 @@ pub struct Ticket {
     /// When the ticket stopped being pending, unix seconds; a prune ages a finished ticket from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<u64>,
+    /// The ticket's permanent identity, never used again; `id` is only its label. Absent on tickets
+    /// saved before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
+    /// Each time it was sent, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<crate::attempt::Attempt>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Report {
@@ -153,6 +293,12 @@ pub struct Report {
     #[serde(default)]
     pub execution: Option<String>,
     pub ticket: Option<String>,
+    /// The ticket's permanent identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_uid: Option<String>,
+    /// The number of the ticket's attempt it is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
     #[serde(default)]
     pub prompt: Option<String>,
     #[serde(default)]
@@ -165,20 +311,144 @@ pub struct Report {
     #[serde(default)]
     pub received_at: Option<u64>,
 }
+/// A committed roster change, retained even after the agent leaves the roster.
+/// Requester identity is not available on the control protocol and is not inferred.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LifecycleRecord {
+    pub id: String,
+    /// Unix seconds at the source, independent of a later status read.
+    pub at: u64,
+    pub kind: LifecycleKind,
+    pub agent: String,
+    pub execution: String,
+    pub reason: String,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleKind {
+    Hired,
+    ClockedOut,
+}
+
+/// What was last asked of the kitchen as a whole, written at each open, suspend and close. A
+/// supervisor that dies leaves `Running` behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    Running,
+    Suspended,
+    Closed,
+}
+/// Which supervisor process last served the kitchen.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SupervisorIdentity {
+    /// Random, new at each start.
+    pub id: String,
+    #[serde(flatten)]
+    pub process: crate::platform::Process,
+    /// The machine's boot it started in, where the system names one.
+    pub boot: Option<String>,
+    pub build: String,
+    pub formats: crate::protocol::Formats,
+}
+impl SupervisorIdentity {
+    /// A new identity for this process.
+    pub fn current() -> anyhow::Result<Self> {
+        Ok(Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            process: crate::platform::Process::capture(std::process::id())?,
+            boot: crate::platform::boot_id(),
+            build: crate::update::version().into(),
+            formats: crate::protocol::FORMATS,
+        })
+    }
+    /// Whether that same process still runs, not another that was given its pid.
+    pub fn alive(&self) -> bool {
+        self.boot == crate::platform::boot_id() && self.process.alive()
+    }
+}
+
+/// A recovery that brought the agents back. Nothing is delivered until it is released.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Recovery {
+    pub attempt: String,
+    #[serde(default)]
+    pub released: bool,
+}
+
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct State {
+    /// Also false after a close and in state saved before it existed; `run_state` tells them apart.
     #[serde(default)]
     pub suspended: bool,
+    /// Absent on state saved before it was recorded, and dropped by a build that doesn't know it.
+    /// Either way nothing is known, so it needs no new state version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_state: Option<RunState>,
+    /// Absent under the same conditions as `run_state`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor: Option<SupervisorIdentity>,
+    /// The recovery that last brought the agents back; absent when none did. A build that drops it
+    /// would deliver without the release, so state holding one must be stamped with a version that
+    /// such a build refuses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Recovery>,
     /// Where the kitchen runs its agents, saved by its first open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<crate::settings::Host>,
+    /// The user's own login for this kitchen, saved with its sous.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_login: Option<crate::binding::OwnLogin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_switch: Option<LeadSwitch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_before: Option<LeadProfile>,
     pub agents: BTreeMap<String, Agent>,
     pub tickets: Vec<Ticket>,
     pub reports: Vec<Report>,
     #[serde(default)]
+    pub lifecycle: Vec<LifecycleRecord>,
+    #[serde(default)]
     pub schedules: Vec<crate::schedule::Schedule>,
 }
+impl Agent {
+    /// The conversation its Claude is in now, a copy whose file isn't written yet included.
+    pub fn conversation(&self) -> &str {
+        let copy = self.copy.as_ref().map(|c| &c.session);
+        copy.or(self.session.as_ref()).unwrap_or(&self.execution)
+    }
+    /// Makes a copy its conversation once a move there is over and the copy's file exists. Says
+    /// whether it did.
+    pub fn keep_copy(&mut self) -> bool {
+        let moving = (self.cutover.as_ref()).is_some_and(|p| p.checking_replacement());
+        let Some(copy) = (self.copy).take_if(|c| !moving && c.transcript.is_file()) else {
+            return false;
+        };
+        (self.session, self.transcript) = (Some(copy.session), Some(copy.transcript));
+        true
+    }
+    /// Whether it has a conversation that starting it afresh would lose. Claude names its transcript
+    /// when it starts but writes the file at the first turn, so a missing file counts as lost if
+    /// anything saved shows a turn, or that the agent isn't on its first start.
+    pub fn has_conversation(&self) -> bool {
+        self.transcript.as_ref().is_some_and(|path| path.exists())
+            || (self.session.as_ref()).is_some_and(|session| *session != self.execution)
+            || self.last_observed_turn.is_some()
+            || self.prompt.is_some()
+            || (self.context.as_ref()).is_some_and(|used| used.percent != Some(0.0))
+    }
+}
 impl State {
+    pub fn record_lifecycle(&mut self, agent: &Agent, kind: LifecycleKind, reason: &str) {
+        self.lifecycle.push(LifecycleRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            at: crate::pause::now(),
+            kind,
+            agent: agent.name.clone(),
+            execution: agent.execution.clone(),
+            reason: reason.into(),
+        });
+    }
     /// A new ticket's id, unlike any ticket's still in the state: lookups by id take the first match.
     pub fn ticket_id(&self) -> String {
         self.unused_id(short_id)
@@ -200,34 +470,63 @@ impl State {
         }
     }
     /// Blocks an agent and reports it. The sous is blocked only at startup, and only in status.
-    pub fn block(&mut self, name: &str, id: String, reason: String) {
+    pub fn block(&mut self, name: &str, kind: BlockKind, id: String, reason: String) {
         let text = format!("{reason}\nLook at its screen with kitchen peek {name}.");
-        self.block_with(name, id, reason, text);
+        let key = format!("attention:{}", uuid::Uuid::new_v4());
+        self.block_with(name, kind, id, reason, text, key);
     }
-    /// Blocks an agent for `reason`, reporting `text`.
-    pub fn block_with(&mut self, name: &str, id: String, reason: String, text: String) {
-        if name == "sous" && id != "startup" {
+    /// Blocks an agent for `reason`, reporting `text` unless `key` was reported before.
+    pub fn block_with(
+        &mut self,
+        name: &str,
+        kind: BlockKind,
+        id: String,
+        reason: String,
+        text: String,
+        key: String,
+    ) {
+        if name == "sous" && kind != BlockKind::Startup {
             return;
         }
         let a = self.agents.get_mut(name).unwrap();
-        if a.blocked.is_some() {
-            return;
-        }
-        a.blocked = Some(Blocked {
+        let stalled = a.is_stalled();
+        let dialog = id == crate::claude::DIALOG;
+        let shown_dialog = (a.blocked.as_ref()).is_some_and(|b| b.id == crate::claude::DIALOG);
+        let mut block = Blocked {
             id,
+            kind: Some(kind),
             reason,
             since: crate::pause::now(),
             reported: true,
-        });
+            behind: None,
+        };
+        match (&mut a.blocked, kind) {
+            (None, _) => a.blocked = Some(block),
+            // A start or restart that failed leaves a cook that can't go on, whatever else held it.
+            (Some(_), BlockKind::Startup) => a.blocked = Some(block),
+            // Then a dialog, since it is what someone must answer first.
+            (Some(_), _) if dialog && shown_dialog => return,
+            (Some(shown), _) if dialog => {
+                if shown.kind == Some(BlockKind::Approval) {
+                    block.behind = Some(Box::new(shown.clone()));
+                }
+                a.blocked = Some(block);
+            }
+            // Then a permission prompt, kept behind an open dialog. A new one takes the place of the
+            // last, which was answered unless the agent asks for several things at once.
+            (Some(shown), BlockKind::Approval) if shown_dialog => {
+                shown.behind = Some(Box::new(block));
+            }
+            (Some(_), BlockKind::Approval) => a.blocked = Some(block),
+            // A stall gives way to all but another. What is turned away here is told again by the
+            // next poll after the block in place ends.
+            (Some(_), _) if stalled && kind != BlockKind::Unclaimed => a.blocked = Some(block),
+            _ => return,
+        }
         if name == "sous" {
             return;
         }
-        self.untracked(
-            name,
-            format!("attention:{}", uuid::Uuid::new_v4()),
-            text,
-            "blocked",
-        );
+        self.untracked(name, key, text, "blocked");
     }
 
     pub fn finish_turn(
@@ -240,15 +539,19 @@ impl State {
     ) -> bool {
         let count = self.reports.len();
         let a = self.agents.get_mut(name).unwrap();
-        let released = prompt.is_some() && a.released.as_deref() == prompt;
-        if released {
-            a.released = None;
-        }
+        let released = a.end_released(prompt);
         let tracked =
             !released && a.ticket_prompt.is_some() && a.ticket_prompt.as_deref() == prompt;
-        if !tracked && !released && a.prompt.as_deref() != prompt {
+        let running = a.prompt.as_deref() == prompt;
+        let late =
+            !tracked && prompt.is_some_and(|turn| self.turn_ended(name, turn, &text, outcome));
+        if !tracked && !released && !running {
+            if late {
+                self.reports[count].quiet(silent);
+            }
             return false;
         }
+        let a = self.agents.get_mut(name).unwrap();
         if !released && a.prompt.as_deref() == prompt {
             a.busy = false;
             a.prompt = None;
@@ -264,11 +567,11 @@ impl State {
             if let Some(ticket) = a.active.take() {
                 self.report(&ticket, text, outcome);
             }
-        } else if name != "sous" && !matches!(a.handle, Handle::Starting) {
+        } else if !late && name != "sous" && !matches!(a.handle, Handle::Starting) {
             self.untracked(name, report_key, text, outcome);
         }
         if let Some(report) = self.reports.get_mut(count) {
-            report.acknowledged = silent;
+            report.quiet(silent);
         }
         true
     }
@@ -285,6 +588,8 @@ impl State {
             cook: cook.into(),
             execution: self.agents.get(cook).map(|a| a.execution.clone()),
             ticket: None,
+            ticket_uid: None,
+            attempt: None,
             prompt: Some(prompt),
             context: self.agents.get(cook).and_then(|a| a.context.clone()),
             text,
@@ -294,37 +599,74 @@ impl State {
             received_at: Some(crate::pause::now()),
         });
     }
+    /// Ends the ticket's latest attempt with `outcome` and reports it, once for each attempt.
     pub fn report(&mut self, ticket: &str, text: String, outcome: &str) {
-        if self
-            .reports
-            .iter()
-            .any(|r| r.ticket.as_deref() == Some(ticket))
-        {
+        let Some(t) = self.tickets.iter_mut().find(|t| t.id == ticket) else {
+            return;
+        };
+        // One still waiting to go out again ends without being sent.
+        let waiting = (t.attempts.last_mut()).filter(|a| a.outcome == Outcome::Queued);
+        let unsent = waiting.map(|a| a.outcome = Outcome::Dropped).is_some();
+        let attempt = t.sent().filter(|_| !unsent).map(|a| a.number);
+        let told = |r: &Report| r.ticket.as_deref() == Some(ticket) && r.attempt == attempt;
+        if !unsent && self.reports.iter().any(told) {
             return;
         }
-        if let Some(t) = self.tickets.iter_mut().find(|t| t.id == ticket) {
-            t.status = outcome.into();
-            t.finished_at = Some(crate::pause::now());
-            self.reports.push(Report {
-                id: uuid::Uuid::new_v4().simple().to_string(),
-                cook: t.cook.clone(),
-                execution: self.agents.get(&t.cook).map(|a| a.execution.clone()),
-                ticket: Some(t.id.clone()),
-                prompt: None,
-                context: self.agents.get(&t.cook).and_then(|a| a.context.clone()),
-                text,
-                outcome: outcome.into(),
-                acknowledged: false,
-                sent_to: None,
-                received_at: Some(crate::pause::now()),
-            });
+        if !unsent {
+            t.reported(outcome);
         }
+        t.status = outcome.into();
+        t.finished_at = Some(crate::pause::now());
+        self.push_report(ticket, attempt, text, outcome);
+    }
+    /// Files `attempt`'s report, saying so when another attempt had finished too.
+    pub fn push_report(
+        &mut self,
+        ticket: &str,
+        attempt: Option<u32>,
+        mut text: String,
+        outcome: &str,
+    ) {
+        let Some(t) = self.tickets.iter().find(|t| t.id == ticket) else {
+            return;
+        };
+        let mut others = (t.attempts.iter()).filter(|a| Some(a.number) != attempt);
+        if outcome == "completed" && others.any(|a| a.outcome == Outcome::Completed) {
+            text.push_str(RAN_TWICE);
+        }
+        let agent = self.agents.get(&t.cook);
+        self.reports.push(Report {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            cook: t.cook.clone(),
+            execution: agent.map(|a| a.execution.clone()),
+            ticket: Some(t.id.clone()),
+            ticket_uid: t.uid.clone(),
+            attempt,
+            prompt: None,
+            context: agent.and_then(|a| a.context.clone()),
+            text,
+            outcome: outcome.into(),
+            acknowledged: false,
+            sent_to: None,
+            received_at: Some(crate::pause::now()),
+        });
+    }
+}
+
+const RAN_TWICE: &str =
+    "\n\nAnother attempt of this ticket also finished, so its work may have been done twice.";
+impl Report {
+    /// Counts a silent turn's report as read, unless it says the work may have been done twice.
+    fn quiet(&mut self, silent: bool) {
+        self.acknowledged = silent && !self.text.ends_with(RAN_TWICE);
     }
 }
 
 /// How long a finished ticket and a read report stay in the saved state. The supervisor rewrites
 /// the whole state on every change, so everything kept is written again many times a minute.
 pub const RETENTION_SECS: u64 = 6 * 3600;
+/// How long a ticket that may not have finished stays, for someone to decide on.
+pub const UNCERTAIN_SECS: u64 = 7 * 24 * 3600;
 /// What `State::prune` took out, and which of the tickets and reports before it each kept.
 #[derive(Debug, Default)]
 pub struct Pruned {
@@ -336,16 +678,29 @@ pub struct Pruned {
 impl State {
     /// Which tickets and reports outlive a prune as of `now`, with nothing taken out yet. Read
     /// reports and finished tickets older than `RETENTION_SECS` go. A ticket stays while it has an
-    /// unread or recent report, an agent holds it, or a schedule names it. A ticket is aged from
-    /// when it finished, or when it was queued if it finished before that was recorded; one saved
-    /// before either was recorded counts as old.
+    /// unread or recent report, an agent holds it, or a schedule names it. A cook's newest Stop
+    /// report and newest dialog report stay with it, since either hold may still be open, and its
+    /// report is what keeps it from being told again. A ticket is aged from when it finished, or
+    /// when it was queued if it finished before that was recorded; one saved before either was
+    /// recorded counts as old.
     pub fn prunable(&self, now: u64) -> Pruned {
-        let old = |at: Option<u64>| at.is_none_or(|at| now.saturating_sub(at) > RETENTION_SECS);
-        let kept_reports: Vec<bool> = self
+        let past = |at: Option<u64>, keep| at.is_none_or(|at| now.saturating_sub(at) > keep);
+        let old = |at: Option<u64>| past(at, RETENTION_SECS);
+        let mut kept_reports: Vec<bool> = self
             .reports
             .iter()
             .map(|r| !r.acknowledged || !old(r.received_at))
             .collect();
+        let mut newest = std::collections::HashSet::new();
+        for (r, kept) in self.reports.iter().zip(&mut kept_reports).rev() {
+            let hold = r.prompt.as_deref().and_then(crate::claude::hold_of);
+            if let Some(hold) = hold
+                && self.agents.contains_key(&r.cook)
+                && newest.insert((&r.cook, hold))
+            {
+                *kept = true;
+            }
+        }
         let reported: std::collections::HashSet<&String> = (self.reports.iter().zip(&kept_reports))
             .filter(|(_, kept)| **kept)
             .filter_map(|(r, _)| r.ticket.as_ref())
@@ -359,7 +714,13 @@ impl State {
                 || reported.contains(id)
         };
         let kept_tickets = (self.tickets.iter())
-            .map(|t| t.is_pending() || !old(t.finished_at.or(t.queued_at)) || held(&t.id))
+            .map(|t| {
+                let at = t.finished_at.or(t.queued_at);
+                t.is_pending()
+                    || !old(at)
+                    || held(&t.id)
+                    || (!past(at, UNCERTAIN_SECS) && self.standing(t) == Standing::Uncertain)
+            })
             .collect();
         Pruned {
             kept_tickets,
@@ -418,6 +779,12 @@ impl Report {
     }
 }
 impl Ticket {
+    /// Whether `agent` holds this ticket and its delivery has not settled: `delivering`, or
+    /// `queued` again while its post waits for a delivery mod that stopped taking tickets.
+    pub fn is_posted_to(&self, agent: &Agent) -> bool {
+        agent.active.as_ref() == Some(&self.id)
+            && matches!(self.status.as_str(), "queued" | "delivering")
+    }
     /// Not finished yet: waiting in the queue, being delivered, or with its agent.
     pub fn is_pending(&self) -> bool {
         matches!(self.status.as_str(), "queued" | "delivering" | "delivered")

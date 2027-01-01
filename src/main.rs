@@ -1,7 +1,12 @@
+mod acp;
 mod agy;
+mod attempt;
+mod binding;
 mod claude;
 mod codex;
 mod context;
+mod hermes;
+mod hold;
 mod host;
 mod kitchen_json;
 mod pause;
@@ -18,6 +23,7 @@ mod statusline;
 mod supervisor;
 #[cfg(feature = "test-host")]
 mod test_host;
+mod transcript;
 mod update;
 
 use anyhow::{Context, Result, bail};
@@ -35,7 +41,7 @@ use std::{
 #[derive(Parser)]
 #[command(
     version = update::version(),
-    about = "Run a team of Claude Code and Codex agents in tmux, led by a Claude Code session you talk to."
+    about = "Run a team of Claude Code and Codex agents in tmux, led by a session you talk to."
 )]
 struct Cli {
     /// Accepted for scripts that pass it: JSON output is always indented.
@@ -66,10 +72,13 @@ enum Action {
         /// Restore saved conversations and restart stopped agents.
         #[arg(long)]
         resume: bool,
-        /// Model name passed to Claude Code.
+        /// Agent runtime of a new kitchen's sous, claude or codex. To change it later, use kitchen lead-model --backend.
+        #[arg(long, value_enum, conflicts_with = "resume")]
+        backend: Option<session::Backend>,
+        /// Model of the new sous.
         #[arg(long)]
         model: Option<String>,
-        /// Reasoning effort passed to Claude Code.
+        /// Reasoning effort of the new sous.
         #[arg(long)]
         effort: Option<String>,
     },
@@ -79,9 +88,41 @@ enum Action {
     Close,
     /// Stop the kitchen and save its agents’ conversations, queued tickets, and notes for `kitchen open --resume`.
     Suspend,
+    /// Hand out no more tickets, reports or scheduled runs until `kitchen lift-hold` names this ID.
+    ///
+    /// Agents keep running, new tickets queue, and the hold outlives a restart. Works on a stopped kitchen too. The answer lists the unfinished tickets that had already been handed over; if it is lost, run the same command again.
+    Hold {
+        /// An ID you choose, one for each stop.
+        id: String,
+    },
+    /// Remove one hold. Work goes out again once no hold is left.
+    LiftHold {
+        /// The ID given to `kitchen hold`.
+        id: String,
+    },
+    /// Bring a stopped kitchen's agents back with their own conversations, or change nothing.
+    ///
+    /// Never starts a new conversation. The answer's `code` says how it went. Work waits until `kitchen start-delivery` names the answer's `attempt`.
+    ResumeOnly,
+    /// Undo an interrupted model/account change and resume the original conversation.
+    /// Work stays held until start-delivery names the committed attempt.
+    RecoverChange {
+        /// Ask the running supervisor whether it supports recovery; starts and changes nothing.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Start the sous of a stopped kitchen on a new conversation, for a person who asked for one.
+    ///
+    /// The old conversation can't be gone back to afterwards; its record is kept in archive.jsonl. Notes, cooks and waiting tickets stay. If the new sous doesn't start, nothing changes. A sous on Codex can't start over yet. Programs and agents never run this on their own. The answer is like that of `kitchen resume-only`.
+    StartOver,
+    /// Hand out the work that waited for a recovery's release. Refused, with a code, while the kitchen is held or if another recovery came since.
+    StartDelivery {
+        /// The recovery's attempt ID, `awaiting_release` in `kitchen ls`.
+        attempt: String,
+    },
     /// Launch a cook; use kitchen roles to list roles.
     Hire {
-        /// Agent runtime; the sous uses Claude Code.
+        /// Agent runtime.
         #[arg(long, value_enum, default_value = "claude")]
         backend: session::Backend,
         name: String,
@@ -97,12 +138,17 @@ enum Action {
         /// Reasoning effort; Claude Code maps ultra to max.
         #[arg(long)]
         effort: Option<String>,
-        /// Run a Claude cook under an account named in kitchen.json's accounts.
+        /// Run a Claude or Codex cook under an account named in kitchen.json's accounts.
         #[arg(long)]
         account: Option<String>,
     },
     /// Stop a cook and mark its outstanding work interrupted.
-    ClockOut { name: String },
+    ClockOut {
+        name: String,
+        /// Refuse if the cook is not idle or has unfinished work.
+        #[arg(long)]
+        idle_only: bool,
+    },
     /// Move a Claude cook to another kitchen.json account, keeping its conversation: it relaunches
     /// there once its current turn ends (a paused cook moves at once). Without --account it moves
     /// back to your own login.
@@ -113,7 +159,35 @@ enum Action {
         /// Resume the sous on the new account now, interrupting any active turn.
         #[arg(long)]
         cutover: bool,
+        /// Require a supervisor with transactional change recovery.
+        #[arg(long, requires = "cutover")]
+        recoverable: bool,
     },
+    /// Run the sous on MODEL, keeping its conversation, account, waiting tickets and unread
+    /// reports. A Claude sous restarts now, interrupting any active turn; a Codex sous takes the
+    /// model from its next turn.
+    ///
+    /// With --backend the sous moves between Claude and Codex, which can't open each other's
+    /// conversations: the new sous starts a fresh one from a handoff that kitchen writes, with the
+    /// waiting tickets and unread reports. If it can't start, the old sous comes back.
+    LeadModel {
+        /// A model the sous's backend takes, such as opus or sol; default is Claude Code's own
+        /// default. With --backend, omit it for the model the sous last had there.
+        #[arg(required_unless_present = "backend")]
+        model: Option<String>,
+        /// Move the sous to claude or codex.
+        #[arg(long, value_enum)]
+        backend: Option<session::Backend>,
+        /// Reasoning effort on the new backend; omit it for what the sous last had there.
+        #[arg(long, requires = "backend")]
+        effort: Option<String>,
+        /// Require a supervisor with transactional change recovery.
+        #[arg(long, conflicts_with = "backend")]
+        recoverable: bool,
+    },
+    /// Save the Claude login an agent's account is signed in to now as the agent's own. Kitchen
+    /// then refuses to start it on any other login.
+    ConfirmAccount { name: String },
     /// Queue a task for a cook or another kitchen’s sous.
     Ticket {
         name: String,
@@ -150,6 +224,9 @@ enum Action {
         /// Filter ticket and report history by ticket ID. Separate full or short IDs with commas. Requires --full.
         #[arg(long, requires = "full", value_delimiter = ',')]
         tickets: Option<Vec<String>>,
+        /// Show each current agent's held ticket and latest report that isn't archived. Requires --full.
+        #[arg(long, requires = "full", conflicts_with_all = ["since", "tickets"])]
+        latest: bool,
     },
     /// List cook roles.
     Roles {
@@ -159,11 +236,26 @@ enum Action {
     },
     /// Show this kitchen's permissions setting and the file it came from.
     Config,
-    /// List known kitchens and running supervisors.
+    /// List known kitchens and running supervisors, what each kitchen's saved state says, and the
+    /// formats and commands this build has. Asks no supervisor. Checks a running kitchen's session
+    /// host for its attach command, and may create Kitchen's home and runtime folders.
     Ls,
     /// Free a cook that is idle on screen but still holds a ticket, is paused or is blocked:
     /// its open ticket is reported interrupted and its queue moves on.
     Release { name: String },
+    /// Send a ticket again that may not have finished. It keeps its ID and place in the queue, and
+    /// its agent is told an earlier attempt may have run. Refused while that attempt still runs, or
+    /// once the ticket has finished.
+    Resend {
+        /// The ticket's ID, as `kitchen status --full` shows it.
+        ticket: String,
+    },
+    /// Take back a ticket that still waits in the queue, so its agent never gets it. No report
+    /// comes. Refused once the ticket has gone to its agent or has ended.
+    Withdraw {
+        /// The ticket's ID, as `kitchen ticket` printed it.
+        ticket: String,
+    },
     /// Show an agent in the session host. Omit NAME to show the kitchen's session. In tmux, press Ctrl-b, then d, to leave.
     Attach { name: Option<String> },
     /// Show agent state and screen lines as JSON.
@@ -173,6 +265,17 @@ enum Action {
         #[arg(long)]
         full: bool,
     },
+    /// Show what was said to a Claude or Codex agent and what it said, as JSON turns without tool
+    /// calls or their output.
+    ///
+    /// Without --since it prints no turns, only the cursor for now: pass that to the next call.
+    /// `more: true` means further turns wait behind the new cursor.
+    Transcript {
+        name: String,
+        /// Print the turns after the cursor from an earlier `kitchen transcript` of this agent.
+        #[arg(long)]
+        since: Option<String>,
+    },
     /// Press one key when the expected text is present.
     Press {
         name: String,
@@ -181,6 +284,15 @@ enum Action {
         /// Text that must be present in the visible pane before pressing the key.
         #[arg(long)]
         expect: String,
+        /// Press only while the agent is still this session: its `execution` in `kitchen status --full`.
+        #[arg(long, value_name = "ID")]
+        execution: Option<String>,
+        /// Press only while Claude's dialog with this mark is still open: the text of
+        /// `agents/EXECUTION/mailbox/dialog` in the kitchen's folder. A dialog that opens
+        /// after another closes has a mark of its own. The file is updated about once a second, so
+        /// name a line only the right dialog has in `--expect` too.
+        #[arg(long, value_name = "MARK", requires = "execution")]
+        dialog: Option<String>,
     },
     /// Type text into an agent, without pressing Enter, when the expected text is present.
     Type {
@@ -229,16 +341,58 @@ fn home() -> Result<PathBuf> {
     fs::create_dir_all(&p)?;
     Ok(fs::canonicalize(p)?)
 }
-fn ensure_supervisor(home: &std::path::Path, exe: &std::path::Path) -> Result<()> {
+/// The locks that keep any supervisor of kitchen `home` from starting, or None while one runs.
+fn lock_stopped(
+    home: &std::path::Path,
+) -> Result<Option<(platform::KitchenLock, platform::KitchenLock)>> {
+    let Some(lifecycle) = project::lock_for_open(home)? else {
+        return Ok(None);
+    };
+    Ok(platform::lock_supervisor(home)?.map(|own| (lifecycle, own)))
+}
+/// What a supervisor started by `kitchen resume-only` keeps of its caller's environment: enough to
+/// find the agents' programs and the person's own files. Logins come from the saved kitchen.
+const KEPT_VARS: &[&str] = &[
+    "HOME",
+    "PATH",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TZ",
+    "SSH_AUTH_SOCK",
+    "KITCHEN_HOME",
+    "KITCHEN_RUNTIME_DIR",
+];
+fn kept(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    KEPT_VARS.contains(&name.as_ref())
+        || (cfg!(feature = "test-host") && name.starts_with("KITCHEN_TEST_"))
+}
+/// Starts kitchen `home`'s supervisor for `start` if none answers, and says whether it did.
+fn ensure_supervisor(
+    home: &std::path::Path,
+    exe: &std::path::Path,
+    start: supervisor::Start,
+) -> Result<bool> {
     crate::runtime::socket_path(home, "control.sock")?;
     if platform::answers(home) {
-        return Ok(());
+        return Ok(false);
     }
     let log = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(home.join("supervisor.log"))?;
     let mut command = Command::new(exe);
+    if start == supervisor::Start::ResumeOnly {
+        command
+            .env_clear()
+            .envs(env::vars_os().filter(|(name, _)| kept(name)));
+    }
     for name in session::inherited_vars() {
         command.env_remove(name);
     }
@@ -248,12 +402,15 @@ fn ensure_supervisor(home: &std::path::Path, exe: &std::path::Path) -> Result<()
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
+    if let Some(name) = start.name() {
+        command.env(supervisor::Start::ENV, name);
+    }
     platform::detach(&mut command);
     let mut child = command.spawn()?;
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while std::time::Instant::now() < deadline {
         if platform::answers(home) {
-            return Ok(());
+            return Ok(true);
         }
         if let Some(status) = child.try_wait()? {
             bail!(
@@ -268,6 +425,60 @@ fn ensure_supervisor(home: &std::path::Path, exe: &std::path::Path) -> Result<()
         home.display()
     )
 }
+/// Runs `kitchen resume-only` or `kitchen start-over`, as `request` says, on kitchen `home`.
+/// Several may run at once: one supervisor takes the kitchen's locks, and the others' callers ask
+/// that one.
+fn recover(home: &std::path::Path, request: &Request) -> Result<Value> {
+    use supervisor::recovery::{coded, unsupported};
+    let exe = fs::canonicalize(env::current_exe()?)?;
+    // A person's own shell can hold what their login needs, as for kitchen open.
+    let start = match request {
+        Request::StartOver => supervisor::Start::Afresh,
+        _ => supervisor::Start::ResumeOnly,
+    };
+    let patience = Duration::from_secs(20);
+    let mut deadline = std::time::Instant::now() + patience;
+    let mut failures = 0;
+    loop {
+        if let Some(answer) = unsupported(home)? {
+            return Ok(answer);
+        }
+        let asked = std::time::Instant::now();
+        match ensure_supervisor(home, &exe, start) {
+            // Longer than its checks and the wait for the check-in can take together.
+            Ok(_) => match platform::answer(home, request, Duration::from_secs(240)) {
+                Some(Err(e)) if format!("{e:#}").contains("UNSUPPORTED") => {
+                    return Ok(coded("version_unsupported", format!("{e:#}")));
+                }
+                Some(answer) => return answer,
+                // It was ending as we asked, or was killed while we waited for its answer.
+                None if asked.elapsed() < Duration::from_secs(1) => {}
+                None => {
+                    failures += 1;
+                    if failures >= 3 {
+                        bail!(
+                            "kitchen's supervisor ended three times without an answer; see supervisor.log in {}",
+                            home.display()
+                        );
+                    }
+                    deadline = std::time::Instant::now() + patience;
+                }
+            },
+            Err(e) => {
+                // One that lost the locks to another caller's is no failure.
+                failures += u32::from(platform::lock_kitchen(home, Duration::ZERO).is_ok());
+                if failures >= 3 {
+                    return Err(e);
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            let text = "Something else is using this kitchen and gave no answer.";
+            return Ok(coded("busy", text));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
 /// The roles `kitchen roles` lists: the built-in ones, and kitchen `home`'s custom ones.
 fn roles(catalog: bool, home: Option<&std::path::Path>) -> Result<Value> {
     if catalog {
@@ -280,6 +491,14 @@ fn roles(catalog: bool, home: Option<&std::path::Path>) -> Result<Value> {
     });
     Ok(json!({"roles": names, "custom": custom.collect::<Vec<_>>(), "errors": roles.errors()}))
 }
+/// The commands this build has, so a caller can tell whether one exists without running it.
+fn operations() -> Vec<String> {
+    <Cli as clap::CommandFactory>::command()
+        .get_subcommands()
+        .filter(|command| !command.is_hide_set())
+        .map(|command| command.get_name().to_owned())
+        .collect()
+}
 fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
     // Global flags can sit on either side of the subcommand, where clap doesn't check conflicts.
     if cli.kitchen.is_some() && cli.kitchen_id.is_some() {
@@ -287,7 +506,10 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
     }
     let root = home()?;
     if matches!(cli.command, Action::Ls) {
-        return output(&project::list(&root)?);
+        let mut listed = project::list(&root)?;
+        listed["formats"] = json!(protocol::FORMATS);
+        listed["operations"] = json!(operations());
+        return output(&listed);
     }
     if let Action::Update {
         restart_supervisors,
@@ -296,7 +518,11 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
         return output(&update::run(&root, restart_supervisors)?);
     }
     if matches!(cli.command, Action::Supervisor) {
-        return supervisor::run(&PathBuf::from(env::var("KITCHEN_INSTANCE")?));
+        let start = supervisor::Start::named(env::var_os(supervisor::Start::ENV));
+        // Its agents are given kitchen's variables, and this one is only for it.
+        // SAFETY: no other thread exists yet to read the environment concurrently.
+        unsafe { env::remove_var(supervisor::Start::ENV) };
+        return supervisor::run(&PathBuf::from(env::var("KITCHEN_INSTANCE")?), start);
     }
     let (home, created) = match &cli.command {
         Action::Open {
@@ -335,9 +561,27 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
     if matches!(cli.command, Action::Config) {
         return output(&serde_json::to_value(settings::for_kitchen(&home)?)?);
     }
+    if let Action::RecoverChange { check } = &cli.command {
+        if *check {
+            let answer =
+                platform::answer(&home, &Request::CheckChangeRecovery, Duration::from_secs(5))
+                    .context("the supervisor is not available to confirm safe change recovery")??;
+            return output(&answer);
+        }
+        return output(&recover(&home, &Request::RecoverChange)?);
+    }
+    if matches!(cli.command, Action::ResumeOnly) {
+        return output(&recover(&home, &Request::ResumeOnly)?);
+    }
+    if matches!(cli.command, Action::StartOver) {
+        return output(&recover(&home, &Request::StartOver)?);
+    }
     let mut warnings = Vec::new();
     let mut extra = serde_json::Map::new();
+    let mut transcript_since = None;
     let mut stopped = None;
+    let mut started = false;
+    let mut attach_codex = false;
     let wait_for_check_in = matches!(
         cli.command,
         Action::Hire { .. } | Action::Open { no_wait: false, .. }
@@ -346,17 +590,25 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
         Action::Open {
             name: _,
             detach,
-            no_wait: _,
+            no_wait,
             resume,
+            backend,
             model,
             effort,
         } => {
+            let on_codex = match backend {
+                Some(session::Backend::Codex) => true,
+                None | Some(session::Backend::Claude) => false,
+                Some(_) => bail!("the sous runs on claude or codex"),
+            };
             // Held while this open writes the kitchen's files, so a close deleting the kitchen
             // finishes first; released before the supervisor starts, since it takes it too.
             let lock = project::lock_for_open(&home)?;
             if !home.join("project.json").exists() {
                 bail!("kitchen close just deleted this kitchen; run kitchen open again");
             }
+            // Before anything is written: saved state this build can't read stays as it is.
+            supervisor::load(&home).context("the kitchen was not opened or changed")?;
             if created {
                 let project = project::read(&home)?;
                 extra.insert(
@@ -376,16 +628,28 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
                 extra.insert("wiki_created".into(), json!(wiki));
             }
             drop(lock);
-            ensure_supervisor(&home, &fs::canonicalize(env::current_exe()?)?)?;
+            let start = if resume || on_codex {
+                supervisor::Start::Usual
+            } else {
+                supervisor::Start::Open
+            };
+            started = ensure_supervisor(&home, &fs::canonicalize(env::current_exe()?)?, start)?;
             // From a terminal, a kitchen that is already running shows its sous instead of an answer.
             let attach = !detach && std::io::stdin().is_terminal();
-            Request::Open {
-                resume,
-                attach,
-                model,
-                effort,
-                cwd: project::read(&home)?.cwd,
-                terminal_pid: (!detach).then(std::process::id),
+            let cwd = project::read(&home)?.cwd;
+            attach_codex = on_codex && attach;
+            if on_codex {
+                Request::OpenCodex { model, effort, cwd }
+            } else {
+                Request::Open {
+                    resume,
+                    attach,
+                    model,
+                    effort,
+                    cwd,
+                    terminal_pid: (!detach).then(std::process::id),
+                    wait: detach && !no_wait,
+                }
             }
         }
         Action::Close => {
@@ -393,13 +657,20 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             // With no supervisor running, close holds the lifecycle lock and the lock older
             // supervisors take, from before the on-close hook through deletion, so no open or
             // supervisor of any build starts in between.
-            if let Some(lifecycle) = project::lock_for_open(&home)? {
-                stopped = platform::lock_supervisor(&home)?.map(|own| (lifecycle, own));
-            }
+            stopped = lock_stopped(&home)?;
             warnings.extend(project::script(&home, "on-close"));
             Request::Close
         }
         Action::Suspend => Request::Suspend,
+        Action::Hold { id } => {
+            stopped = lock_stopped(&home)?;
+            Request::Hold { id }
+        }
+        Action::LiftHold { id } => {
+            stopped = lock_stopped(&home)?;
+            Request::LiftHold { id }
+        }
+        Action::StartDelivery { attempt } => Request::StartDelivery { attempt },
         Action::Hire {
             backend,
             name,
@@ -435,18 +706,48 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
                 account,
             }
         }
-        Action::ClockOut { name } => Request::ClockOut { name },
+        Action::ClockOut { name, idle_only } => {
+            if idle_only {
+                Request::ClockOutIdle { name }
+            } else {
+                Request::ClockOut { name }
+            }
+        }
         Action::Move {
             name,
             account,
             cutover,
+            recoverable,
         } => {
-            if cutover {
+            if recoverable {
+                Request::RecoverableCutover { name, account }
+            } else if cutover {
                 Request::Cutover { name, account }
             } else {
                 Request::Move { name, account }
             }
         }
+        Action::LeadModel {
+            model,
+            backend: Some(backend),
+            effort,
+            ..
+        } => Request::LeadBackend {
+            backend,
+            model,
+            effort,
+        },
+        Action::LeadModel {
+            model, recoverable, ..
+        } => {
+            let model = model.context("name a model")?;
+            if recoverable {
+                Request::RecoverableLeadModel { model }
+            } else {
+                Request::LeadModel { model }
+            }
+        }
+        Action::ConfirmAccount { name } => Request::ConfirmAccount { name },
         Action::Ticket {
             name,
             text,
@@ -517,6 +818,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
         },
         Action::Attach { name } => Request::Attach { name },
         Action::Status { metadata: true, .. } => Request::StatusMetadata,
+        Action::Status { latest: true, .. } => Request::StatusLatest,
         Action::Status {
             since: None,
             tickets: None,
@@ -528,13 +830,37 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             tickets: tickets.unwrap_or_default(),
         },
         Action::Release { name } => Request::Release { name },
+        Action::Resend { ticket } => Request::Resend { ticket },
+        Action::Withdraw { ticket } => Request::Withdraw { ticket },
         Action::Peek { name, full } => Request::Peek { name, full },
-        Action::Press { name, key, expect } => Request::Press { name, key, expect },
+        Action::Transcript { name, since } => {
+            transcript_since = since;
+            Request::Transcript { name }
+        }
+        Action::Press {
+            name,
+            key,
+            expect,
+            execution,
+            dialog,
+        } => match execution {
+            Some(execution) => Request::PressIn {
+                name,
+                key,
+                expect,
+                execution,
+                dialog,
+            },
+            None => Request::Press { name, key, expect },
+        },
         Action::Type { name, text, expect } => Request::Type { name, text, expect },
         Action::Hook
         | Action::Supervisor
         | Action::Roles { .. }
         | Action::Ls
+        | Action::ResumeOnly
+        | Action::RecoverChange { .. }
+        | Action::StartOver
         | Action::Update { .. }
         | Action::Config => {
             unreachable!()
@@ -550,14 +876,38 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             | Request::ScheduleLs
             | Request::ScheduleResume { .. }
     );
+    // An answer to another kitchen is saved over there, so this kitchen notes on the ticket that one
+    // is about to go, and then that it arrived. A supervisor too old to note it doesn't stop it.
+    let answering = match &request {
+        Request::Ticket {
+            origin: Some(own),
+            reply_to: Some(ticket),
+            ..
+        } => Some((own.clone(), ticket.clone(), fs::canonicalize(&home)?)),
+        _ => None,
+    };
+    let note = |taken| {
+        if let Some((own, ticket, to)) = answering.clone() {
+            let _ = platform::request(&own, &Request::Replying { ticket, to, taken });
+        }
+    };
+    note(false);
     let mut response = match stopped {
-        Some(_locks) => supervisor::close_stopped(&home)?,
+        Some(_locks) if request == Request::Close => supervisor::close_stopped(&home)?,
+        Some(_locks) => supervisor::hold_stopped(&home, &request)?,
         // A supervisor from before the status filters or schedules refuses their op by name.
-        None => platform::request(&home, &request).map_err(|e| {
+        None => platform::request_timeout(&home, &request, answer_within(&request)).map_err(|e| {
+            if started && matches!(request, Request::Open { resume: false, .. }) {
+                // The supervisor started for this open exits with it; the next open needs it gone.
+                let _ = platform::lock_kitchen(&home, Duration::from_secs(5));
+            }
             let unknown = format!("{e:#}").contains("doesn't know the request op");
             match request {
-                Request::StatusChanges { .. } if unknown => anyhow::anyhow!(
-                    "This kitchen's supervisor does not support status filters. Run `kitchen status --full` without filters."
+                Request::StatusChanges { .. } | Request::StatusLatest if unknown => anyhow::anyhow!(
+                    "This kitchen's supervisor does not support this status filter. Run `kitchen status --full` without filters."
+                ),
+                Request::Transcript { .. } if unknown => anyhow::anyhow!(
+                    "UNSUPPORTED: This kitchen's supervisor does not support transcripts. Restart the supervisor with a version that supports `kitchen transcript`."
                 ),
                 _ if schedules && unknown => anyhow::anyhow!(
                     "UNSUPPORTED: This kitchen's supervisor does not support schedules. Restart the supervisor with a version that supports `kitchen schedule`."
@@ -566,6 +916,11 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             }
         })?,
     };
+    note(true);
+    if matches!(request, Request::Transcript { .. }) {
+        let source = serde_json::from_value(response)?;
+        return output(&transcript::read(&source, transcript_since.as_deref())?);
+    }
     if request == Request::ScheduleLs {
         return output(&response["schedules"]);
     }
@@ -576,6 +931,11 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
         && let Some(name) = response["agent"].as_str()
     {
         wait_for_delivery(&home, name)?;
+    }
+    if attach_codex {
+        // Codex runs the sous's role turn before it has a window to show.
+        let sous = Some("sous".into());
+        response = platform::request(&home, &Request::Attach { name: sous })?;
     }
     // A supervisor from an older build closes without deleting the kitchen or saying whether it did.
     if response["closed"] == true
@@ -639,16 +999,29 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
     }
     output(&response)
 }
+/// How long the supervisor may take to answer. A plain open covers the sign-in check and the wait
+/// for its sous to check in, each up to 30 seconds, so the CLI never gives up on one that succeeds.
+fn answer_within(request: &Request) -> Duration {
+    match request {
+        // The sign-in check alone may take 30 seconds.
+        Request::Open { resume: false, .. } | Request::LeadBackend { .. } => {
+            Duration::from_secs(120)
+        }
+        _ => Duration::from_secs(20),
+    }
+}
 /// Waits until a Claude agent's delivery mod has checked in, so a hire or resume that can never
 /// take tickets fails here with the supervisor's reason instead of leaving them queued.
 fn wait_for_delivery(home: &std::path::Path, name: &str) -> Result<()> {
-    for _ in 0..300 {
+    let started = std::time::Instant::now();
+    loop {
         let status = platform::request(home, &Request::Status { full: false })?;
         let rows = status["agents"].as_array().context("no agents")?;
         let row = rows
             .iter()
             .find(|r| r["name"] == name)
             .context("the agent is gone")?;
+        let mut wait = 60;
         match (row["backend"].as_str(), row["state"].as_str()) {
             (Some("claude"), Some("blocked" | "exited")) => bail!(
                 "{name} can't take tickets: {}",
@@ -656,13 +1029,25 @@ fn wait_for_delivery(home: &std::path::Path, name: &str) -> Result<()> {
                     .as_str()
                     .unwrap_or("its Claude exited first")
             ),
+            // It is up, and what Codex refuses for now is kept.
+            (Some("codex"), _) if row["blocked"]["id"] == "codex-refuses" => return Ok(()),
+            (Some("codex"), Some("blocked" | "exited" | "paused")) if name == "sous" => bail!(
+                "sous can't take tickets: {}",
+                row["blocked"]["reason"]
+                    .as_str()
+                    .unwrap_or("see kitchen status --full")
+            ),
             // A paused agent may not have checked in either.
             (Some("claude"), _) if row["ready"] != true => {}
+            // Its role turn comes before its window opens.
+            (Some("codex"), _) if name == "sous" && row["ready"] != true => wait = 240,
             _ => return Ok(()),
+        }
+        if started.elapsed() >= Duration::from_secs(wait) {
+            bail!("{name} has not checked in after {wait} seconds; see kitchen status");
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    bail!("{name} has not checked in after a minute; see kitchen status")
 }
 /// What a command prints for a person or a script: indented JSON. Socket lines stay one per message.
 fn output(value: &Value) -> Result<()> {
@@ -700,6 +1085,17 @@ fn main() {
         for name in session::inherited_vars() {
             // SAFETY: no other thread exists yet to read the environment concurrently.
             unsafe { env::remove_var(name) };
+        }
+        if let Some(home) = env::var_os(codex::DEFAULT_HOME) {
+            // SAFETY: as above.
+            unsafe {
+                env::set_var("CODEX_HOME", home);
+                env::remove_var(codex::DEFAULT_HOME);
+            }
+        }
+        if let Some(home) = env::var_os("KITCHEN_INSTANCE") {
+            // SAFETY: as above.
+            unsafe { binding::restore_environment(&PathBuf::from(home)) };
         }
     }
     match command.as_deref() {
