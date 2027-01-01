@@ -462,7 +462,8 @@ fn overlay(home: &Path, directory: &Path, provider: Option<&str>) -> Result<Valu
         .unwrap_or_default();
     // The agent's window opens the thread with Codex's own config alone, and closes at once when
     // the thread's provider isn't in it.
-    if let Some(provider) = provider
+    if let Some(provider) =
+        provider.or(overlay.config.get("model_provider").and_then(Value::as_str))
         && user
             .get("model_providers")
             .and_then(|p| p.get(provider))

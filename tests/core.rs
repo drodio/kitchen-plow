@@ -7013,6 +7013,17 @@ fn codex_cook_on_another_provider_keeps_it_across_resumes() {
             "define the model provider here in",
         );
     }
+    // The same when the folder's file picks the provider itself.
+    let config = json!({"model_provider": "here", "model_providers": {"here": {"name": "Here"}}});
+    fs::write(
+        &folder,
+        json!({"cooks": {"codex": {"config": config}}}).to_string(),
+    )
+    .unwrap();
+    refused(
+        &["hire", "c", "--backend", "codex"],
+        "define the model provider here in",
+    );
     assert!(
         mock.requests()
             .iter()
