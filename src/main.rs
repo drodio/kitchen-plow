@@ -252,6 +252,10 @@ enum Action {
     Resend {
         /// The ticket's ID, as `kitchen status --full` shows it.
         ticket: String,
+        /// Send it only if N is still its latest attempt, by the `number` in `kitchen status
+        /// --full`. Otherwise nothing changes, and the answer names the latest.
+        #[arg(long, value_name = "N")]
+        after: Option<u32>,
     },
     /// Take back a ticket that still waits in the queue, so its agent never gets it. No report
     /// comes. Refused once the ticket has gone to its agent or has ended.
@@ -834,7 +838,14 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             tickets: tickets.unwrap_or_default(),
         },
         Action::Release { name } => Request::Release { name },
-        Action::Resend { ticket } => Request::Resend { ticket },
+        Action::Resend {
+            ticket,
+            after: None,
+        } => Request::Resend { ticket },
+        Action::Resend {
+            ticket,
+            after: Some(after),
+        } => Request::ResendAfter { ticket, after },
         Action::Withdraw { ticket } => Request::Withdraw { ticket },
         Action::Peek { name, full } => Request::Peek { name, full },
         Action::Transcript { name, since } => {

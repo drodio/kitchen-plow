@@ -1390,6 +1390,7 @@ fn a_released_turn_reported_with_its_start_leaves_the_cook_idle() {
             outcome: "completed".into(),
             text: "late reply".into(),
             silent: false,
+            ended_by: None,
         },
     );
     let late = s.state.reports.last().unwrap();

@@ -16,7 +16,7 @@ use tungstenite::{Message, WebSocket};
 #[derive(Default)]
 struct State {
     requests: Vec<Value>,
-    complete_on_interrupt: bool,
+    ends_on_interrupt: Option<&'static str>,
     empty_completion_items: bool,
     rejected: Vec<String>,
     drop_answer: Option<String>,
@@ -80,7 +80,11 @@ impl Server {
         self.state.lock().unwrap().released.push(model.into());
     }
     pub fn complete_on_interrupt(&self) {
-        self.state.lock().unwrap().complete_on_interrupt = true;
+        self.state.lock().unwrap().ends_on_interrupt = Some("completed");
+    }
+    /// Ends a turn it is asked to interrupt, and says so, as Codex does.
+    pub fn end_on_interrupt(&self) {
+        self.state.lock().unwrap().ends_on_interrupt = Some("interrupted");
     }
     pub fn saved_manual_turn(&self, thread: &str, text: &str) {
         let mut state = self.state.lock().unwrap();
@@ -175,7 +179,10 @@ fn serve(stream: UnixStream, state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, di
         });
         pending.retain(|(at,tid,id)| {
             if Instant::now()<*at {return true}
-            let mut state=state.lock().unwrap();let empty=state.empty_completion_items;let turn=state.threads.get_mut(tid).unwrap().iter_mut().find(|t|t["id"]==*id).unwrap();turn["status"]=json!("completed");
+            let mut state=state.lock().unwrap();let empty=state.empty_completion_items;let turn=state.threads.get_mut(tid).unwrap().iter_mut().find(|t|t["id"]==*id).unwrap();
+            // As when someone presses Esc in its window.
+            let esc = turn["items"][0]["text"].as_str().unwrap_or_default().contains("PRESSED_ESC");
+            turn["status"]=json!(if esc {"interrupted"} else {"completed"});
             if connected {
                 send(&mut ws,json!({"method":"thread/tokenUsage/updated","params":{"threadId":tid,"turnId":id,"tokenUsage":{"last":{"inputTokens":100},"modelContextWindow":1000}}}));
                 let mut summary = turn.clone(); if empty { summary["items"] = json!([]); }
@@ -360,7 +367,7 @@ fn serve(stream: UnixStream, state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, di
                 json!({"data":turns[start..end],"nextCursor":if end < turns.len() { Some(end.to_string()) } else { None }})
             }
             "turn/interrupt" => {
-                if state.complete_on_interrupt {
+                if let Some(status) = state.ends_on_interrupt {
                     let tid = p["threadId"].as_str().unwrap();
                     let id = p["turnId"].as_str().unwrap();
                     let turn = state
@@ -370,7 +377,7 @@ fn serve(stream: UnixStream, state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, di
                         .iter_mut()
                         .find(|t| t["id"] == id)
                         .unwrap();
-                    turn["status"] = json!("completed");
+                    turn["status"] = json!(status);
                     send(
                         &mut ws,
                         json!({"method":"turn/completed","params":{"threadId":tid,"turn":turn}}),

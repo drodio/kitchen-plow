@@ -344,7 +344,11 @@ impl Supervisor {
             self.drain_events()?;
         }
         if replaced {
-            self.interrupt("sous", "agent replaced before completing its tickets");
+            self.interrupt(
+                "sous",
+                "agent replaced before completing its tickets",
+                EndedBy::ClockOut,
+            );
         }
         if let Some(lead) = lead {
             self.state.agents.insert("sous".into(), lead);

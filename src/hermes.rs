@@ -3,6 +3,7 @@
 //! only shows a transcript kitchen writes from the agent's replies.
 
 use crate::acp::{self, Client, Event, Permission, Stop};
+use crate::attempt::EndedBy;
 use crate::session::{self, Adapter, Backend, Events, Launch, Lifecycle};
 use crate::settings::Permissions;
 use crate::state::{Agent, State, Ticket};
@@ -328,6 +329,7 @@ impl Hermes {
                         outcome: "failed".into(),
                         text: text.clone(),
                         silent: false,
+                        ended_by: None,
                     },
                 ));
                 events.push((
@@ -339,6 +341,11 @@ impl Hermes {
                 ));
                 continue;
             }
+            let ended_by = match &result {
+                Ok(Stop::Cancelled) => Some(EndedBy::Interrupt),
+                Err(message) if message == acp::GONE => Some(EndedBy::Restart),
+                _ => None,
+            };
             let (outcome, text) = match result {
                 Ok(Stop::Refusal) => ("failed", format!("Hermes refused the turn. {reply}")),
                 Ok(stop) => (outcome(stop), reply.clone()),
@@ -357,6 +364,7 @@ impl Hermes {
                     silent: outcome == "completed" && reply == "SILENT",
                     outcome: outcome.into(),
                     text,
+                    ended_by,
                 },
             ));
         }
@@ -377,6 +385,7 @@ impl Hermes {
                     outcome: "interrupted".into(),
                     text: LOST_TURN.into(),
                     silent: false,
+                    ended_by: Some(EndedBy::Restart),
                 },
             ));
         }
@@ -633,6 +642,11 @@ mod tests {
         }
         /// The finished turn `id`'s outcome and text.
         fn finished(&mut self, id: &str) -> (String, String, bool) {
+            let (outcome, text, silent, _) = self.ended(id);
+            (outcome, text, silent)
+        }
+        /// The same, and what cut it off.
+        fn ended(&mut self, id: &str) -> (String, String, bool, Option<EndedBy>) {
             let facts =
                 self.until(|f| matches!(f, Lifecycle::TurnFinished { id: i, .. } if i == id));
             facts
@@ -643,7 +657,8 @@ mod tests {
                         outcome,
                         text,
                         silent,
-                    } if i == id => Some((outcome, text, silent)),
+                        ended_by,
+                    } if i == id => Some((outcome, text, silent, ended_by)),
                     _ => None,
                 })
                 .unwrap()
@@ -718,8 +733,13 @@ mod tests {
         let agent = k.state.agents["basil"].clone();
         assert_eq!(k.hermes.interrupt(&agent), Vec::<String>::new());
         assert_eq!(
-            k.finished(&turn),
-            ("interrupted".into(), "working".into(), false)
+            k.ended(&turn),
+            (
+                "interrupted".into(),
+                "working".into(),
+                false,
+                Some(EndedBy::Interrupt)
+            )
         );
     }
 
@@ -772,7 +792,7 @@ mod tests {
         k.agent().prompt = Some(turn.clone());
         let facts = k.until(|f| matches!(f, Lifecycle::Ready(false)));
         assert!(facts.iter().any(|f| matches!(f,
-            Lifecycle::TurnFinished { id, outcome, text, .. }
+            Lifecycle::TurnFinished { id, outcome, text, ended_by: Some(EndedBy::Restart), .. }
                 if *id == turn && outcome == "interrupted" && text.contains("not resent"))));
         k.agent().prompt = None;
         // Reconnecting resumes sess-1; its replayed history is not a new reply.
@@ -798,8 +818,11 @@ mod tests {
         k.agent().session = Some("sess-1".into());
         k.agent().handle = Handle::Hosted("%1:1".into());
         k.agent().prompt = Some("hermes-old".into());
-        let (outcome, text, _) = k.finished("hermes-old");
-        assert_eq!(outcome, "interrupted");
+        let (outcome, text, _, by) = k.ended("hermes-old");
+        assert_eq!(
+            (outcome.as_str(), by),
+            ("interrupted", Some(EndedBy::Restart))
+        );
         assert!(text.contains("not resent"), "{text}");
         k.agent().prompt = None;
         k.until(|f| matches!(f, Lifecycle::Started { .. }));

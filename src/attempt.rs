@@ -32,6 +32,23 @@ pub struct Attempt {
     /// Whether the answer this agent sent to another kitchen arrived there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<Reply>,
+    /// What cut it off, if kitchen knows. The first cause stays; an answer or a failure clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_by: Option<EndedBy>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndedBy {
+    /// Its agent or the supervisor stopped or was restarted, in a crash or on purpose.
+    Restart,
+    /// `kitchen release`.
+    Release,
+    /// Its agent was clocked out or replaced, or the kitchen closed.
+    ClockOut,
+    /// Someone stopped the turn, or left its conversation, in the agent's own window.
+    Interrupt,
+    /// The runtime refused it, or gave an error or no answer when it was handed over.
+    Delivery,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -95,6 +112,19 @@ pub enum Standing {
     Uncertain,
 }
 
+impl Attempt {
+    fn is_open(&self) -> bool {
+        matches!(self.outcome, Outcome::Prepared | Outcome::Accepted)
+    }
+    fn end(&mut self, outcome: Outcome) {
+        self.outcome = outcome;
+        self.ended_by = match outcome {
+            Outcome::Completed | Outcome::Failed => None,
+            Outcome::NotSubmitted | Outcome::Unknown => self.ended_by.or(Some(EndedBy::Delivery)),
+            _ => self.ended_by,
+        };
+    }
+}
 impl Ticket {
     /// The latest attempt that was prepared for an agent.
     pub fn sent(&self) -> Option<&Attempt> {
@@ -129,12 +159,19 @@ impl Ticket {
             outcome: Outcome::Queued,
             turn: None,
             reply: None,
+            ended_by: None,
         });
     }
     /// Records what became of the latest attempt sent.
     pub fn settle(&mut self, outcome: Outcome) {
         if let Some(a) = self.sent_mut() {
-            a.outcome = outcome;
+            a.end(outcome);
+        }
+    }
+    /// Records why the latest attempt is about to end, unless it has ended.
+    pub fn cut_off(&mut self, by: EndedBy) {
+        if let Some(a) = self.sent_mut().filter(|a| a.is_open()) {
+            a.ended_by.get_or_insert(by);
         }
     }
     /// Records a report's outcome, unless more is known of the attempt already.
@@ -296,15 +333,18 @@ impl State {
             || turn.is_some() && (a.prompt.as_ref() == turn || released == turn)
     }
     /// Queues an uncertain or failed ticket once more, at someone's request. Asking again before it
-    /// goes out changes nothing. The caller saves.
-    pub fn resend(&mut self, id: &str) -> anyhow::Result<&Ticket> {
+    /// goes out changes nothing. With `after`, the number of the attempt someone decided on (0 if
+    /// the ticket had none), neither does asking once a later one exists. The caller saves.
+    pub fn resend(&mut self, id: &str, after: Option<u32>) -> anyhow::Result<&Ticket> {
         let Some(t) = self.tickets.iter().find(|t| t.is_named(id)) else {
             anyhow::bail!(
                 "unknown ticket {id}; run kitchen status --full. A ticket kitchen has archived can't be sent again."
             );
         };
         let (cook, id) = (t.cook.clone(), t.id.clone());
+        let latest = t.attempts.last().map_or(0, |a| a.number);
         match self.standing(t) {
+            _ if after.is_some_and(|after| after != latest) => {}
             Standing::Waiting => {}
             Standing::Finished => {
                 anyhow::bail!("ticket {id} has finished, so it isn't sent again")
@@ -395,7 +435,7 @@ impl State {
         if attempt.outcome == Outcome::Completed {
             return false;
         }
-        attempt.outcome = Outcome::reported(outcome);
+        attempt.end(Outcome::reported(outcome));
         let (completed, number) = (attempt.outcome == Outcome::Completed, attempt.number);
         if !completed {
             return false;
@@ -420,6 +460,41 @@ impl State {
         self.push_report(&id, Some(number), text.into(), outcome);
         true
     }
+    /// Records why every turn of `name`'s that is still open is about to end.
+    pub fn cut_off(&mut self, name: &str, by: EndedBy) {
+        self.cut_off_where(name, by, |_, _| true);
+    }
+    /// Records why `name`'s turn `turn` ended.
+    pub fn turn_cut_off(&mut self, name: &str, turn: &str, by: EndedBy) {
+        self.cut_off_where(name, by, |a, attempt| {
+            attempt.turn.as_deref() == Some(turn)
+                || attempt.turn.is_none() && a.ticket_prompt.as_deref() == Some(turn)
+        });
+    }
+    fn cut_off_where(&mut self, name: &str, by: EndedBy, of: impl Fn(&Agent, &Attempt) -> bool) {
+        let Some(a) = self.agents.get(name) else {
+            return;
+        };
+        let mut open = vec![];
+        for (i, t) in self
+            .tickets
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.cook == name)
+        {
+            for (j, attempt) in t.attempts.iter().enumerate().filter(|(_, at)| at.is_open()) {
+                // An agent restarted around a turn that went on has a new execution.
+                let its =
+                    attempt.execution.as_ref() == Some(&a.execution) || self.with_agent(t, attempt);
+                if its && of(a, attempt) {
+                    open.push((i, j));
+                }
+            }
+        }
+        for (i, j) in open {
+            self.tickets[i].attempts[j].ended_by.get_or_insert(by);
+        }
+    }
     /// The session `name` ran in has ended, so no turn of it is still running. A Claude's released
     /// turn is kept until it restarts, since a hook file can still tell its end.
     pub fn session_ended(&mut self, name: &str) {
@@ -432,7 +507,7 @@ impl State {
         let of = |attempt: &&mut Attempt| attempt.execution.as_ref() == Some(&a.execution);
         let tickets = self.tickets.iter_mut().filter(|t| t.cook == name);
         for attempt in tickets.flat_map(|t| &mut t.attempts).filter(of) {
-            if matches!(attempt.outcome, Outcome::Prepared | Outcome::Accepted) {
+            if attempt.is_open() {
                 attempt.outcome = Outcome::Interrupted;
             }
         }

@@ -1,6 +1,6 @@
 use crate::{
     agy,
-    attempt::{self, Outcome, Reply, Standing},
+    attempt::{self, EndedBy, Outcome, Reply, Standing},
     claude, codex, hermes, hold, platform,
     protocol::{self, Request},
     schedule::{self, Schedule},
@@ -522,11 +522,12 @@ impl Supervisor {
         }
         Ok(status)
     }
-    fn interrupt(&mut self, name: &str, reason: &str) {
+    fn interrupt(&mut self, name: &str, reason: &str, by: EndedBy) {
         // Taken back first where that is possible, so the record says it never ran.
         if let Some(a) = self.state.agents.get_mut(name) {
             requeue_unclaimed(&self.home, a, &mut self.state.tickets);
         }
+        self.state.cut_off(name, by);
         let ids: Vec<_> = self
             .state
             .tickets
@@ -563,7 +564,7 @@ impl Supervisor {
                 }
             }
         }
-        self.free(name, &reason);
+        self.free(name, &reason, EndedBy::Restart);
         self.state.session_ended(name);
     }
     /// Gives every Claude execution a mailbox, except a live session launched by a build without
@@ -952,7 +953,8 @@ impl Supervisor {
     }
     /// Reports the cook's open ticket as interrupted and lets its queue move. Its turn is kept
     /// apart, so a reply that still arrives is reported on its own: for its ticket, or untracked.
-    fn free(&mut self, name: &str, reason: &str) {
+    fn free(&mut self, name: &str, reason: &str, by: EndedBy) {
+        self.state.cut_off(name, by);
         let a = self.state.agents.get_mut(name).unwrap();
         a.busy = false;
         a.released = a.prompt.take().or(a.released.take());
@@ -1055,7 +1057,11 @@ impl Supervisor {
         // A hire that fails leaves the old cook and its queued tickets for the next one. The old
         // record is still in place here, so the reports name its execution.
         if replaced && self.opening.is_none() {
-            self.interrupt(name, "agent replaced before completing its tickets");
+            self.interrupt(
+                name,
+                "agent replaced before completing its tickets",
+                EndedBy::ClockOut,
+            );
         }
         // A new cook saved before its first turn has its hire on record already.
         let recorded = hired.is_none() && !replaced;
@@ -1663,10 +1669,10 @@ impl Supervisor {
         let launch = launch?;
         if !turns_outlive_ui {
             if let Some(ticket) = &a.active {
-                self.state.report(
+                self.state.report_cut_off(
                     ticket,
                     "agent restarted; the interrupted turn was not resent".into(),
-                    "interrupted",
+                    EndedBy::Restart,
                 );
             }
             a.prompt = None;
@@ -2117,6 +2123,8 @@ impl Supervisor {
                 }
                 a.paused = None;
                 a.blocked = None;
+                self.state.cut_off(name, EndedBy::Release);
+                let a = self.state.agents.get_mut(name).unwrap();
                 let held = attempt::held_key(&self.state.tickets, a);
                 let held = held.filter(|_| a.backend == Backend::Claude);
                 let taken = held.is_some_and(|key| !claude::withdraw(&self.home, a, &key));
@@ -2133,13 +2141,17 @@ impl Supervisor {
                 }
                 let still = "; Claude had already taken the ticket, so its turn may still run and its reply would come back as a late report for the ticket";
                 let reason = format!("released by the sous{}", if taken { still } else { "" });
-                self.free(name, &reason);
+                self.free(name, &reason, EndedBy::Release);
                 self.save()?;
                 Ok(json!({"released":name,"still_running":taken}))
             }
-            Request::Resend { ticket } => {
-                let t = self.state.resend(ticket)?;
-                let queued = json!({"ticket":t.id,"cook":t.cook,"status":"queued","attempt":t.attempts.last().map(|a| a.number)});
+            Request::Resend { ticket } | Request::ResendAfter { ticket, .. } => {
+                let after = match request {
+                    Request::ResendAfter { after, .. } => Some(*after),
+                    _ => None,
+                };
+                let t = self.state.resend(ticket, after)?;
+                let queued = json!({"ticket":t.id,"cook":t.cook,"status":t.status,"attempt":t.attempts.last().map(|a| a.number)});
                 self.save()?;
                 Ok(queued)
             }
@@ -2456,9 +2468,11 @@ impl Supervisor {
                 }
                 let mut warnings = self.codex.retire(a);
                 warnings.extend(self.hermes.retire(a));
+                // Before the turn's own end is read, which would say someone stopped it.
+                self.state.cut_off(name, EndedBy::ClockOut);
                 self.drain_events()?;
                 self.state.agents[name].handle.stop(&mut *self.host)?;
-                self.interrupt(name, "cook clocked out");
+                self.interrupt(name, "cook clocked out", EndedBy::ClockOut);
                 let a = self.remove_agent(name);
                 claude::retire(&self.home, &a);
                 self.save()?;
@@ -2514,6 +2528,14 @@ impl Supervisor {
                         stop_failures.extend(failures);
                     }
                 }
+                let by = if suspend {
+                    EndedBy::Restart
+                } else {
+                    EndedBy::ClockOut
+                };
+                for name in self.state.agents.keys().cloned().collect::<Vec<_>>() {
+                    self.state.cut_off(&name, by);
+                }
                 self.drain_events()?;
                 let processes: Vec<_> = self
                     .state
@@ -2567,7 +2589,7 @@ impl Supervisor {
                         .cloned()
                         .collect();
                     for name in names {
-                        self.interrupt(&name, "kitchen closed");
+                        self.interrupt(&name, "kitchen closed", EndedBy::ClockOut);
                         self.remove_agent(&name);
                     }
                     if self.home.join("notes").exists() {
@@ -2662,11 +2684,11 @@ impl Supervisor {
         if !requeue_unclaimed(&self.home, a, &mut self.state.tickets)
             && let Some(id) = a.active.take()
         {
-            self.state.report(
+            self.state.report_cut_off(
                 &id,
                 "conversation switched before the ticket finished; send a new ticket if needed"
                     .into(),
-                "interrupted",
+                EndedBy::Interrupt,
             );
         }
     }
@@ -2985,6 +3007,10 @@ impl Supervisor {
                                 self.state.report(&ticket, why, "failed");
                             }
                             Taken::Unknown(why) => {
+                                // The error of a Claude that has gone is how its end looked from inside.
+                                if !a.handle.alive(&mut *self.host) {
+                                    t.cut_off(EndedBy::Restart);
+                                }
                                 t.settle(Outcome::Unknown);
                                 let why = format!(
                                     "Claude gave an error while it was handed the ticket, so the ticket may have run: {why}\nKitchen did not send it again. Check the agent's conversation before you do, with `kitchen resend {}`.",
@@ -3013,7 +3039,7 @@ impl Supervisor {
                     let text = format!(
                         "Kitchen stopped waiting for confirmation of ticket {short} after two minutes. The ticket may already have run or may still start. Check the sous's conversation before sending it again."
                     );
-                    self.state.report(&ticket, text, "interrupted");
+                    self.state.report_cut_off(&ticket, text, EndedBy::Delivery);
                 } else {
                     let text = format!(
                         "{lost}\nCheck the cook's screen with `kitchen peek {name}`. To let its queue continue, run `kitchen release {name}`. The original ticket may still start after release."
@@ -3088,6 +3114,9 @@ impl Supervisor {
                 let key = format!("{}:recovery", a.execution);
                 if interrupted {
                     let prompt = a.prompt.clone();
+                    // Kitchen stopped the turn because it could not pick it up again.
+                    self.state.cut_off(name, EndedBy::Restart);
+                    let a = &self.state.agents[name];
                     let bootstrap = matches!(a.handle, Handle::Starting);
                     self.state.finish_turn(
                         name,
@@ -3108,9 +3137,13 @@ impl Supervisor {
                 outcome,
                 text,
                 silent,
+                ended_by,
             } => {
                 // A released turn may end after newer turns, so it never moves the history marker.
                 let released = a.released.as_deref() == Some(&id);
+                if let Some(by) = ended_by {
+                    self.state.turn_cut_off(name, &id, by);
+                }
                 if !self
                     .state
                     .finish_turn(name, Some(&id), text.clone(), &outcome, silent)
@@ -3573,10 +3606,10 @@ impl Supervisor {
                     if a.backend == Backend::Claude {
                         self.settle(name, "agent process exited");
                     } else if !a.ready && a.session.is_some() {
-                        self.free(name, "agent process exited");
+                        self.free(name, "agent process exited", EndedBy::Restart);
                         self.state.session_ended(name);
                     } else {
-                        self.interrupt(name, "agent process exited");
+                        self.interrupt(name, "agent process exited", EndedBy::Restart);
                     }
                     let queued = self.state.tickets.iter();
                     let queued = queued.filter(|t| t.cook == *name && t.status == "queued");
@@ -3905,7 +3938,7 @@ impl Supervisor {
                 crate::state::short(&id)
             );
             text.push_str(&codex_mail::said(&self.state, &id));
-            self.state.report(&id, text, "interrupted");
+            self.state.report_cut_off(&id, text, EndedBy::Restart);
             for a in self.state.agents.values_mut() {
                 if a.active.as_deref() == Some(&id) {
                     a.active = None;

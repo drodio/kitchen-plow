@@ -1,3 +1,4 @@
+use crate::attempt::EndedBy;
 use crate::session::{Adapter, Backend, Events, Lifecycle, Taken};
 use crate::state::{Agent, BlockKind, CutoverPhase, Report, State, Ticket};
 use crate::{
@@ -102,6 +103,9 @@ pub fn decode<'a>(event: &'a Value, key: &'a str) -> Option<Event<'a>> {
                 p["reason"].as_str().unwrap_or("other")
             ),
             silent: false,
+            // An older Claude names no source.
+            ended_by: matches!(p["source"].as_str(), None | Some("user"))
+                .then_some(EndedBy::Interrupt),
         },
         "SessionEnd" => Lifecycle::Ended,
         _ => return None,

@@ -1,6 +1,7 @@
 //! agy (Antigravity CLI) cooks. The stock agy TUI runs in the pane; kitchen talks to the
 //! language server that TUI runs on localhost. Kitchen picks the server's CSRF token at launch
 //! and reads the server's port from the log file it names.
+use crate::attempt::EndedBy;
 use crate::platform::quote;
 use crate::session::{Adapter, Events, Launch, Lifecycle};
 use crate::settings::Permissions;
@@ -239,6 +240,8 @@ fn observe(home: &Path, agent: &Agent) -> Result<Events<'static>> {
         let (silent, outcome) = (text == "SILENT", outcome.into());
         let finished = Lifecycle::TurnFinished {
             silent,
+            ended_by: (reason == "EXECUTOR_TERMINATION_REASON_USER_CANCELED")
+                .then_some(EndedBy::Interrupt),
             id: prompt.clone(),
             outcome,
             text,
@@ -509,8 +512,16 @@ mod tests {
                 }
                 Lifecycle::Checkpoint(turns) => agent.reported_turns = Some(turns),
                 Lifecycle::TurnFinished {
-                    id, outcome, text, ..
-                } => finished.push((id, outcome, text)),
+                    id,
+                    outcome,
+                    text,
+                    ended_by,
+                    ..
+                } => {
+                    let stopped = (outcome == "interrupted").then_some(EndedBy::Interrupt);
+                    assert_eq!(ended_by, stopped, "{id}");
+                    finished.push((id, outcome, text))
+                }
                 _ => {}
             }
         }
