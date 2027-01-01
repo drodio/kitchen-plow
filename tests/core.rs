@@ -2349,6 +2349,11 @@ fn resume_only_leaves_a_codex_sous_as_it_was_saved() {
     suspend(&k);
     let state = saved_state(&k);
     assert!(refusal_of(&k, &["resume-only"]).contains("kitchen open --resume"));
+    let undo = refusal_of(&k, &["recover-change"]);
+    assert!(
+        undo.contains("has no change to undo; kitchen open --resume"),
+        "{undo}"
+    );
     assert_eq!(saved_state(&k), state);
     k.call(&["open", "--resume", "--detach"]);
     let back = k.wait(|s| leads_on(s, "codex"));

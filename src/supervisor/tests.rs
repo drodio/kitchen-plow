@@ -4104,3 +4104,25 @@ fn an_exit_a_resume_has_fixed_is_dropped_only_before_a_codex_sous_gets_it() {
         assert_eq!(s.state.reports[0].acknowledged, dropped, "{sent_to:?}");
     }
 }
+
+/// Until it checks in, a new Claude sous has a session and no transcript, which reads as a lost
+/// conversation.
+#[test]
+fn a_recoverable_change_waits_for_a_sous_on_its_way_to_claude() {
+    let (_home, mut s) = active();
+    let mut sous = s.state.agents["eng"].clone();
+    (sous.name, sous.role) = ("sous".into(), "sous".into());
+    (sous.session, sous.transcript) = (Some("new-session".into()), None);
+    let mut old = sous.clone();
+    old.backend = Backend::Codex;
+    s.state.agents.insert("sous".into(), sous);
+    s.state.lead_switch = Some(crate::state::LeadSwitch {
+        phase: crate::state::SwitchPhase::Starting,
+        other: Box::new(old),
+        interrupted: false,
+        unstopped: false,
+        process: None,
+    });
+    let error = s.can_change_safely().unwrap_err().to_string();
+    assert!(error.contains("moving to another backend"), "{error}");
+}

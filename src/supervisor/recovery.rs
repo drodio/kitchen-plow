@@ -451,6 +451,11 @@ impl Supervisor {
             if self.starting_over() {
                 bail!("kitchen start-over can't start a sous on Codex yet; {OFF_CODEX}");
             }
+            if self.undoing_change() {
+                bail!(
+                    "a sous on Codex has no change to undo; kitchen open --resume brings it back"
+                );
+            }
             bail!(
                 "kitchen resume-only can't bring back a sous on Codex yet; use kitchen open --resume"
             );
@@ -533,6 +538,9 @@ impl Supervisor {
     }
     /// A recoverable mutation must verify the source it could roll back to first.
     pub(super) fn can_change_safely(&self) -> Result<()> {
+        if self.switching_lead() {
+            bail!("the sous is moving to another backend; try again once it has");
+        }
         let lead = self
             .state
             .agents
