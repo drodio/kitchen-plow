@@ -2468,8 +2468,11 @@ impl Supervisor {
                 }
                 let mut warnings = self.codex.retire(a);
                 warnings.extend(self.hermes.retire(a));
-                // Before the turn's own end is read, which would say someone stopped it.
-                self.state.cut_off(name, EndedBy::ClockOut);
+                // Before the turn's own end is read, which would say someone stopped it. A Claude
+                // works on until it is stopped below, which can fail.
+                if self.state.agents[name].backend != Backend::Claude {
+                    self.state.cut_off(name, EndedBy::ClockOut);
+                }
                 self.drain_events()?;
                 self.state.agents[name].handle.stop(&mut *self.host)?;
                 self.interrupt(name, "cook clocked out", EndedBy::ClockOut);

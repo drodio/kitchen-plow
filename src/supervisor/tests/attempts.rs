@@ -1000,3 +1000,32 @@ fn a_press_that_names_the_attempt_it_saw_adds_only_one() {
     // One that saw the second adds a third.
     assert_eq!(after(&mut s, 2)["attempt"], 3);
 }
+
+#[test]
+fn a_claude_that_could_not_be_clocked_out_is_still_open_to_another_cause() {
+    struct WontStop;
+    impl Host for WontStop {
+        fn start(&mut self, _: &crate::session::Launch) -> Result<String> {
+            unreachable!()
+        }
+        fn alive(&mut self, _: &str) -> bool {
+            true
+        }
+        fn stop(&mut self, _: &str) -> Result<()> {
+            bail!("would not stop")
+        }
+        fn view(&self, _: &str) -> String {
+            String::new()
+        }
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let (_home, mut s, _) = taken(true);
+    s.host = Box::new(WontStop);
+    let refused = s.command(&request(json!({"op":"clock-out","name":"eng"})));
+    assert!(refused.unwrap_err().to_string().contains("would not stop"));
+    assert_eq!(standing(&s), Standing::Running);
+    hook(&mut s, "Interrupt", "p2", "");
+    assert_eq!(ended_by(&s), [Some(EndedBy::Interrupt)]);
+}
