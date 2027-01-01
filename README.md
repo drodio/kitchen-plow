@@ -75,6 +75,7 @@ You rarely need these. Each prints indented JSON (`--pretty` is still accepted a
 | `kitchen hire reviewer --backend codex` | Adds a Codex cook. |
 | `kitchen hire eng --account work` | Adds a Claude cook that runs under the account `work` from `kitchen.json`'s `accounts` (see [Accounts](#accounts)). |
 | `kitchen move eng --account work` | Moves a Claude cook to another account, keeping its conversation; without `--account`, back to your own login (see [Accounts](#accounts)). |
+| `kitchen restart eng` | Restarts a Claude agent that `kitchen status` shows held for a turn kitchen never saw end, keeping its conversation. If that turn is still running, this ends it. Other agents aren't touched. |
 | `kitchen confirm-account eng` | Saves the Claude login signed in for `eng` now as its own (see [Accounts](#accounts)). |
 | `kitchen hire gem --backend agy` | Adds an `agy` (Google Antigravity) cook. Needs `agy` installed and signed in; pass `--model` to pick from `agy models`. |
 | `kitchen hire hal --backend hermes` | Adds a Hermes cook. Needs `hermes` installed and a model provider set up with `hermes setup`; it runs that provider's model, so it takes no `--model`. Its pane shows a transcript of its turns. |

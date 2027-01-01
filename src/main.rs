@@ -188,6 +188,9 @@ enum Action {
     /// Save the Claude login an agent's account is signed in to now as the agent's own. Kitchen
     /// then refuses to start it on any other login.
     ConfirmAccount { name: String },
+    /// Restart an agent that `kitchen status` shows held for a turn kitchen never saw end, keeping
+    /// its conversation. If that turn is still running, this ends it. Other agents aren't touched.
+    Restart { name: String },
     /// Queue a task for a cook or another kitchen’s sous.
     Ticket {
         name: String,
@@ -748,6 +751,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             }
         }
         Action::ConfirmAccount { name } => Request::ConfirmAccount { name },
+        Action::Restart { name } => Request::Restart { name },
         Action::Ticket {
             name,
             text,

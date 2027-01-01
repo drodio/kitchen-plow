@@ -8908,6 +8908,57 @@ fn a_relaunch_that_fails_after_the_stop_says_how_to_recover() {
 }
 
 #[test]
+fn restart_resumes_one_held_cook_and_leaves_the_rest_running() {
+    let k = Kitchen::new();
+    k.open();
+    for name in ["worker", "other"] {
+        k.call(&["hire", name]);
+        k.wait(|s| agent(s, name)["ready"] == true);
+    }
+    // Held as a cook from before the delivery mod is, once its released turn was never seen to end.
+    let before = kill_supervisor(&k);
+    let old = agent(&before, "worker").clone();
+    let execution = old["execution"].as_str().unwrap();
+    fs::remove_dir_all(k.instance().join("agents").join(execution).join("mailbox")).unwrap();
+    let path = k.instance().join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let worker = &mut state["agents"]["worker"];
+    worker["ready"] = json!(false);
+    worker["released"] = json!("p0");
+    worker["blocked"] =
+        json!({"id": "startup", "kind": "startup", "reason": "held", "since": 1, "reported": true});
+    fs::write(&path, state.to_string()).unwrap();
+    k.command().args(["open", "--detach"]).output().unwrap();
+    thread::sleep(Duration::from_millis(1500));
+    let held = k.call(&["status", "--full"]);
+    assert_eq!(agent(&held, "worker")["execution"], execution);
+    assert!(agent(&held, "worker")["blocked"].is_object());
+
+    assert_eq!(k.call(&["restart", "worker"])["restarting"], "worker");
+    let after = k.wait(|s| agent(s, "worker")["ready"] == true);
+    let new = agent(&after, "worker");
+    assert_ne!(new["execution"], execution);
+    assert_eq!(new["session"], old["session"]);
+    assert!(new["blocked"].is_null(), "{new}");
+    for name in ["sous", "other"] {
+        let kept = |s: &Value| agent(s, name)["execution"].clone();
+        assert_eq!(kept(&after), kept(&before), "{name}");
+    }
+    let id = k.call(&["ticket", "worker", "after the restart"])["ticket"].clone();
+    k.wait(|s| {
+        let mut reports = s["reports"].as_array().unwrap().iter();
+        reports.any(|r| r["ticket"] == id)
+    });
+    // It isn't held any more.
+    let again = k.command().args(["restart", "worker"]).output().unwrap();
+    let error = String::from_utf8_lossy(&again.stderr);
+    assert!(
+        !again.status.success() && error.contains("isn't held"),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_live_claude_from_before_the_mod_is_resumed_on_it_once() {
     let k = Kitchen::new();
     k.open();

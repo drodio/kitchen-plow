@@ -171,6 +171,11 @@ pub enum Request {
     ConfirmAccount {
         name: String,
     },
+    /// Restart an agent held because kitchen never saw its released turn end, resuming its
+    /// conversation. A supervisor that predates it refuses it as an unknown op.
+    Restart {
+        name: String,
+    },
     Ticket {
         name: String,
         text: String,
@@ -566,6 +571,7 @@ mod tests {
             Request::Withdraw {
                 ticket: "t1".into(),
             },
+            Request::Restart { name: "eng".into() },
             Request::Open {
                 resume: true,
                 attach: false,
