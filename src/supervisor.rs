@@ -2571,6 +2571,11 @@ impl Supervisor {
                 self.host.close()?;
                 self.drain_events()?;
                 if suspend {
+                    for name in self.state.agents.keys().cloned().collect::<Vec<_>>() {
+                        if !unconfirmed.contains(&name) {
+                            self.state.cut_off(&name, EndedBy::Restart);
+                        }
+                    }
                     let stopped =
                         self.state.agents.values().filter(|a| {
                             a.backend == Backend::Claude && !unconfirmed.contains(&a.name)

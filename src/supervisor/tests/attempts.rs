@@ -1031,6 +1031,21 @@ fn a_turn_that_could_not_be_stopped_is_still_open_to_another_cause() {
         hook(&mut s, "Interrupt", "p2", "");
         assert_eq!(ended_by(&s), [Some(EndedBy::Interrupt)], "{backend:?}");
     }
+    // A suspend says so of an agent it stopped, and only of that.
+    for (host, by) in [
+        (Box::new(WontStop) as Box<dyn Host>, None),
+        (
+            Box::new(CountingHost(Default::default(), true)),
+            Some(EndedBy::Restart),
+        ),
+    ] {
+        let (_home, mut s, _) = taken(true);
+        s.host = host;
+        s.state.agents.get_mut("eng").unwrap().backend = Backend::Agy;
+        s.command(&request(json!({"op":"suspend"}))).unwrap();
+        s.state = load(&s.home).unwrap();
+        assert_eq!(ended_by(&s), [by]);
+    }
     // A sous that stays where it is because it could not be stopped for its move.
     let (_home, mut s, _) = taken(true);
     s.host = Box::new(WontStop);
