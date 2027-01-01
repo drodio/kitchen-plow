@@ -1002,7 +1002,7 @@ fn a_press_that_names_the_attempt_it_saw_adds_only_one() {
 }
 
 #[test]
-fn a_claude_that_could_not_be_clocked_out_is_still_open_to_another_cause() {
+fn a_turn_that_could_not_be_stopped_is_still_open_to_another_cause() {
     struct WontStop;
     impl Host for WontStop {
         fn start(&mut self, _: &crate::session::Launch) -> Result<String> {
@@ -1021,11 +1021,34 @@ fn a_claude_that_could_not_be_clocked_out_is_still_open_to_another_cause() {
             Ok(())
         }
     }
+    for backend in [Backend::Claude, Backend::Agy] {
+        let (_home, mut s, _) = taken(true);
+        s.host = Box::new(WontStop);
+        s.state.agents.get_mut("eng").unwrap().backend = backend;
+        let refused = s.command(&request(json!({"op":"clock-out","name":"eng"})));
+        assert!(refused.unwrap_err().to_string().contains("would not stop"));
+        assert_eq!(standing(&s), Standing::Running);
+        hook(&mut s, "Interrupt", "p2", "");
+        assert_eq!(ended_by(&s), [Some(EndedBy::Interrupt)], "{backend:?}");
+    }
+    // A sous that stays where it is because it could not be stopped for its move.
     let (_home, mut s, _) = taken(true);
     s.host = Box::new(WontStop);
-    let refused = s.command(&request(json!({"op":"clock-out","name":"eng"})));
-    assert!(refused.unwrap_err().to_string().contains("would not stop"));
-    assert_eq!(standing(&s), Standing::Running);
+    let mut sous = s.state.agents.remove("eng").unwrap();
+    (sous.name, sous.role) = ("sous".into(), "sous".into());
+    s.state.tickets[0].cook = "sous".into();
+    let mut other = sous.clone();
+    other.backend = Backend::Codex;
+    s.state.agents.insert("sous".into(), sous);
+    s.state.lead_switch = Some(crate::state::LeadSwitch {
+        phase: crate::state::SwitchPhase::Stopping,
+        other: Box::new(other),
+        interrupted: false,
+        unstopped: false,
+        process: None,
+    });
+    s.step_lead_switch().unwrap();
+    assert!(s.state.lead_switch.is_none(), "kept");
     hook(&mut s, "Interrupt", "p2", "");
     assert_eq!(ended_by(&s), [Some(EndedBy::Interrupt)]);
 }

@@ -190,11 +190,7 @@ impl Supervisor {
             // A Codex turn goes on without its window. One that can't be reached doesn't hold the
             // switch up: this may be the way off a Codex that no longer answers.
             let warnings = self.codex.interrupt(&old);
-            // Before the turn's own end is read, which would say someone stopped it. A Claude works
-            // on until it is stopped below, which can fail.
-            if old.backend != Backend::Claude {
-                self.state.cut_off("sous", EndedBy::Restart);
-            }
+            self.asked_to_end("sous", EndedBy::Restart);
             if !warnings.is_empty() {
                 eprintln!("moving the sous: {}", warnings.join("; "));
                 self.state.lead_switch.as_mut().unwrap().unstopped = true;

@@ -522,6 +522,15 @@ impl Supervisor {
         }
         Ok(status)
     }
+    /// Records why kitchen has just asked an agent's backend to end its turn, before that end is
+    /// read, which would say someone stopped it. Any other agent works on until it is stopped, which
+    /// can fail.
+    fn asked_to_end(&mut self, name: &str, by: EndedBy) {
+        let backend = self.state.agents.get(name).map(|a| a.backend);
+        if matches!(backend, Some(Backend::Codex | Backend::Hermes)) {
+            self.state.cut_off(name, by);
+        }
+    }
     fn interrupt(&mut self, name: &str, reason: &str, by: EndedBy) {
         // Taken back first where that is possible, so the record says it never ran.
         if let Some(a) = self.state.agents.get_mut(name) {
@@ -2468,11 +2477,7 @@ impl Supervisor {
                 }
                 let mut warnings = self.codex.retire(a);
                 warnings.extend(self.hermes.retire(a));
-                // Before the turn's own end is read, which would say someone stopped it. A Claude
-                // works on until it is stopped below, which can fail.
-                if self.state.agents[name].backend != Backend::Claude {
-                    self.state.cut_off(name, EndedBy::ClockOut);
-                }
+                self.asked_to_end(name, EndedBy::ClockOut);
                 self.drain_events()?;
                 self.state.agents[name].handle.stop(&mut *self.host)?;
                 self.interrupt(name, "cook clocked out", EndedBy::ClockOut);
@@ -2537,7 +2542,7 @@ impl Supervisor {
                     EndedBy::ClockOut
                 };
                 for name in self.state.agents.keys().cloned().collect::<Vec<_>>() {
-                    self.state.cut_off(&name, by);
+                    self.asked_to_end(&name, by);
                 }
                 self.drain_events()?;
                 let processes: Vec<_> = self
