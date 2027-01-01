@@ -6769,8 +6769,12 @@ fn a_codex_command_that_may_still_run_is_told_of() {
         let released = k.call(&["release", "worker"]);
         assert_eq!(released["still_running"], true, "{released}");
         assert!(released["warnings"][0].as_str().unwrap().contains(&method));
-        let s = k.call(&["status", "--full"]);
-        let said = s["reports"][0]["text"].as_str().unwrap();
+        let next = k.call(&["ticket", "worker", "next"])["ticket"].clone();
+        let s = k.wait(|s| ticket(s, next.as_str().unwrap())["status"] == "completed");
+        let reports = s["reports"].as_array().unwrap();
+        let outcomes: Vec<_> = reports.iter().map(|r| &r["outcome"]).collect();
+        assert_eq!(outcomes, ["interrupted", "completed"], "{reports:?}");
+        let said = reports[0]["text"].as_str().unwrap();
         assert!(said.contains("may still be running"), "{said}");
         let suspended = k.call(&["suspend"]);
         assert!(suspended["warnings"][0].as_str().unwrap().contains(&method));
@@ -6778,18 +6782,33 @@ fn a_codex_command_that_may_still_run_is_told_of() {
 }
 
 #[test]
-fn a_codex_that_does_not_answer_holds_a_stop_up_only_once() {
-    let (k, mock, _) = running_a_codex_command();
-    mock.leave_unanswered(&["turn/interrupt", "thread/backgroundTerminals/clean"]);
-    let released = k.call(&["release", "worker"]);
-    assert_eq!(released["still_running"], true, "{released}");
-    let warnings = k.call(&["suspend"])["warnings"].to_string();
-    for name in ["worker", "idle"] {
-        assert!(
-            warnings.contains(&format!("{name}: could not")),
-            "{warnings}"
-        );
+fn a_codex_that_does_not_answer_does_not_keep_a_stop_from_answering() {
+    for stop in ["suspend", "close"] {
+        let (k, mock, _) = running_a_codex_command();
+        mock.leave_unanswered(&[
+            "turn/interrupt",
+            "thread/backgroundTerminals/clean",
+            "thread/archive",
+        ]);
+        let released = k.call(&["release", "worker"]);
+        assert_eq!(released["still_running"], true, "{released}");
+        let warnings = k.call(&[stop])["warnings"].to_string();
+        for name in ["worker", "idle"] {
+            assert!(warnings.contains(&format!("{name}: ")), "{warnings}");
+        }
     }
+}
+#[test]
+fn an_idle_codex_sous_that_moves_is_not_said_to_have_a_turn_running() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    open_on_codex(&k);
+    mock.reject(&["thread/backgroundTerminals/clean", "thread/archive"]);
+    k.call(&["lead-model", "--backend", "claude"]);
+    k.wait(|s| leads_on(s, "claude"));
+    let handoff = fs::read_to_string(k.instance().join("notes/sous-handoff.md")).unwrap();
+    assert!(handoff.contains("was idle"), "{handoff}");
+    assert!(!handoff.contains("didn't confirm"), "{handoff}");
 }
 
 #[test]

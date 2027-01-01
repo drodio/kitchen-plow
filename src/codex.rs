@@ -43,9 +43,10 @@ fn refused_as(error: &anyhow::Error, message: &str) -> bool {
         })
 }
 
-/// How long the commands of the agents one request stops have to end.
+/// When to stop waiting for Codex while stopping agents, all those of one request together, so the
+/// command that asked for it still gets its answer.
 pub fn stop_by() -> Instant {
-    Instant::now() + Duration::from_secs(5)
+    Instant::now() + Duration::from_secs(12)
 }
 
 /// How long a turn of the sous's may stay unanswered before kitchen connects anew.
@@ -66,8 +67,6 @@ pub struct Client {
     sequence: u64,
     /// A turn of the sous's that timed out and is still unanswered. Codex may start it yet.
     owed: Option<(u64, Instant)>,
-    /// It left a request unanswered and has said nothing since.
-    silent: bool,
     events: VecDeque<Value>,
     /// The cooks hired with a tier shorthand whose threads are on the tier's newest model, as
     /// looked up when the thread started, resumed or last took a ticket on this connection.
@@ -129,7 +128,6 @@ impl Client {
             socket: platform::codex_socket(path)?,
             sequence: 0,
             owed: None,
-            silent: false,
             events: VecDeque::new(),
             current: HashSet::new(),
         };
@@ -142,6 +140,11 @@ impl Client {
         Ok(client)
     }
     pub fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.request_by(method, params, Instant::now() + Duration::from_secs(10))
+    }
+    /// Sends the request even when `deadline` has passed: Codex may still do it.
+    fn request_by(&mut self, method: &str, params: Value, deadline: Instant) -> Result<Value> {
+        let deadline = deadline.min(Instant::now() + Duration::from_secs(10));
         self.socket.get_mut().set_nonblocking(false)?;
         let result = (|| {
             self.sequence += 1;
@@ -151,12 +154,12 @@ impl Client {
                     .to_string()
                     .into(),
             ))?;
-            let deadline = Instant::now() + Duration::from_secs(10);
             loop {
-                if Instant::now() >= deadline {
-                    self.silent = true;
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
                     bail!("Codex {method} timed out; outcome is unknown");
                 }
+                self.socket.get_mut().set_read_timeout(Some(left))?;
                 let Some(value) = self.receive()? else {
                     continue;
                 };
@@ -181,7 +184,6 @@ impl Client {
     fn receive(&mut self) -> Result<Option<Value>> {
         match self.socket.read() {
             Ok(Message::Text(text)) => {
-                self.silent = false;
                 let value: Value = serde_json::from_str(&text)?;
                 if self.owed.is_some_and(|(id, _)| value["id"] == id)
                     && value.get("method").is_none()
@@ -369,34 +371,29 @@ impl Client {
             }
         }
     }
-    pub fn interrupt(&mut self, agent: &Agent) -> Result<()> {
+    fn interrupt(&mut self, agent: &Agent, deadline: Instant) -> Result<()> {
         if let Some(turn) = &agent.prompt {
-            self.answers()?;
-            self.request(
+            self.request_by(
                 "turn/interrupt",
                 json!({"threadId":agent.session,"turnId":turn}),
+                deadline,
             )?;
-        }
-        Ok(())
-    }
-    /// Refuses once Codex has left a request unanswered, so a stop of several agents waits for
-    /// that only once and is over before the command that asked for it gives up.
-    fn answers(&self) -> Result<()> {
-        if self.silent {
-            bail!("Codex isn't answering");
         }
         Ok(())
     }
     /// Ends the commands `agent`'s turns left running, which an interrupted turn doesn't take with
     /// it, and waits until Codex lists none, or for `deadline`.
     fn end_commands(&mut self, agent: &Agent, deadline: Instant) -> Result<()> {
-        self.answers()?;
         let thread = json!({"threadId":agent.session});
         let ended = self
-            .request("thread/backgroundTerminals/clean", thread.clone())
+            .request_by("thread/backgroundTerminals/clean", thread.clone(), deadline)
             .and_then(|_| {
                 loop {
-                    let left = self.request("thread/backgroundTerminals/list", thread.clone())?;
+                    let left = self.request_by(
+                        "thread/backgroundTerminals/list",
+                        thread.clone(),
+                        deadline,
+                    )?;
                     let left = left["data"].as_array();
                     if left.context("Codex returned no commands")?.is_empty() {
                         return Ok(());
@@ -735,12 +732,13 @@ impl Runtime {
             )],
         }
     }
-    pub fn retire(&mut self, agent: &Agent) -> Vec<String> {
+    /// Stops `agent` as `interrupt` does and archives its conversation.
+    pub fn retire(&mut self, agent: &Agent, deadline: Instant) -> Vec<String> {
         if agent.backend != session::Backend::Codex {
             return Vec::new();
         }
         match self.existing(agent) {
-            Ok(runtime) => runtime.retire(agent),
+            Ok(runtime) => runtime.retire(agent, deadline),
             Err(error) => vec![format!(
                 "{}: {error:#}; remote thread was not archived",
                 agent.name
@@ -767,7 +765,7 @@ impl Runtime {
         let group = self.group(state, &directory);
         let runtime = self.accounts.get_mut(&directory).unwrap();
         runtime.connect(home, &group)?;
-        let warnings = runtime.retire(agent);
+        let warnings = runtime.retire(agent, stop_by());
         if !warnings.is_empty() {
             bail!("{}", warnings.join("; "));
         }
@@ -1007,7 +1005,7 @@ impl AccountRuntime {
             .context("Codex control socket unavailable; try again after reconnect")
     }
     fn interrupt(&mut self, agent: &Agent, deadline: Instant) -> Vec<String> {
-        let mut warnings = self.interrupt_turn(agent);
+        let mut warnings = self.interrupt_turn(agent, deadline);
         let ended = self.client().and_then(|c| c.end_commands(agent, deadline));
         if let Err(error) = ended {
             warnings.push(format!(
@@ -1017,11 +1015,11 @@ impl AccountRuntime {
         }
         warnings
     }
-    fn interrupt_turn(&mut self, agent: &Agent) -> Vec<String> {
+    fn interrupt_turn(&mut self, agent: &Agent, deadline: Instant) -> Vec<String> {
         let mut warnings = Vec::new();
         if agent.backend == session::Backend::Codex
             && let Some(turn) = &agent.prompt
-            && let Err(error) = self.client().and_then(|c| c.interrupt(agent))
+            && let Err(error) = self.client().and_then(|c| c.interrupt(agent, deadline))
         {
             warnings.push(format!(
                         "{}: turn/interrupt failed for thread {} turn {turn}: {error:#}. Remote turn may still be running.",
@@ -1040,13 +1038,17 @@ impl AccountRuntime {
         let dirs = session::shared_dirs(home)?;
         self.client()?.start_turn(agent, &role, &dirs)
     }
-    pub fn retire(&mut self, agent: &Agent) -> Vec<String> {
+    pub fn retire(&mut self, agent: &Agent, deadline: Instant) -> Vec<String> {
         // Archiving ends its commands too.
-        let mut warnings = self.interrupt_turn(agent);
+        let mut warnings = self.interrupt_turn(agent, deadline);
         if agent.backend == session::Backend::Codex
-            && let Err(error) = self
-                .client()
-                .and_then(|c| c.request("thread/archive", json!({"threadId":agent.session})))
+            && let Err(error) = self.client().and_then(|c| {
+                c.request_by(
+                    "thread/archive",
+                    json!({"threadId":agent.session}),
+                    deadline,
+                )
+            })
         {
             // An earlier close archived the thread before it could record that, so no turn of it
             // can still run.
@@ -1162,7 +1164,7 @@ impl AccountRuntime {
         Ok(())
     }
     pub fn failed(&mut self, agent: &Agent, text: String) -> Lifecycle<'static> {
-        let interrupted = self.client().and_then(|c| c.interrupt(agent));
+        let interrupted = self.client().and_then(|c| c.interrupt(agent, stop_by()));
         let text = match &interrupted {
             Ok(()) => text,
             Err(error) => format!(
@@ -1340,7 +1342,7 @@ impl Adapter for AccountRuntime {
             .as_ref()
             .is_err_and(|e| e.downcast_ref::<Refusal>().is_some())
         {
-            self.retire(agent);
+            self.retire(agent, stop_by());
         }
         started
     }

@@ -332,6 +332,8 @@ fn new_agent(name: &str, role: &str, cwd: PathBuf, profile: Profile) -> Result<A
         binding: None,
     })
 }
+/// Ends a released ticket's report when Codex didn't confirm the stop.
+const CODEX_RUNS: &str = "; its Codex turn, or a command that ran in it, may still be running";
 impl Supervisor {
     pub fn new(home: PathBuf, host: Box<dyn Host>) -> Result<Self> {
         fs::create_dir_all(home.join("events"))?;
@@ -972,11 +974,15 @@ impl Supervisor {
             return Ok((true, Vec::new()));
         }
         let warnings = self.codex.interrupt(a, codex::stop_by());
+        let (ticket, told) = (a.active.clone(), self.state.reports.len());
         self.state.cut_off(name, EndedBy::Release);
-        // Codex has told of the turn's end by now, which makes the ticket's one report. Without
-        // that, the release's own report says what may still run.
-        if warnings.is_empty() {
-            self.drain_events()?;
+        // Codex has told of a stopped turn's end by now, which makes the ticket's one report.
+        self.drain_events()?;
+        let mut new = self.state.reports[told..].iter_mut();
+        if !warnings.is_empty()
+            && let Some(report) = new.find(|r| r.cook == name && r.ticket == ticket)
+        {
+            report.text += CODEX_RUNS;
         }
         Ok((!warnings.is_empty(), warnings))
     }
@@ -2172,7 +2178,7 @@ impl Supervisor {
                 let still = if taken {
                     "; Claude had already taken the ticket, so its turn may still run and its reply would come back as a late report for the ticket"
                 } else if codex_runs {
-                    "; its Codex turn, or a command that ran in it, may still be running"
+                    CODEX_RUNS
                 } else {
                     ""
                 };
@@ -2502,7 +2508,7 @@ impl Supervisor {
                 {
                     bail!("not_idle: cook {name} is not idle or has unfinished work");
                 }
-                let mut warnings = self.codex.retire(a);
+                let mut warnings = self.codex.retire(a, codex::stop_by());
                 warnings.extend(self.hermes.retire(a));
                 self.asked_to_end(name, EndedBy::ClockOut);
                 self.drain_events()?;
@@ -2556,7 +2562,7 @@ impl Supervisor {
                         warnings.extend(self.codex.interrupt(a, stop_by));
                         warnings.extend(self.hermes.interrupt(a));
                     } else {
-                        let mut failures = self.codex.retire(a);
+                        let mut failures = self.codex.retire(a, stop_by);
                         failures.extend(self.hermes.retire(a));
                         if !failures.is_empty() {
                             unconfirmed.insert(a.name.clone());

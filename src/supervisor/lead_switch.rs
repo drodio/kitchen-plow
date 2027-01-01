@@ -193,7 +193,7 @@ impl Supervisor {
             self.asked_to_end("sous", EndedBy::Restart);
             if !warnings.is_empty() {
                 eprintln!("moving the sous: {}", warnings.join("; "));
-                self.state.lead_switch.as_mut().unwrap().unstopped = true;
+                self.state.lead_switch.as_mut().unwrap().unstopped = interrupted;
                 self.save()?;
             }
             // Saved, so a supervisor cut off here still knows what has to be gone before the next
@@ -340,7 +340,7 @@ impl Supervisor {
         self.lead.problem = None;
         let new = self.state.agents["sous"].clone();
         let process = new.handle.process(&*self.host);
-        for warning in self.codex.retire(&new) {
+        for warning in self.codex.retire(&new, codex::stop_by()) {
             eprintln!("stopping the new sous: {warning}");
         }
         let stopped = new.handle.stop(&mut *self.host);
