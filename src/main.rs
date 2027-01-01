@@ -41,7 +41,7 @@ use std::{
 #[derive(Parser)]
 #[command(
     version = update::version(),
-    about = "Run a team of Claude Code and Codex agents in tmux, led by a Claude Code session you talk to."
+    about = "Run a team of Claude Code and Codex agents in tmux, led by a session you talk to."
 )]
 struct Cli {
     /// Accepted for scripts that pass it: JSON output is always indented.
@@ -72,10 +72,13 @@ enum Action {
         /// Restore saved conversations and restart stopped agents.
         #[arg(long)]
         resume: bool,
-        /// Model name passed to Claude Code.
+        /// Agent runtime of a new kitchen's sous, claude or codex. To change it later, use kitchen lead-model --backend.
+        #[arg(long, value_enum, conflicts_with = "resume")]
+        backend: Option<session::Backend>,
+        /// Model of the new sous.
         #[arg(long)]
         model: Option<String>,
-        /// Reasoning effort passed to Claude Code.
+        /// Reasoning effort of the new sous.
         #[arg(long)]
         effort: Option<String>,
     },
@@ -101,9 +104,16 @@ enum Action {
     ///
     /// Never starts a new conversation. The answer's `code` says how it went. Work waits until `kitchen start-delivery` names the answer's `attempt`.
     ResumeOnly,
+    /// Undo an interrupted model/account change and resume the original conversation.
+    /// Work stays held until start-delivery names the committed attempt.
+    RecoverChange {
+        /// Ask the running supervisor whether it supports recovery; starts and changes nothing.
+        #[arg(long)]
+        check: bool,
+    },
     /// Start the sous of a stopped kitchen on a new conversation, for a person who asked for one.
     ///
-    /// The old conversation can't be gone back to afterwards; its record is kept in archive.jsonl. Notes, cooks and waiting tickets stay. If the new sous doesn't start, nothing changes. Programs and agents never run this on their own. The answer is like that of `kitchen resume-only`.
+    /// The old conversation can't be gone back to afterwards; its record is kept in archive.jsonl. Notes, cooks and waiting tickets stay. If the new sous doesn't start, nothing changes. A sous on Codex can't start over yet. Programs and agents never run this on their own. The answer is like that of `kitchen resume-only`.
     StartOver,
     /// Hand out the work that waited for a recovery's release. Refused, with a code, while the kitchen is held or if another recovery came since.
     StartDelivery {
@@ -112,7 +122,7 @@ enum Action {
     },
     /// Launch a cook; use kitchen roles to list roles.
     Hire {
-        /// Agent runtime; the sous uses Claude Code.
+        /// Agent runtime.
         #[arg(long, value_enum, default_value = "claude")]
         backend: session::Backend,
         name: String,
@@ -149,12 +159,31 @@ enum Action {
         /// Resume the sous on the new account now, interrupting any active turn.
         #[arg(long)]
         cutover: bool,
+        /// Require a supervisor with transactional change recovery.
+        #[arg(long, requires = "cutover")]
+        recoverable: bool,
     },
-    /// Restart the sous on MODEL now, interrupting any active turn and keeping its conversation,
-    /// account, waiting tickets and unread reports.
+    /// Run the sous on MODEL, keeping its conversation, account, waiting tickets and unread
+    /// reports. A Claude sous restarts now, interrupting any active turn; a Codex sous takes the
+    /// model from its next turn.
+    ///
+    /// With --backend the sous moves between Claude and Codex, which can't open each other's
+    /// conversations: the new sous starts a fresh one from a handoff that kitchen writes, with the
+    /// waiting tickets and unread reports. If it can't start, the old sous comes back.
     LeadModel {
-        /// A model Claude Code takes, such as opus; default is its own default.
-        model: String,
+        /// A model the sous's backend takes, such as opus or sol; default is Claude Code's own
+        /// default. With --backend, omit it for the model the sous last had there.
+        #[arg(required_unless_present = "backend")]
+        model: Option<String>,
+        /// Move the sous to claude or codex.
+        #[arg(long, value_enum)]
+        backend: Option<session::Backend>,
+        /// Reasoning effort on the new backend; omit it for what the sous last had there.
+        #[arg(long, requires = "backend")]
+        effort: Option<String>,
+        /// Require a supervisor with transactional change recovery.
+        #[arg(long, conflicts_with = "backend")]
+        recoverable: bool,
     },
     /// Save the Claude login an agent's account is signed in to now as the agent's own. Kitchen
     /// then refuses to start it on any other login.
@@ -258,6 +287,15 @@ enum Action {
         /// Text that must be present in the visible pane before pressing the key.
         #[arg(long)]
         expect: String,
+        /// Press only while the agent is still this session: its `execution` in `kitchen status --full`.
+        #[arg(long, value_name = "ID")]
+        execution: Option<String>,
+        /// Press only while Claude's dialog with this mark is still open: the text of
+        /// `agents/EXECUTION/mailbox/dialog` in the kitchen's folder. A dialog that opens
+        /// after another closes has a mark of its own. The file is updated about once a second, so
+        /// name a line only the right dialog has in `--expect` too.
+        #[arg(long, value_name = "MARK", requires = "execution")]
+        dialog: Option<String>,
     },
     /// Type text into an agent, without pressing Enter, when the expected text is present.
     Type {
@@ -526,6 +564,15 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
     if matches!(cli.command, Action::Config) {
         return output(&serde_json::to_value(settings::for_kitchen(&home)?)?);
     }
+    if let Action::RecoverChange { check } = &cli.command {
+        if *check {
+            let answer =
+                platform::answer(&home, &Request::CheckChangeRecovery, Duration::from_secs(5))
+                    .context("the supervisor is not available to confirm safe change recovery")??;
+            return output(&answer);
+        }
+        return output(&recover(&home, &Request::RecoverChange)?);
+    }
     if matches!(cli.command, Action::ResumeOnly) {
         return output(&recover(&home, &Request::ResumeOnly)?);
     }
@@ -537,6 +584,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
     let mut transcript_since = None;
     let mut stopped = None;
     let mut started = false;
+    let mut attach_codex = false;
     let wait_for_check_in = matches!(
         cli.command,
         Action::Hire { .. } | Action::Open { no_wait: false, .. }
@@ -547,9 +595,15 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             detach,
             no_wait,
             resume,
+            backend,
             model,
             effort,
         } => {
+            let on_codex = match backend {
+                Some(session::Backend::Codex) => true,
+                None | Some(session::Backend::Claude) => false,
+                Some(_) => bail!("the sous runs on claude or codex"),
+            };
             // Held while this open writes the kitchen's files, so a close deleting the kitchen
             // finishes first; released before the supervisor starts, since it takes it too.
             let lock = project::lock_for_open(&home)?;
@@ -577,7 +631,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
                 extra.insert("wiki_created".into(), json!(wiki));
             }
             drop(lock);
-            let start = if resume {
+            let start = if resume || on_codex {
                 supervisor::Start::Usual
             } else {
                 supervisor::Start::Open
@@ -585,14 +639,20 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             started = ensure_supervisor(&home, &fs::canonicalize(env::current_exe()?)?, start)?;
             // From a terminal, a kitchen that is already running shows its sous instead of an answer.
             let attach = !detach && std::io::stdin().is_terminal();
-            Request::Open {
-                resume,
-                attach,
-                model,
-                effort,
-                cwd: project::read(&home)?.cwd,
-                terminal_pid: (!detach).then(std::process::id),
-                wait: detach && !no_wait,
+            let cwd = project::read(&home)?.cwd;
+            attach_codex = on_codex && attach;
+            if on_codex {
+                Request::OpenCodex { model, effort, cwd }
+            } else {
+                Request::Open {
+                    resume,
+                    attach,
+                    model,
+                    effort,
+                    cwd,
+                    terminal_pid: (!detach).then(std::process::id),
+                    wait: detach && !no_wait,
+                }
             }
         }
         Action::Close => {
@@ -660,14 +720,36 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             name,
             account,
             cutover,
+            recoverable,
         } => {
-            if cutover {
+            if recoverable {
+                Request::RecoverableCutover { name, account }
+            } else if cutover {
                 Request::Cutover { name, account }
             } else {
                 Request::Move { name, account }
             }
         }
-        Action::LeadModel { model } => Request::LeadModel { model },
+        Action::LeadModel {
+            model,
+            backend: Some(backend),
+            effort,
+            ..
+        } => Request::LeadBackend {
+            backend,
+            model,
+            effort,
+        },
+        Action::LeadModel {
+            model, recoverable, ..
+        } => {
+            let model = model.context("name a model")?;
+            if recoverable {
+                Request::RecoverableLeadModel { model }
+            } else {
+                Request::LeadModel { model }
+            }
+        }
         Action::ConfirmAccount { name } => Request::ConfirmAccount { name },
         Action::Restart { name } => Request::Restart { name },
         Action::Ticket {
@@ -759,13 +841,29 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             transcript_since = since;
             Request::Transcript { name }
         }
-        Action::Press { name, key, expect } => Request::Press { name, key, expect },
+        Action::Press {
+            name,
+            key,
+            expect,
+            execution,
+            dialog,
+        } => match execution {
+            Some(execution) => Request::PressIn {
+                name,
+                key,
+                expect,
+                execution,
+                dialog,
+            },
+            None => Request::Press { name, key, expect },
+        },
         Action::Type { name, text, expect } => Request::Type { name, text, expect },
         Action::Hook
         | Action::Supervisor
         | Action::Roles { .. }
         | Action::Ls
         | Action::ResumeOnly
+        | Action::RecoverChange { .. }
         | Action::StartOver
         | Action::Update { .. }
         | Action::Config => {
@@ -838,6 +936,11 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
     {
         wait_for_delivery(&home, name)?;
     }
+    if attach_codex {
+        // Codex runs the sous's role turn before it has a window to show.
+        let sous = Some("sous".into());
+        response = platform::request(&home, &Request::Attach { name: sous })?;
+    }
     // A supervisor from an older build closes without deleting the kitchen or saying whether it did.
     if response["closed"] == true
         && response.get("deleted").is_none()
@@ -904,20 +1007,25 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
 /// for its sous to check in, each up to 30 seconds, so the CLI never gives up on one that succeeds.
 fn answer_within(request: &Request) -> Duration {
     match request {
-        Request::Open { resume: false, .. } => Duration::from_secs(120),
+        // The sign-in check alone may take 30 seconds.
+        Request::Open { resume: false, .. } | Request::LeadBackend { .. } => {
+            Duration::from_secs(120)
+        }
         _ => Duration::from_secs(20),
     }
 }
 /// Waits until a Claude agent's delivery mod has checked in, so a hire or resume that can never
 /// take tickets fails here with the supervisor's reason instead of leaving them queued.
 fn wait_for_delivery(home: &std::path::Path, name: &str) -> Result<()> {
-    for _ in 0..300 {
+    let started = std::time::Instant::now();
+    loop {
         let status = platform::request(home, &Request::Status { full: false })?;
         let rows = status["agents"].as_array().context("no agents")?;
         let row = rows
             .iter()
             .find(|r| r["name"] == name)
             .context("the agent is gone")?;
+        let mut wait = 60;
         match (row["backend"].as_str(), row["state"].as_str()) {
             (Some("claude"), Some("blocked" | "exited")) => bail!(
                 "{name} can't take tickets: {}",
@@ -925,13 +1033,25 @@ fn wait_for_delivery(home: &std::path::Path, name: &str) -> Result<()> {
                     .as_str()
                     .unwrap_or("its Claude exited first")
             ),
+            // It is up, and what Codex refuses for now is kept.
+            (Some("codex"), _) if row["blocked"]["id"] == "codex-refuses" => return Ok(()),
+            (Some("codex"), Some("blocked" | "exited" | "paused")) if name == "sous" => bail!(
+                "sous can't take tickets: {}",
+                row["blocked"]["reason"]
+                    .as_str()
+                    .unwrap_or("see kitchen status --full")
+            ),
             // A paused agent may not have checked in either.
             (Some("claude"), _) if row["ready"] != true => {}
+            // Its role turn comes before its window opens.
+            (Some("codex"), _) if name == "sous" && row["ready"] != true => wait = 240,
             _ => return Ok(()),
+        }
+        if started.elapsed() >= Duration::from_secs(wait) {
+            bail!("{name} has not checked in after {wait} seconds; see kitchen status");
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    bail!("{name} has not checked in after a minute; see kitchen status")
 }
 /// What a command prints for a person or a script: indented JSON. Socket lines stay one per message.
 fn output(value: &Value) -> Result<()> {

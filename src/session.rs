@@ -207,6 +207,15 @@ pub fn environment(home: &Path, name: &str, execution: &str) -> Result<BTreeMap<
     Ok(vars)
 }
 
+/// Whether `kitchen open --resume` has a conversation of `agent`'s to go back to. Codex keeps its
+/// own, so there it only looks whether one was begun.
+pub fn can_resume(agent: &Agent) -> bool {
+    match agent.backend {
+        Backend::Codex => agent.session.is_some(),
+        _ => crate::claude::can_resume(agent),
+    }
+}
+
 /// The kitchen's notes and wiki folders. They sit outside every project folder, so agents
 /// must be granted them explicitly to read and write handoffs without a permission prompt.
 pub fn shared_dirs(home: &Path) -> Result<[PathBuf; 2]> {
@@ -346,6 +355,11 @@ pub enum Taken {
 pub enum Lifecycle<'a> {
     Started {
         session: &'a str,
+    },
+    /// It started in a copy of the conversation it was told to resume.
+    Copied {
+        session: &'a str,
+        transcript: &'a str,
     },
     Prompt {
         prompt: Option<&'a str>,

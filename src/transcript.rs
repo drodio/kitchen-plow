@@ -94,6 +94,23 @@ pub fn read(source: &Source, since: Option<&str>) -> Result<Value> {
     Ok(answer(turns, Some(cursor.to_string()), more))
 }
 
+/// The last `count` turns as (role, text), oldest first, from the end of a file that may be huge.
+pub fn recent(source: &Source, count: usize) -> Result<Vec<(&'static str, String)>> {
+    const TAIL: u64 = 8 * 1024 * 1024;
+    let session = source.session.as_deref().context("no conversation")?;
+    let path = saved(source, session)?.context("its saved conversation is missing")?;
+    let mut file = File::open(&path).with_context(|| path.display().to_string())?;
+    let end = last_line_end(&mut file)?;
+    let (mut at, mut more, mut last) = (end.saturating_sub(TAIL), true, Vec::new());
+    while more {
+        let read;
+        (read, at, more) = turns(&mut file, source.backend, at, end, None)?;
+        last.extend(read.into_iter().map(|t| (t.role, t.text)));
+        last.drain(..last.len().saturating_sub(count));
+    }
+    Ok(last)
+}
+
 /// `SESSION@FIRST:OFFSET`, or `SESSION:OFFSET` as older versions wrote it.
 struct Cursor<'a> {
     session: &'a str,

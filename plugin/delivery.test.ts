@@ -266,6 +266,32 @@ test('while a Claude dialog holds the session the mod claims nothing, and goes o
   expect(box.has('t1.accepted')).toBe(true)
 })
 
+test('a dialog that opens right after another closes gets a marker of its own', async ($, on) => {
+  const clock = mock.clock(on)
+  // As after a reload during a dialog: the old load's marker is kept for the dialog still open.
+  const box = mailbox(on, { dialog: '7' })
+  const gone: string[] = []
+  on('session.state', (_, e) => ({ status: e.status }))
+  const open = () => $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await open()
+  await clock.advance(1000)
+  gone.push(box.get('dialog') ?? 'none')
+  expect(gone).toEqual(['7'])
+  for (let i = 0; i < 2; i++) {
+    // Both within one look at the state, which never sees it closed.
+    await $.session.state({ status: 'idle' })
+    await open()
+    await clock.advance(1000)
+    const marked = box.get('dialog') ?? 'none'
+    expect(gone).not.toContain(marked)
+    gone.push(marked)
+    await open()
+    await clock.advance(2000)
+    expect(box.get('dialog')).toBe(marked)
+  }
+})
+
 test('a dialog marker left by an earlier load does not hold the queue', async ($, on) => {
   const clock = mock.clock(on)
   const box = mailbox(on, { 't1.json': delivery('queued'), dialog: '1000' })

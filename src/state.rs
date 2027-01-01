@@ -79,6 +79,17 @@ pub struct Agent {
     pub carry: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cutover: Option<LeadCutover>,
+    /// The copy of its conversation that Claude went on in, until the copy's file exists. Until then `session` and `transcript` stay the original's, which is all there is to
+    /// come back to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<Copied>,
+}
+
+/// A conversation Claude started as a copy of another.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Copied {
+    pub session: String,
+    pub transcript: PathBuf,
 }
 
 /// The account a session runs on; none is the user's own login.
@@ -91,6 +102,9 @@ pub struct RunsOn {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LeadCutover {
     pub account: Option<String>,
+    /// Exact pre-change path, before carry_transcript can point at another account's copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_transcript: Option<PathBuf>,
     /// The model to change to; none keeps the sous's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -122,6 +136,39 @@ impl LeadCutover {
             CutoverPhase::AwaitingSession | CutoverPhase::AwaitingMailbox
         )
     }
+}
+
+/// The sous is moving between Claude and Codex. Neither can open the other's conversation, so a new
+/// sous takes over from a written handoff, and the old one is kept until it has checked in.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LeadSwitch {
+    pub phase: SwitchPhase,
+    /// The sous that isn't in `State::agents`: the new one while the old one stops, then the old
+    /// one while the new one starts.
+    pub other: Box<Agent>,
+    /// The old sous was in a turn when it was stopped.
+    #[serde(default)]
+    pub interrupted: bool,
+    /// Codex didn't confirm that it stopped that turn.
+    #[serde(default)]
+    pub unstopped: bool,
+    /// The old sous's process, once it was told to stop.
+    #[serde(default)]
+    pub process: Option<crate::platform::Process>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchPhase {
+    Stopping,
+    Starting,
+}
+/// What the sous last ran with on the backend it isn't on now, for a switch back.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LeadProfile {
+    pub backend: crate::session::Backend,
+    pub account: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,6 +399,10 @@ pub struct State {
     /// The user's own login for this kitchen, saved with its sous.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_login: Option<crate::binding::OwnLogin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_switch: Option<LeadSwitch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_before: Option<LeadProfile>,
     pub agents: BTreeMap<String, Agent>,
     pub tickets: Vec<Ticket>,
     pub reports: Vec<Report>,
@@ -361,6 +412,21 @@ pub struct State {
     pub schedules: Vec<crate::schedule::Schedule>,
 }
 impl Agent {
+    /// The conversation its Claude is in now, a copy whose file isn't written yet included.
+    pub fn conversation(&self) -> &str {
+        let copy = self.copy.as_ref().map(|c| &c.session);
+        copy.or(self.session.as_ref()).unwrap_or(&self.execution)
+    }
+    /// Makes a copy its conversation once a move there is over and the copy's file exists. Says
+    /// whether it did.
+    pub fn keep_copy(&mut self) -> bool {
+        let moving = (self.cutover.as_ref()).is_some_and(|p| p.checking_replacement());
+        let Some(copy) = (self.copy).take_if(|c| !moving && c.transcript.is_file()) else {
+            return false;
+        };
+        (self.session, self.transcript) = (Some(copy.session), Some(copy.transcript));
+        true
+    }
     /// Whether it has a conversation that starting it afresh would lose. Claude names its transcript
     /// when it starts but writes the file at the first turn, so a missing file counts as lost if
     /// anything saved shows a turn, or that the agent isn't on its first start.

@@ -167,6 +167,13 @@ impl Ticket {
             self.status = "queued".into();
         }
     }
+    /// The attempt just prepared never went out, so the ticket keeps waiting.
+    pub fn not_sent(&mut self) {
+        if let Some(a) = self.attempts.last_mut() {
+            (a.outcome, a.execution, a.prepared_at) = (Outcome::Queued, None, None);
+        }
+        self.status = "queued".into();
+    }
     /// Whether the runtime didn't submit the attempt before the latest either.
     pub fn not_submitted_before(&self) -> bool {
         let mut sent = (self.attempts.iter().rev()).filter(|a| a.execution.is_some());
@@ -223,7 +230,7 @@ impl Ticket {
         self.uid.as_deref() == Some(id) || short(&self.id) == id || self.id == id
     }
     /// Whether someone withdrew it while it waited, and nobody asked for it since.
-    fn is_withdrawn(&self) -> bool {
+    pub fn is_withdrawn(&self) -> bool {
         self.status == "interrupted"
             && (self.attempts.last())
                 .is_some_and(|a| a.outcome == Outcome::Withdrawn && a.execution.is_none())

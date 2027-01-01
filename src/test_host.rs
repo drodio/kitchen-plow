@@ -35,6 +35,13 @@ impl Host for ProcessHost {
             .is_ok_and(|pid| crate::platform::owned_hook(parent, pid))
     }
     fn stop(&mut self, h: &str) -> Result<()> {
+        // As a real host does: the agent is told to go, and takes the time it needs.
+        if std::env::var_os("KITCHEN_TEST_SLOW_STOP").is_some() {
+            if let Ok(pid) = h.parse() {
+                crate::platform::stop(pid);
+            }
+            return Ok(());
+        }
         if let Some(mut c) = self.children.remove(h) {
             let _ = c.kill();
             c.wait()?;

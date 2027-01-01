@@ -1,5 +1,5 @@
 use crate::session::{Adapter, Backend, Events, Lifecycle, Taken};
-use crate::state::{Agent, BlockKind, Report, State, Ticket};
+use crate::state::{Agent, BlockKind, CutoverPhase, Report, State, Ticket};
 use crate::{
     binding::{self, Binding, Folder, Refusal, Who},
     platform,
@@ -21,6 +21,8 @@ pub struct Event<'a> {
     pub session: &'a str,
     pub owned: bool,
     pub transcript: Option<&'a str>,
+    /// Claude says its session is a copy of another one.
+    pub forked: bool,
     pub kind: Lifecycle<'a>,
 }
 /// The attempt a ticket's prompt says it is, from the one line where `deliver` writes that. The
@@ -109,6 +111,7 @@ pub fn decode<'a>(event: &'a Value, key: &'a str) -> Option<Event<'a>> {
         session,
         owned: event["owned"].as_bool().unwrap_or(false),
         transcript: p["transcript_path"].as_str(),
+        forked: p["source"] == "fork",
         kind,
     })
 }
@@ -126,18 +129,73 @@ pub fn signals<'a>(state: &State, event: &'a Value, key: &'a str) -> Events<'a> 
         return vec![];
     }
     let started = matches!(e.kind, Lifecycle::Started { .. });
-    let current = a.session.as_deref().unwrap_or(e.execution);
+    let current = a.conversation();
     if e.session != current && !(started && e.owned) {
         return vec![];
     }
+    // A fork is a copy of the conversation the agent is in: the one it was resumed on, if it has
+    // named no other yet. It is held as a copy until its file exists. A lead being moved that has
+    // named its conversation should make no other, so there it counts as a different one.
+    let named = (a.cutover.as_ref()).is_some_and(|p| p.phase == CutoverPhase::AwaitingMailbox);
+    if let (true, true, false, Some(transcript)) = (started, e.forked, named, e.transcript)
+        && e.session != current
+    {
+        let session = e.session;
+        let copied = Lifecycle::Copied {
+            session,
+            transcript,
+        };
+        return vec![(a.name.clone(), copied)];
+    }
     let mut facts = Vec::new();
+    let in_copy = a.copy.as_ref().is_some_and(|c| c.session == e.session);
     if let Some(path) = e.transcript.filter(|_| {
-        !a.cutover.as_ref().is_some_and(|p| p.checking_replacement()) || e.session == current
+        !in_copy
+            && (!a.cutover.as_ref().is_some_and(|p| p.checking_replacement())
+                || e.session == current)
     }) {
         facts.push((a.name.clone(), Lifecycle::Transcript(path)));
     }
     facts.push((a.name.clone(), e.kind));
     facts
+}
+
+/// A ticket as `agent` reads it: who it is from and how to answer it, then its text.
+pub fn envelope(agent: &Agent, t: &Ticket) -> String {
+    let sender = t.origin.as_ref().and_then(|p| crate::project::read(p).ok());
+    let selector = t
+        .origin
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|id| id.to_string_lossy());
+    let reply = match (&t.reply_to, &selector) {
+        _ if t.notice => format!("\n{NOTICE}"),
+        (Some(id), _) => {
+            format!("\n{ANSWER}{id}. This is not a new work ticket; do not answer it.")
+        }
+        (None, Some(p)) => format!(
+            "\n{REPLY}kitchen ticket sous --kitchen-id {} --reply-to {} \"your answer\"",
+            platform::quote(p),
+            t.id
+        ),
+        _ => String::new(),
+    };
+    // A ticket to the sous with no sending kitchen came from a shell or a script; the sous role
+    // says how to answer one.
+    let outside = agent.name == "sous" && t.origin.is_none();
+    let sender = match (&t.from, sender) {
+        (Some(from), _) => from.clone(),
+        (None, Some(p)) => format!("{}/sous", p.name),
+        (None, None) if outside => "outside".into(),
+        (None, None) => "sous".into(),
+    };
+    let short = crate::state::short(&t.id);
+    // kitchen-view (plugin-view/hooks/view.tsx) draws the row from this text's layout.
+    let again = t.sent_again_note();
+    format!(
+        "Kitchen ticket {short}\nFrom: {sender}{reply}\n{again}{}",
+        t.text
+    )
 }
 
 pub struct Claude;
@@ -162,41 +220,7 @@ impl Adapter for Claude {
         true
     }
     fn deliver(&mut self, home: &Path, agent: &Agent, t: &Ticket) -> Result<Option<String>> {
-        let sender = t.origin.as_ref().and_then(|p| crate::project::read(p).ok());
-        let selector = t
-            .origin
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|id| id.to_string_lossy());
-        let reply = match (&t.reply_to, &selector) {
-            _ if t.notice => format!("\n{NOTICE}"),
-            (Some(id), _) => {
-                format!("\n{ANSWER}{id}. This is not a new work ticket; do not answer it.")
-            }
-            (None, Some(p)) => format!(
-                "\n{REPLY}kitchen ticket sous --kitchen-id {} --reply-to {} \"your answer\"",
-                platform::quote(p),
-                t.id
-            ),
-            _ => String::new(),
-        };
-        // A ticket to the sous with no sending kitchen came from a shell or a script; the sous role
-        // says how to answer one.
-        let outside = agent.name == "sous" && t.origin.is_none();
-        let sender = match (&t.from, sender) {
-            (Some(from), _) => from.clone(),
-            (None, Some(p)) => format!("{}/sous", p.name),
-            (None, None) if outside => "outside".into(),
-            (None, None) => "sous".into(),
-        };
-        let short = crate::state::short(&t.id);
-        // kitchen-view (plugin-view/hooks/view.tsx) draws the row from this text's layout.
-        let again = t.sent_again_note();
-        let text = format!(
-            "Kitchen ticket {short}\nFrom: {sender}{reply}\n{again}{}",
-            t.text
-        );
-        post(home, agent, &t.delivery_key(), &text)?;
+        post(home, agent, &t.delivery_key(), &envelope(agent, t))?;
         Ok(None)
     }
     fn context(&self, home: &Path, agent: &Agent) -> Option<crate::context::Usage> {
@@ -525,8 +549,7 @@ pub fn launch(home: &Path, agent: &crate::state::Agent, resume: Option<&str>) ->
         env_home.as_deref(),
     )?);
     if role == "sous" {
-        let root = crate::project::kitchen_root(home).context("invalid kitchen home")?;
-        fs::write(home.join("plugin/roles/sous.md"), sous_instructions(root)?)?;
+        write_sous_role(home)?;
     }
     let file = crate::kitchen_json::read(home)?;
     let overlay = file.claude(name == "sous");
@@ -785,6 +808,10 @@ pub fn stop_key(mark: &str) -> String {
 }
 /// The block id of a cook held by one of Claude's dialogs; its delivery mod marks it in the mailbox.
 pub const DIALOG: &str = "dialog";
+/// The mark of the dialog that holds `agent`, if one is open.
+pub fn dialog_mark(home: &Path, agent: &Agent) -> Option<String> {
+    fs::read_to_string(mailbox(home, agent).join(DIALOG)).ok()
+}
 /// The key of the one report a dialog gets, from its mark.
 pub fn dialog_key(mark: &str) -> String {
     format!("{DIALOG}:{mark}")
@@ -898,6 +925,34 @@ pub fn withdrawn(home: &Path, agent: &Agent, key: &str) -> bool {
         .join(format!("{key}.withdrawn"))
         .exists()
         && !posted(home, agent, key)
+}
+
+/// Removes what the mod left of deliveries whose ticket or report is no longer in `state`: it lists
+/// the whole mailbox every second, so in a long session these would slow every later claim. One
+/// still in `state` keeps its files, since they are what stops it going out twice.
+pub fn clear_settled(home: &Path, agent: &Agent, state: &State) -> Result<()> {
+    let mailbox = mailbox(home, agent);
+    let part_of = |key: &str, id: &str| {
+        (key.strip_prefix(id)).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    };
+    for entry in fs::read_dir(&mailbox)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        let Some((key, end)) = name.rsplit_once('.') else {
+            continue;
+        };
+        let left = matches!(
+            end,
+            "claimed" | "accepted" | "not_submitted" | "unknown" | "refused" | "withdrawn"
+        );
+        let known = match key.strip_prefix("report-") {
+            Some(key) => state.reports.iter().any(|r| part_of(key, &r.id)),
+            None => state.tickets.iter().any(|t| part_of(key, &t.id)),
+        };
+        if left && !known && !mailbox.join(format!("{key}.json")).exists() {
+            fs::remove_file(mailbox.join(&name))?;
+        }
+    }
+    Ok(())
 }
 
 /// Removes the mailbox of an execution that has stopped or been replaced.
@@ -1210,6 +1265,13 @@ fn role_lines() -> Result<String> {
     ))
 }
 
+/// Writes the sous's instructions where every backend reads a role, and returns them.
+pub fn write_sous_role(home: &Path) -> Result<String> {
+    let root = crate::project::kitchen_root(home).context("invalid kitchen home")?;
+    let text = sous_instructions(root)?;
+    fs::write(crate::session::role_prompt_path(home, "sous"), &text)?;
+    Ok(text)
+}
 /// The sous's instructions, with the review guidance the global settings in `root` choose.
 fn sous_instructions(root: &Path) -> Result<String> {
     let review = match crate::settings::review(root)? {
@@ -1247,6 +1309,10 @@ fn own_folder(set: Option<PathBuf>) -> Folder {
     let path = (set.clone())
         .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".claude"));
     Folder { set, path }
+}
+/// The folder of the user's own Claude login, as this process's environment names it.
+pub fn own_login_folder() -> Folder {
+    own_folder(env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
 }
 pub fn own_config_dir() -> PathBuf {
     own_folder(env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from)).path
