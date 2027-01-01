@@ -43,6 +43,11 @@ fn refused_as(error: &anyhow::Error, message: &str) -> bool {
         })
 }
 
+/// How long the commands of the agents one request stops have to end.
+pub fn stop_by() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
 /// How long a turn of the sous's may stay unanswered before kitchen connects anew.
 fn unanswered() -> Duration {
     #[cfg(feature = "test-host")]
@@ -61,6 +66,8 @@ pub struct Client {
     sequence: u64,
     /// A turn of the sous's that timed out and is still unanswered. Codex may start it yet.
     owed: Option<(u64, Instant)>,
+    /// It left a request unanswered and has said nothing since.
+    silent: bool,
     events: VecDeque<Value>,
     /// The cooks hired with a tier shorthand whose threads are on the tier's newest model, as
     /// looked up when the thread started, resumed or last took a ticket on this connection.
@@ -122,6 +129,7 @@ impl Client {
             socket: platform::codex_socket(path)?,
             sequence: 0,
             owed: None,
+            silent: false,
             events: VecDeque::new(),
             current: HashSet::new(),
         };
@@ -146,6 +154,7 @@ impl Client {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 if Instant::now() >= deadline {
+                    self.silent = true;
                     bail!("Codex {method} timed out; outcome is unknown");
                 }
                 let Some(value) = self.receive()? else {
@@ -172,6 +181,7 @@ impl Client {
     fn receive(&mut self) -> Result<Option<Value>> {
         match self.socket.read() {
             Ok(Message::Text(text)) => {
+                self.silent = false;
                 let value: Value = serde_json::from_str(&text)?;
                 if self.owed.is_some_and(|(id, _)| value["id"] == id)
                     && value.get("method").is_none()
@@ -361,6 +371,7 @@ impl Client {
     }
     pub fn interrupt(&mut self, agent: &Agent) -> Result<()> {
         if let Some(turn) = &agent.prompt {
+            self.answers()?;
             self.request(
                 "turn/interrupt",
                 json!({"threadId":agent.session,"turnId":turn}),
@@ -368,11 +379,19 @@ impl Client {
         }
         Ok(())
     }
+    /// Refuses once Codex has left a request unanswered, so a stop of several agents waits for
+    /// that only once and is over before the command that asked for it gives up.
+    fn answers(&self) -> Result<()> {
+        if self.silent {
+            bail!("Codex isn't answering");
+        }
+        Ok(())
+    }
     /// Ends the commands `agent`'s turns left running, which an interrupted turn doesn't take with
-    /// it, and waits until Codex lists none.
-    fn end_commands(&mut self, agent: &Agent) -> Result<()> {
+    /// it, and waits until Codex lists none, or for `deadline`.
+    fn end_commands(&mut self, agent: &Agent, deadline: Instant) -> Result<()> {
+        self.answers()?;
         let thread = json!({"threadId":agent.session});
-        let deadline = Instant::now() + Duration::from_secs(5);
         let ended = self
             .request("thread/backgroundTerminals/clean", thread.clone())
             .and_then(|_| {
@@ -702,12 +721,14 @@ impl Runtime {
             ..Default::default()
         }
     }
-    pub fn interrupt(&mut self, agent: &Agent) -> Vec<String> {
+    /// Stops `agent`'s turn and the commands its turns left running, for which it waits until
+    /// `deadline`. Returns what it couldn't confirm.
+    pub fn interrupt(&mut self, agent: &Agent, deadline: Instant) -> Vec<String> {
         if agent.backend != session::Backend::Codex {
             return Vec::new();
         }
         match self.existing(agent) {
-            Ok(runtime) => runtime.interrupt(agent),
+            Ok(runtime) => runtime.interrupt(agent, deadline),
             Err(error) => vec![format!(
                 "{}: {error:#}; remote turn may still be running",
                 agent.name
@@ -985,12 +1006,10 @@ impl AccountRuntime {
             .as_mut()
             .context("Codex control socket unavailable; try again after reconnect")
     }
-    /// Stops `agent`'s turn and the commands its turns left running.
-    pub fn interrupt(&mut self, agent: &Agent) -> Vec<String> {
+    fn interrupt(&mut self, agent: &Agent, deadline: Instant) -> Vec<String> {
         let mut warnings = self.interrupt_turn(agent);
-        if let Some(client) = &mut self.client
-            && let Err(error) = client.end_commands(agent)
-        {
+        let ended = self.client().and_then(|c| c.end_commands(agent, deadline));
+        if let Err(error) = ended {
             warnings.push(format!(
                 "{}: could not confirm that the commands it ran have ended: {error:#}. One may still be running.",
                 agent.name

@@ -189,7 +189,7 @@ impl Supervisor {
             self.save()?;
             // A Codex turn goes on without its window. One that can't be reached doesn't hold the
             // switch up: this may be the way off a Codex that no longer answers.
-            let warnings = self.codex.interrupt(&old);
+            let warnings = self.codex.interrupt(&old, codex::stop_by());
             self.asked_to_end("sous", EndedBy::Restart);
             if !warnings.is_empty() {
                 eprintln!("moving the sous: {}", warnings.join("; "));

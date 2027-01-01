@@ -36,6 +36,7 @@ struct State {
     slow_to_end: usize,
     /// The threads Codex unloaded, as it does with one left idle.
     unloaded: Vec<String>,
+    unanswered: Vec<String>,
 }
 pub struct Server {
     state: Arc<Mutex<State>>,
@@ -95,6 +96,10 @@ impl Server {
     /// The threads where a command runs: one whose text has RUNS_COMMAND starts one.
     pub fn commands(&self) -> Vec<String> {
         self.state.lock().unwrap().commands.clone()
+    }
+    /// Leaves requests of these `methods` unanswered.
+    pub fn leave_unanswered(&self, methods: &[&str]) {
+        self.state.lock().unwrap().unanswered = methods.iter().map(|m| (*m).into()).collect();
     }
     pub fn unload(&self, thread: &str) {
         self.state.lock().unwrap().unloaded.push(thread.into());
@@ -250,6 +255,9 @@ fn serve(stream: UnixStream, state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, di
         if (state.reject_text.as_ref()).is_some_and(|t| text.contains(t.as_str())) {
             let error = json!({"code":-32602,"message":"Input exceeds the maximum length"});
             send(&mut ws, json!({"id":request["id"],"error":error}));
+            continue;
+        }
+        if state.unanswered.iter().any(|m| m == method) {
             continue;
         }
         if method == "turn/start" {

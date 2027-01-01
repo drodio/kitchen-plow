@@ -6769,8 +6769,26 @@ fn a_codex_command_that_may_still_run_is_told_of() {
         let released = k.call(&["release", "worker"]);
         assert_eq!(released["still_running"], true, "{released}");
         assert!(released["warnings"][0].as_str().unwrap().contains(&method));
+        let s = k.call(&["status", "--full"]);
+        let said = s["reports"][0]["text"].as_str().unwrap();
+        assert!(said.contains("may still be running"), "{said}");
         let suspended = k.call(&["suspend"]);
         assert!(suspended["warnings"][0].as_str().unwrap().contains(&method));
+    }
+}
+
+#[test]
+fn a_codex_that_does_not_answer_holds_a_stop_up_only_once() {
+    let (k, mock, _) = running_a_codex_command();
+    mock.leave_unanswered(&["turn/interrupt", "thread/backgroundTerminals/clean"]);
+    let released = k.call(&["release", "worker"]);
+    assert_eq!(released["still_running"], true, "{released}");
+    let warnings = k.call(&["suspend"])["warnings"].to_string();
+    for name in ["worker", "idle"] {
+        assert!(
+            warnings.contains(&format!("{name}: could not")),
+            "{warnings}"
+        );
     }
 }
 

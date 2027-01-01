@@ -971,10 +971,13 @@ impl Supervisor {
         if a.prompt != a.ticket_prompt {
             return Ok((true, Vec::new()));
         }
-        let warnings = self.codex.interrupt(a);
+        let warnings = self.codex.interrupt(a, codex::stop_by());
         self.state.cut_off(name, EndedBy::Release);
-        // Codex has told of the turn's end by now, which makes the ticket's one report.
-        self.drain_events()?;
+        // Codex has told of the turn's end by now, which makes the ticket's one report. Without
+        // that, the release's own report says what may still run.
+        if warnings.is_empty() {
+            self.drain_events()?;
+        }
         Ok((!warnings.is_empty(), warnings))
     }
     /// Reports the cook's open ticket as interrupted and lets its queue move. Its turn is kept
@@ -2547,9 +2550,10 @@ impl Supervisor {
                 let mut stop_failures = Vec::new();
                 // Agents whose shutdown close couldn't confirm; close keeps them for a retry.
                 let mut unconfirmed = std::collections::BTreeSet::new();
+                let stop_by = codex::stop_by();
                 for a in self.state.agents.values() {
                     if suspend {
-                        warnings.extend(self.codex.interrupt(a));
+                        warnings.extend(self.codex.interrupt(a, stop_by));
                         warnings.extend(self.hermes.interrupt(a));
                     } else {
                         let mut failures = self.codex.retire(a);
