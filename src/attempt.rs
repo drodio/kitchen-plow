@@ -32,7 +32,8 @@ pub struct Attempt {
     /// Whether the answer this agent sent to another kitchen arrived there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<Reply>,
-    /// What cut it off, if kitchen knows. The first cause stays; an answer or a failure clears it.
+    /// What cut it off, if kitchen knows. The first cause stays, except that a
+    /// proven refusal says so; an answer or a failure clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_by: Option<EndedBy>,
 }
@@ -120,7 +121,8 @@ impl Attempt {
         self.outcome = outcome;
         self.ended_by = match outcome {
             Outcome::Completed | Outcome::Failed => None,
-            Outcome::NotSubmitted | Outcome::Unknown => self.ended_by.or(Some(EndedBy::Delivery)),
+            Outcome::NotSubmitted => Some(EndedBy::Delivery),
+            Outcome::Unknown => self.ended_by.or(Some(EndedBy::Delivery)),
             _ => self.ended_by,
         };
     }

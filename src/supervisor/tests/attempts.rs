@@ -920,6 +920,12 @@ fn a_ticket_the_runtime_gave_an_error_for_says_delivery() {
     s.tick().unwrap();
     assert_eq!(standing(&s), Standing::Uncertain);
     assert_eq!(ended_by(&s), [Some(EndedBy::Delivery)]);
+    // Refused, which kitchen reads only once its agent has gone.
+    let (_home, mut s, mailbox) = taken(false);
+    fs::write(mailbox.join("t1.not_submitted"), "dropped").unwrap();
+    s.settle("eng", "agent process exited");
+    assert_eq!(outcomes(&s), [Outcome::NotSubmitted]);
+    assert_eq!(ended_by(&s), [Some(EndedBy::Delivery)]);
     // No agy server answers here, so the send fails.
     let (_home, mut s, _) = waiting();
     let a = s.state.agents.get_mut("eng").unwrap();
