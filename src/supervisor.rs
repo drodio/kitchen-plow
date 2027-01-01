@@ -532,11 +532,11 @@ impl Supervisor {
         }
     }
     fn interrupt(&mut self, name: &str, reason: &str, by: EndedBy) {
+        self.state.cut_off(name, by);
         // Taken back first where that is possible, so the record says it never ran.
         if let Some(a) = self.state.agents.get_mut(name) {
             requeue_unclaimed(&self.home, a, &mut self.state.tickets);
         }
-        self.state.cut_off(name, by);
         let ids: Vec<_> = self
             .state
             .tickets
@@ -558,6 +558,7 @@ impl Supervisor {
     /// there for the next execution. A claimed ticket whose turn was never seen to start may or
     /// may not have run, so it is reported for the operator to check rather than sent again.
     fn settle(&mut self, name: &str, reason: &str) {
+        self.state.cut_off(name, EndedBy::Restart);
         let a = self.state.agents.get_mut(name).unwrap();
         let mut reason = reason.to_owned();
         let posted = self.state.tickets.iter().find(|t| t.is_posted_to(a));

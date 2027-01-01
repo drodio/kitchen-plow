@@ -115,6 +115,7 @@ fn a_supervisor_killed_at_each_point_leaves_the_ticket_as_its_record_proves() {
     let s = killed(s, true);
     assert_eq!(standing(&s), Standing::Waiting);
     assert_eq!(outcomes(&s), [Outcome::Withdrawn]);
+    assert_eq!(ended_by(&s), [Some(EndedBy::Restart)]);
 
     // Taken, and killed before that was saved.
     let (_home, mut s, mailbox) = waiting();
@@ -900,12 +901,16 @@ fn a_ticket_someone_stopped_never_says_restart_even_after_one() {
         assert_eq!(ended_by(&s), [Some(EndedBy::ClockOut)], "{started}");
     }
     // Posted, and taken back before Claude claimed it.
-    let (_home, mut s, _) = waiting();
-    s.tick().unwrap();
-    s.command(&request(json!({"op":"release","name":"eng"})))
-        .unwrap();
-    assert_eq!(outcomes(&s), [Outcome::Withdrawn]);
-    assert_eq!(ended_by(&s), [Some(EndedBy::Release)]);
+    for (op, by) in [
+        ("release", EndedBy::Release),
+        ("clock-out", EndedBy::ClockOut),
+    ] {
+        let (_home, mut s, _) = waiting();
+        s.tick().unwrap();
+        s.command(&request(json!({"op":op,"name":"eng"}))).unwrap();
+        assert_eq!(outcomes(&s), [Outcome::Withdrawn]);
+        assert_eq!(ended_by(&s), [Some(by)]);
+    }
 }
 
 #[test]
