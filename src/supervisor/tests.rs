@@ -1872,6 +1872,27 @@ fn a_restart_whose_login_check_fails_leaves_the_agent_held_and_can_be_tried_agai
     platform::kill(pid);
 }
 #[test]
+fn a_held_sous_on_its_way_to_another_backend_is_not_restarted() {
+    let (_home, mut s, pid) = held_for_an_unseen_end();
+    let mut sous = s.state.agents["eng"].clone();
+    (sous.name, sous.role) = ("sous".into(), "sous".into());
+    let mut next = sous.clone();
+    next.backend = Backend::Codex;
+    s.state.agents.insert("sous".into(), sous);
+    s.state.lead_switch = Some(crate::state::LeadSwitch {
+        phase: crate::state::SwitchPhase::Stopping,
+        other: Box::new(next),
+        interrupted: false,
+        unstopped: false,
+        process: None,
+    });
+    let refused = s.command(&request(json!({"op":"restart","name":"sous"})));
+    platform::kill(pid);
+    let refused = format!("{:#}", refused.unwrap_err());
+    assert!(refused.contains("moving to another backend"), "{refused}");
+    assert!(s.state.agents["sous"].blocked.is_some(), "held as before");
+}
+#[test]
 fn a_restart_a_dying_supervisor_had_not_begun_leaves_the_agent_held() {
     let (_home, mut s, pid) = held_for_an_unseen_end();
     s.command(&request(json!({"op":"restart","name":"eng"})))

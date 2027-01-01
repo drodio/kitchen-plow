@@ -1169,6 +1169,9 @@ impl Supervisor {
     /// run: an answer that comes before the old session is replaced is reported.
     fn restart_held(&mut self, name: &str) -> Result<Value> {
         self.drain_events()?;
+        if name == "sous" && self.switching_lead() {
+            bail!("the sous is still moving to another backend; try again in a minute");
+        }
         let a = (self.state.agents.get(name)).with_context(|| self.unknown_agent(name))?;
         if a.restarting || self.asked(a) {
             bail!("{name} is already restarting");
