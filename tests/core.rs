@@ -6799,6 +6799,38 @@ fn a_codex_that_does_not_answer_does_not_keep_a_stop_from_answering() {
     }
 }
 #[test]
+fn a_codex_command_that_will_not_end_leaves_the_other_cooks_confirmed() {
+    let (k, mock, _) = running_a_codex_command();
+    k.call(&["hire", "zest", "--backend", "codex"]);
+    k.wait(|s| agent(s, "zest")["ready"] == true);
+    mock.slow_to_end(usize::MAX);
+    let suspended = k.call(&["suspend"]);
+    let warnings = suspended["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{suspended}");
+    let said = warnings[0].as_str().unwrap();
+    assert!(
+        said.starts_with("worker: ") && said.contains("still lists one"),
+        "{said}"
+    );
+}
+#[test]
+fn a_kitchen_closed_while_its_sous_moves_to_a_codex_that_went_silent_answers() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    k.open();
+    k.call(&["hire", "worker", "--backend", "codex"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+    mock.hold_check_ins(true);
+    k.call(&["lead-model", "--backend", "codex"]);
+    k.wait(|s| s["lead_switch"]["phase"] == "starting");
+    mock.leave_unanswered(&["turn/interrupt", "thread/archive"]);
+    let warnings = k.call(&["close"])["warnings"].to_string();
+    assert!(
+        warnings.contains("worker: thread/archive failed"),
+        "{warnings}"
+    );
+}
+#[test]
 fn an_idle_codex_sous_that_moves_is_not_said_to_have_a_turn_running() {
     let k = Kitchen::new();
     let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));

@@ -2541,7 +2541,8 @@ impl Supervisor {
                 self.runs.clear();
                 // Connects to Codex, which a move given up on may need.
                 self.drain_events()?;
-                self.abandon_lead_switch()?;
+                let stop_by = codex::stop_by();
+                self.abandon_lead_switch(stop_by)?;
                 self.drain_events()?;
                 // Saved before any agent stops, so a supervisor that dies partway doesn't leave a
                 // kitchen someone stopped looking like one that crashed.
@@ -2556,7 +2557,6 @@ impl Supervisor {
                 let mut stop_failures = Vec::new();
                 // Agents whose shutdown close couldn't confirm; close keeps them for a retry.
                 let mut unconfirmed = std::collections::BTreeSet::new();
-                let stop_by = codex::stop_by();
                 for a in self.state.agents.values() {
                     if suspend {
                         warnings.extend(self.codex.interrupt(a, stop_by));

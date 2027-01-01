@@ -382,9 +382,11 @@ impl Client {
         Ok(())
     }
     /// Ends the commands `agent`'s turns left running, which an interrupted turn doesn't take with
-    /// it, and waits until Codex lists none, or for `deadline`.
+    /// it, and waits a little for Codex to list none. One that won't end leaves the agents stopped
+    /// after this one time before `deadline`.
     fn end_commands(&mut self, agent: &Agent, deadline: Instant) -> Result<()> {
         let thread = json!({"threadId":agent.session});
+        let give_up = Instant::now() + Duration::from_secs(3);
         let ended = self
             .request_by("thread/backgroundTerminals/clean", thread.clone(), deadline)
             .and_then(|_| {
@@ -398,7 +400,7 @@ impl Client {
                     if left.context("Codex returned no commands")?.is_empty() {
                         return Ok(());
                     }
-                    if Instant::now() >= deadline {
+                    if Instant::now() >= give_up {
                         bail!("Codex still lists one it was asked to end");
                     }
                     std::thread::sleep(Duration::from_millis(50));
