@@ -961,6 +961,22 @@ impl Supervisor {
             "{name}'s Claude has a turn that was released or interrupted, and kitchen hasn't seen it end. Kitchen left it running because it couldn't restart it: {e:#}. Once that is fixed, run kitchen restart {name} again."
         )
     }
+    /// Stops the Codex turn `name` runs its ticket in, for a release. Says whether a turn, or a
+    /// command of it, may still run, and why. One someone else started is left alone.
+    fn stop_codex_ticket(&mut self, name: &str) -> Result<(bool, Vec<String>)> {
+        let codex = |a: &&Agent| a.backend == Backend::Codex && a.prompt.is_some();
+        let Some(a) = self.state.agents.get(name).filter(codex) else {
+            return Ok((false, Vec::new()));
+        };
+        if a.prompt != a.ticket_prompt {
+            return Ok((true, Vec::new()));
+        }
+        let warnings = self.codex.interrupt(a);
+        self.state.cut_off(name, EndedBy::Release);
+        // Codex has told of the turn's end by now, which makes the ticket's one report.
+        self.drain_events()?;
+        Ok((!warnings.is_empty(), warnings))
+    }
     /// Reports the cook's open ticket as interrupted and lets its queue move. Its turn is kept
     /// apart, so a reply that still arrives is reported on its own: for its ticket, or untracked.
     fn free(&mut self, name: &str, reason: &str, by: EndedBy) {
@@ -2120,6 +2136,7 @@ impl Supervisor {
                 if name == "sous" {
                     self.lead.mail = codex_mail::Mail::default();
                 }
+                let (codex_runs, warnings) = self.stop_codex_ticket(name)?;
                 let error = self.unknown_agent(name);
                 let a = self.state.agents.get(name);
                 // A stalled ticket goes back to the head of the queue; one just posted is given up.
@@ -2149,11 +2166,17 @@ impl Supervisor {
                 {
                     t.settle(Outcome::Withdrawn);
                 }
-                let still = "; Claude had already taken the ticket, so its turn may still run and its reply would come back as a late report for the ticket";
-                let reason = format!("released by the sous{}", if taken { still } else { "" });
+                let still = if taken {
+                    "; Claude had already taken the ticket, so its turn may still run and its reply would come back as a late report for the ticket"
+                } else if codex_runs {
+                    "; its Codex turn, or a command that ran in it, may still be running"
+                } else {
+                    ""
+                };
+                let reason = format!("released by the sous{still}");
                 self.free(name, &reason, EndedBy::Release);
                 self.save()?;
-                Ok(json!({"released":name,"still_running":taken}))
+                Ok(json!({"released":name,"still_running":taken || codex_runs,"warnings":warnings}))
             }
             Request::Resend { ticket } | Request::ResendAfter { ticket, .. } => {
                 let after = match request {

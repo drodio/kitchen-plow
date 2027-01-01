@@ -1377,6 +1377,19 @@ fn a_released_codex_turn_that_ends_while_disconnected_reports_once() {
     }
 }
 #[test]
+fn a_release_leaves_a_codex_turn_someone_typed_running_and_says_so() {
+    let (home, mut s) = active();
+    let path = home.path().join("codex.sock");
+    let mock = codex_mock::Server::start(&path);
+    s.codex = codex::Runtime::for_test(&path);
+    let a = s.state.agents.get_mut("eng").unwrap();
+    (a.backend, a.prompt) = (Backend::Codex, Some("typed".into()));
+    let released = s.command(&request(json!({"op":"release","name":"eng"})));
+    assert_eq!(released.unwrap()["still_running"], true);
+    assert!(s.state.reports[0].text.contains("may still be running"));
+    assert!(!(mock.requests().iter()).any(|r| r["method"] == "turn/interrupt"));
+}
+#[test]
 fn a_released_turn_reported_with_its_start_leaves_the_cook_idle() {
     let (_home, mut s) = active();
     s.command(&request(json!({"op":"release","name":"eng"})))

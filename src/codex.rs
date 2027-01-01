@@ -31,6 +31,18 @@ pub fn refused(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Refusal>().is_some()
 }
 
+/// Whether Codex refused an invalid request with a message that starts with `message`.
+fn refused_as(error: &anyhow::Error, message: &str) -> bool {
+    error
+        .downcast_ref::<Refusal>()
+        .is_some_and(|Refusal(_, error)| {
+            error["code"].as_i64() == Some(-32600)
+                && error["message"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with(message))
+        })
+}
+
 /// How long a turn of the sous's may stay unanswered before kitchen connects anew.
 fn unanswered() -> Duration {
     #[cfg(feature = "test-host")]
@@ -355,6 +367,32 @@ impl Client {
             )?;
         }
         Ok(())
+    }
+    /// Ends the commands `agent`'s turns left running, which an interrupted turn doesn't take with
+    /// it, and waits until Codex lists none.
+    fn end_commands(&mut self, agent: &Agent) -> Result<()> {
+        let thread = json!({"threadId":agent.session});
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ended = self
+            .request("thread/backgroundTerminals/clean", thread.clone())
+            .and_then(|_| {
+                loop {
+                    let left = self.request("thread/backgroundTerminals/list", thread.clone())?;
+                    let left = left["data"].as_array();
+                    if left.context("Codex returned no commands")?.is_empty() {
+                        return Ok(());
+                    }
+                    if Instant::now() >= deadline {
+                        bail!("Codex still lists one it was asked to end");
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+        match ended {
+            // Codex ended them when it unloaded the conversation.
+            Err(error) if refused_as(&error, "thread not found") => Ok(()),
+            ended => ended,
+        }
     }
 }
 /// Approval and sandbox fields for `thread/start` and `thread/resume`.
@@ -947,7 +985,20 @@ impl AccountRuntime {
             .as_mut()
             .context("Codex control socket unavailable; try again after reconnect")
     }
+    /// Stops `agent`'s turn and the commands its turns left running.
     pub fn interrupt(&mut self, agent: &Agent) -> Vec<String> {
+        let mut warnings = self.interrupt_turn(agent);
+        if let Some(client) = &mut self.client
+            && let Err(error) = client.end_commands(agent)
+        {
+            warnings.push(format!(
+                "{}: could not confirm that the commands it ran have ended: {error:#}. One may still be running.",
+                agent.name
+            ));
+        }
+        warnings
+    }
+    fn interrupt_turn(&mut self, agent: &Agent) -> Vec<String> {
         let mut warnings = Vec::new();
         if agent.backend == session::Backend::Codex
             && let Some(turn) = &agent.prompt
@@ -971,7 +1022,8 @@ impl AccountRuntime {
         self.client()?.start_turn(agent, &role, &dirs)
     }
     pub fn retire(&mut self, agent: &Agent) -> Vec<String> {
-        let mut warnings = self.interrupt(agent);
+        // Archiving ends its commands too.
+        let mut warnings = self.interrupt_turn(agent);
         if agent.backend == session::Backend::Codex
             && let Err(error) = self
                 .client()
@@ -979,15 +1031,7 @@ impl AccountRuntime {
         {
             // An earlier close archived the thread before it could record that, so no turn of it
             // can still run.
-            if error
-                .downcast_ref::<Refusal>()
-                .is_some_and(|Refusal(_, error)| {
-                    error["code"].as_i64() == Some(-32600)
-                        && error["message"]
-                            .as_str()
-                            .is_some_and(|m| m.starts_with("no rollout found for thread id"))
-                })
-            {
+            if refused_as(&error, "no rollout found for thread id") {
                 return Vec::new();
             }
             warnings.push(format!(
