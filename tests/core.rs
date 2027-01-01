@@ -506,7 +506,8 @@ fn hook_ignores_state_from_a_newer_kitchen() {
         (16, true),
         (17, true),
         (18, true),
-        (19, false),
+        (19, true),
+        (20, false),
         (0, false),
     ] {
         let home = k.home.path().join(format!("kitchens/v{version}"));
@@ -3404,7 +3405,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     assert_eq!(k.call(&["status"])["version"], 8);
     let state_path = k.instance().join("state.json");
     let state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(state["version"], 18);
+    assert_eq!(state["version"], 19);
     let send = |line: &str| {
         let mut stream =
             UnixStream::connect(runtime::socket_path(&k.instance(), "control.sock").unwrap())
@@ -3486,7 +3487,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     let saved = fs::read(&state_path).unwrap();
     close_keeping_record(&k);
     let mut state: Value = serde_json::from_slice(&saved).unwrap();
-    state["version"] = json!(19);
+    state["version"] = json!(20);
     state["supervisor"]["build"] = json!("9.1.0 (77)");
     let newer = serde_json::to_vec(&state).unwrap();
     fs::write(&state_path, &newer).unwrap();
@@ -3497,7 +3498,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
         for part in [
             "the kitchen was not opened or changed",
             "UNSUPPORTED: state file",
-            "uses kitchen format version 19",
+            "uses kitchen format version 20",
             "kitchen 9.1.0 (77)",
             "kitchen 0.1.0 (local)",
         ] {
@@ -6684,6 +6685,40 @@ fn codex_rehire_refuses_a_live_turn_after_ui_exit() {
             .any(|r| r["method"] == "thread/archive" && r["params"]["threadId"] == a["session"])
     );
     drop(k);
+}
+
+/// Codex tells of a turn kitchen interrupted just as of one someone did.
+#[test]
+fn a_codex_turn_says_who_cut_it_off() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    mock.end_on_interrupt();
+    k.open();
+    for name in ["basil", "sage"] {
+        k.call(&["hire", name, "--backend", "codex"]);
+        k.wait(|s| agent(s, name)["ready"] == true);
+    }
+    let send = |name, text| {
+        let id = k.call(&["ticket", name, text])["ticket"].clone();
+        id.as_str().unwrap().to_owned()
+    };
+    let ended_by = |s: &Value, id: &str| ticket(s, id)["attempts"][0]["ended_by"].clone();
+    let esc = send("basil", "PRESSED_ESC");
+    let s = k.wait(|s| ticket(s, &esc)["status"] == "interrupted");
+    assert_eq!(ended_by(&s, &esc), "interrupt");
+
+    let long = ["basil", "sage"].map(|name| send(name, "LONG sleep=5"));
+    k.wait(|s| long.iter().all(|id| ticket(s, id)["status"] == "delivered"));
+    k.call(&["clock-out", "basil"]);
+    let s = k.call(&["status", "--full"]);
+    assert_eq!(ended_by(&s, &long[0]), "clock_out");
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    let saved = fs::read(k.instance().join("state.json")).unwrap();
+    let saved: Value = serde_json::from_slice(&saved).unwrap();
+    let mut tickets = saved["tickets"].as_array().unwrap().iter();
+    let cut_off = tickets.find(|t| t["id"] == long[1]).unwrap();
+    assert_eq!(cut_off["attempts"][0]["ended_by"], "restart");
 }
 
 #[test]
@@ -10019,8 +10054,8 @@ fn ls_tells_a_crashed_kitchen_from_a_suspended_one() {
         version.trim(),
         format!("kitchen {}", supervisor["build"].as_str().unwrap())
     );
-    assert_eq!(supervisor["formats"], json!({"request": 8, "state": 18}));
-    assert_eq!(running["state_format"], 18);
+    assert_eq!(supervisor["formats"], json!({"request": 8, "state": 19}));
+    assert_eq!(running["state_format"], 19);
 
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     wait_for_exit(pid);
@@ -10113,7 +10148,7 @@ fn ls_lists_this_builds_formats_and_commands_even_without_a_kitchen() {
     let k = Kitchen::new();
     let listed = k.call(&["ls"]);
     assert_eq!(listed["kitchens"], json!([]));
-    assert_eq!(listed["formats"], json!({"request": 8, "state": 18}));
+    assert_eq!(listed["formats"], json!({"request": 8, "state": 19}));
     let operations = listed["operations"].as_array().unwrap();
     for name in [
         "open",
@@ -10391,7 +10426,7 @@ fn older_state_resumes_its_claude_accounts_and_codex_cooks(version: u64) {
     assert!(agent(&resumed, "coder")["account"].is_null());
     assert_eq!(resumed["lifecycle"], json!([]));
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved["version"], 18);
+    assert_eq!(saved["version"], 19);
 }
 
 #[test]
@@ -10444,7 +10479,7 @@ fn release_state_from_version_1_resumes_its_agents_as_auto() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 18);
+    assert_eq!(saved["version"], 19);
 }
 
 fn wait_for_exit(pid: i64) {
@@ -10599,7 +10634,7 @@ fn release_state_from_version_2_resumes_its_agents() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 18);
+    assert_eq!(saved["version"], 19);
 }
 
 #[test]
@@ -12319,6 +12354,7 @@ fn a_ticket_cut_off_by_a_crash_runs_again_only_when_asked_and_then_once() {
     k.call(&["open", "--resume", "--detach"]);
     let state = k.wait(|s| ticket(s, waiting.as_str().unwrap())["status"] == "completed");
     assert_eq!(ticket(&state, id)["standing"], "uncertain", "{state}");
+    assert_eq!(ticket(&state, id)["attempts"][0]["ended_by"], "restart");
     let runs = || prompts(&k).iter().filter(|p| p.contains("DEPLOY")).count();
     assert_eq!(runs(), 1);
 
@@ -12329,7 +12365,7 @@ fn a_ticket_cut_off_by_a_crash_runs_again_only_when_asked_and_then_once() {
     let saved = fs::read_to_string(&path).unwrap();
     fs::write(&path, saved.replace("sleep=60 DEPLOY", "DEPLOY")).unwrap();
     k.call(&["open", "--resume", "--detach"]);
-    let first = k.call(&["resend", id]);
+    let first = k.call(&["resend", id, "--after", "1"]);
     assert_eq!(
         (&first["ticket"], &first["attempt"]),
         (&json!(id), &json!(2))
@@ -12347,6 +12383,11 @@ fn a_ticket_cut_off_by_a_crash_runs_again_only_when_asked_and_then_once() {
             (json!(1), json!("interrupted")),
             (json!(2), json!("completed"))
         ]
+    );
+    let late = k.call(&["resend", id, "--after", "1"]);
+    assert_eq!(
+        (&late["status"], &late["attempt"]),
+        (&json!("completed"), &json!(2))
     );
     let again = k.command().args(["resend", id]).output().unwrap();
     assert!(!again.status.success());
@@ -12418,7 +12459,7 @@ fn state_from_version_12_sends_only_the_ticket_that_never_went_out() {
         [0, 0, 1]
     );
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved["version"], 18);
+    assert_eq!(saved["version"], 19);
 }
 
 /// What the agent's delivery mod was handed, over its whole life.

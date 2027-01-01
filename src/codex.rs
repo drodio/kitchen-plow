@@ -1,4 +1,5 @@
 use crate::{
+    attempt::EndedBy,
     platform,
     session::{self, Adapter, Events, Launch, Lifecycle},
     settings::Permissions,
@@ -592,6 +593,8 @@ pub fn finished(turn: &Value) -> Option<Lifecycle<'static>> {
         outcome: outcome.into(),
         silent: silent && outcome == "completed" && turn["error"].is_null(),
         text,
+        // A turn Codex itself died in reads the same as one someone stopped.
+        ended_by: None,
     })
 }
 
@@ -1219,9 +1222,15 @@ impl AccountRuntime {
                                 .context("Codex completion has no turn id")?,
                         )?;
                     }
-                    let Some(fact) = finished(&turn) else {
+                    let Some(mut fact) = finished(&turn) else {
                         continue;
                     };
+                    // Told as it happened, so Codex was there to be asked to stop.
+                    if let Lifecycle::TurnFinished { ended_by, .. } = &mut fact
+                        && turn["status"] == "interrupted"
+                    {
+                        *ended_by = Some(EndedBy::Interrupt);
+                    }
                     fact
                 }
                 "thread/tokenUsage/updated" => {

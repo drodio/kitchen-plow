@@ -1,5 +1,5 @@
 use super::*;
-use crate::attempt::{Outcome, Reply, Standing};
+use crate::attempt::{EndedBy, Outcome, Reply, Standing};
 
 const EXECUTION: &str = "main-session";
 
@@ -66,6 +66,11 @@ fn outcomes(s: &Supervisor) -> Vec<Outcome> {
         .map(|a| a.outcome)
         .collect()
 }
+fn ended_by(s: &Supervisor) -> Vec<Option<EndedBy>> {
+    (s.state.tickets[0].attempts.iter())
+        .map(|a| a.ended_by)
+        .collect()
+}
 fn answers(s: &Supervisor) -> Vec<(Option<u32>, &str)> {
     (s.state.reports.iter().filter(|r| r.outcome == "completed"))
         .map(|r| (r.attempt, r.text.as_str()))
@@ -110,6 +115,7 @@ fn a_supervisor_killed_at_each_point_leaves_the_ticket_as_its_record_proves() {
     let s = killed(s, true);
     assert_eq!(standing(&s), Standing::Waiting);
     assert_eq!(outcomes(&s), [Outcome::Withdrawn]);
+    assert_eq!(ended_by(&s), [Some(EndedBy::Restart)]);
 
     // Taken, and killed before that was saved.
     let (_home, mut s, mailbox) = waiting();
@@ -190,6 +196,7 @@ fn an_agy_answer_after_a_send_that_failed_is_kept_with_its_ticket() {
             outcome: "completed".into(),
             text: "done".into(),
             silent: false,
+            ended_by: None,
         },
     );
     assert_eq!(standing(&s), Standing::Finished);
@@ -646,7 +653,7 @@ fn a_released_turn_ends_with_its_session() {
         let a = s.state.agents.get_mut("eng").unwrap();
         (a.backend, a.session) = (backend, Some("c1".into()));
         (a.active, a.prompt) = (Some("t1".into()), Some("p2".into()));
-        s.free("eng", "released by the sous");
+        s.free("eng", "released by the sous", EndedBy::Release);
         let refused = resend(&mut s).unwrap_err().to_string();
         assert!(refused.contains("may still be running"), "{refused}");
         (home, s)
@@ -697,7 +704,7 @@ fn a_ticket_ended_while_its_resend_waits_is_told_again() {
     assert_eq!(s.state.reports.len(), 1);
     s.state.agents.get_mut("eng").unwrap().paused = Some("not yet".into());
     resend(&mut s).unwrap();
-    s.interrupt("eng", "cook clocked out");
+    s.interrupt("eng", "cook clocked out", EndedBy::ClockOut);
     assert_eq!(s.state.tickets[0].status, "interrupted");
     assert_eq!(standing(&s), Standing::Uncertain);
     assert_eq!(s.state.reports.len(), 2);
@@ -815,4 +822,259 @@ fn a_withdrawn_ticket_from_before_identities_is_known_never_to_have_run() {
     s.state.tickets[0].uid = None;
     withdraw(&mut s).unwrap();
     assert_eq!(standing(&s), Standing::Failed);
+}
+
+/// t1 with its cook: its turn started, or only claimed if not `started`.
+fn taken(started: bool) -> (TestHome, Supervisor, PathBuf) {
+    let (home, mut s, mailbox) = waiting();
+    s.tick().unwrap();
+    if started {
+        take(&mut s, &mailbox, "t1", "p2");
+        s.tick().unwrap();
+    } else {
+        fs::rename(mailbox.join("t1.json"), mailbox.join("t1.claimed")).unwrap();
+    }
+    (home, s, mailbox)
+}
+/// Leaves the hook `event` for turn p2 to be read by the next supervisor.
+fn unread(s: &Supervisor, event: &str) {
+    fs::write(s.home.join("events/1.json"), json!({"execution":EXECUTION,"payload":{"session_id":EXECUTION,"hook_event_name":event,"prompt_id":"p2","last_assistant_message":"done"}}).to_string()).unwrap();
+}
+
+#[test]
+fn a_ticket_cut_off_with_its_supervisor_or_agent_says_restart() {
+    for started in [true, false] {
+        let (_home, s, _) = taken(started);
+        let s = killed(s, true);
+        assert_eq!(standing(&s), Standing::Uncertain);
+        assert_eq!(ended_by(&s), [Some(EndedBy::Restart)], "{started}");
+        let shown = serde_json::to_value(&load(&s.home).unwrap().tickets[0]).unwrap();
+        assert_eq!(shown["attempts"][0]["ended_by"], "restart");
+    }
+    // Claude gave an error for it as it went, read while the agent is being settled or before.
+    for read_first in [true, false] {
+        let (_home, mut s, mailbox) = taken(false);
+        fs::write(mailbox.join("t1.unknown"), "Error: socket closed").unwrap();
+        if read_first {
+            s = killed(s, true);
+        } else {
+            s.settle(
+                "eng",
+                "agent restarted; the interrupted turn was not resent",
+            );
+        }
+        let said = &s.state.reports[0].text;
+        assert!(said.contains("Claude gave an error"), "{said}");
+        assert_eq!(ended_by(&s), [Some(EndedBy::Restart)], "{read_first}");
+    }
+    // Saved, and killed before anything was posted.
+    let (_home, mut s, _) = waiting();
+    s.state.tickets[0].prepare(EXECUTION, 1);
+    s.state.tickets[0].status = "delivering".into();
+    s.state.agents.get_mut("eng").unwrap().active = Some("t1".into());
+    s.save().unwrap();
+    assert_eq!(ended_by(&killed(s, false)), [Some(EndedBy::Restart)]);
+}
+
+#[test]
+fn a_ticket_someone_stopped_never_says_restart_even_after_one() {
+    // Esc, heard at once or only by the next supervisor.
+    let (_home, mut s, _) = taken(true);
+    hook(&mut s, "Interrupt", "p2", "");
+    assert_eq!(ended_by(&s), [Some(EndedBy::Interrupt)]);
+    s.save().unwrap();
+    assert_eq!(ended_by(&killed(s, true)), [Some(EndedBy::Interrupt)]);
+    let (_home, s, _) = taken(true);
+    unread(&s, "Interrupt");
+    assert_eq!(ended_by(&killed(s, true)), [Some(EndedBy::Interrupt)]);
+
+    for started in [true, false] {
+        let (_home, mut s, _) = taken(started);
+        s.command(&request(json!({"op":"release","name":"eng"})))
+            .unwrap();
+        assert_eq!(ended_by(&s), [Some(EndedBy::Release)], "{started}");
+        assert_eq!(ended_by(&killed(s, true)), [Some(EndedBy::Release)]);
+
+        let (_home, mut s, _) = taken(started);
+        s.command(&request(json!({"op":"clock-out","name":"eng"})))
+            .unwrap();
+        assert_eq!(ended_by(&s), [Some(EndedBy::ClockOut)], "{started}");
+    }
+    // Posted, and taken back before Claude claimed it.
+    for (op, by) in [
+        ("release", EndedBy::Release),
+        ("clock-out", EndedBy::ClockOut),
+    ] {
+        let (_home, mut s, _) = waiting();
+        s.tick().unwrap();
+        s.command(&request(json!({"op":op,"name":"eng"}))).unwrap();
+        assert_eq!(outcomes(&s), [Outcome::Withdrawn]);
+        assert_eq!(ended_by(&s), [Some(by)]);
+    }
+}
+
+#[test]
+fn a_ticket_the_runtime_gave_an_error_for_says_delivery() {
+    let (_home, mut s, mailbox) = taken(false);
+    fs::write(mailbox.join("t1.unknown"), "Error: socket closed").unwrap();
+    s.tick().unwrap();
+    assert_eq!(standing(&s), Standing::Uncertain);
+    assert_eq!(ended_by(&s), [Some(EndedBy::Delivery)]);
+    // Refused, which kitchen reads only once its agent has gone.
+    let (_home, mut s, mailbox) = taken(false);
+    fs::write(mailbox.join("t1.not_submitted"), "dropped").unwrap();
+    s.settle("eng", "agent process exited");
+    assert_eq!(outcomes(&s), [Outcome::NotSubmitted]);
+    assert_eq!(ended_by(&s), [Some(EndedBy::Delivery)]);
+    // No agy server answers here, so the send fails.
+    let (_home, mut s, _) = waiting();
+    let a = s.state.agents.get_mut("eng").unwrap();
+    (a.backend, a.session) = (Backend::Agy, Some("conversation".into()));
+    s.tick().unwrap();
+    assert_eq!(ended_by(&s), [Some(EndedBy::Delivery)]);
+}
+
+#[test]
+fn a_turn_kitchen_stopped_itself_does_not_say_someone_did() {
+    // A backend tells of such an end as it does of an Esc, and that is read before the agent goes.
+    let (_home, mut s, _) = taken(true);
+    s.state.cut_off("eng", EndedBy::ClockOut);
+    hook(&mut s, "Interrupt", "p2", "");
+    assert_eq!(ended_by(&s), [Some(EndedBy::ClockOut)]);
+    // Codex can't tell later why a turn was cut off, so nothing is claimed.
+    let (_home, mut s, _) = taken(true);
+    let found = crate::codex::finished(&json!({"id":"p2","status":"interrupted","items":[]}));
+    s.event("eng", found.unwrap());
+    assert_eq!(standing(&s), Standing::Uncertain);
+    assert_eq!(ended_by(&s), [None]);
+}
+
+#[test]
+fn a_ticket_that_was_answered_or_failed_was_not_cut_off() {
+    let (_home, s, _) = taken(true);
+    unread(&s, "Stop");
+    let s = killed(s, true);
+    assert_eq!(standing(&s), Standing::Finished);
+    assert_eq!(ended_by(&s), [None]);
+    // Released, and answered after all.
+    let (_home, mut s, _) = taken(true);
+    s.command(&request(json!({"op":"release","name":"eng"})))
+        .unwrap();
+    hook(&mut s, "Stop", "p2", "late");
+    assert_eq!(answers(&s), [(Some(1), "late")]);
+    assert_eq!(ended_by(&s), [None]);
+}
+
+#[test]
+fn a_ticket_from_before_causes_were_saved_has_none() {
+    let (_home, mut s, _) = taken(true);
+    hook(&mut s, "Interrupt", "p2", "");
+    let mut old = crate::protocol::stamp_state(&s.state).unwrap();
+    old["version"] = json!(18);
+    let attempt = old["tickets"][0]["attempts"][0].as_object_mut().unwrap();
+    attempt.remove("ended_by").unwrap();
+    s.state = crate::protocol::read_state(old, "state file").unwrap();
+    s.save().unwrap();
+    let s = killed(s, true);
+    assert_eq!(standing(&s), Standing::Uncertain);
+    assert_eq!(ended_by(&s), [None]);
+}
+
+#[test]
+fn a_press_that_names_the_attempt_it_saw_adds_only_one() {
+    let (_home, s, mailbox) = taken(true);
+    let mut s = killed(s, true);
+    let after = |s: &mut Supervisor, n: u32| {
+        let asked = json!({"op":"resend-after","ticket":"t1","after":n});
+        s.command(&request(asked)).unwrap()
+    };
+    let queued = json!({"ticket":"t1","cook":"eng","status":"queued","attempt":2});
+    assert_eq!(after(&mut s, 1), queued);
+    assert_eq!(after(&mut s, 1), queued);
+
+    // The second runs, and is cut off too, before the same press comes again.
+    s.host = Box::new(CountingHost(Default::default(), true));
+    fs::create_dir_all(&mailbox).unwrap();
+    fs::write(mailbox.join("ready"), "").unwrap();
+    s.state.agents.get_mut("eng").unwrap().ready = true;
+    s.tick().unwrap();
+    assert_eq!(after(&mut s, 1)["status"], "delivering");
+    take(&mut s, &mailbox, "t1-2", "p3");
+    s.tick().unwrap();
+    let mut s = killed(s, true);
+    assert_eq!(
+        after(&mut s, 1),
+        json!({"ticket":"t1","cook":"eng","status":"interrupted","attempt":2})
+    );
+    assert_eq!(standing(&s), Standing::Uncertain);
+    assert_eq!(ended_by(&s), [Some(EndedBy::Restart); 2]);
+    // One that saw the second adds a third.
+    assert_eq!(after(&mut s, 2)["attempt"], 3);
+}
+
+#[test]
+fn a_turn_that_could_not_be_stopped_is_still_open_to_another_cause() {
+    struct WontStop;
+    impl Host for WontStop {
+        fn start(&mut self, _: &crate::session::Launch) -> Result<String> {
+            unreachable!()
+        }
+        fn alive(&mut self, _: &str) -> bool {
+            true
+        }
+        fn stop(&mut self, _: &str) -> Result<()> {
+            bail!("would not stop")
+        }
+        fn view(&self, _: &str) -> String {
+            String::new()
+        }
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    for backend in [Backend::Claude, Backend::Agy] {
+        let (_home, mut s, _) = taken(true);
+        s.host = Box::new(WontStop);
+        s.state.agents.get_mut("eng").unwrap().backend = backend;
+        let refused = s.command(&request(json!({"op":"clock-out","name":"eng"})));
+        assert!(refused.unwrap_err().to_string().contains("would not stop"));
+        assert_eq!(standing(&s), Standing::Running);
+        hook(&mut s, "Interrupt", "p2", "");
+        assert_eq!(ended_by(&s), [Some(EndedBy::Interrupt)], "{backend:?}");
+    }
+    // A suspend says so of an agent it stopped, and only of that.
+    for (host, by) in [
+        (Box::new(WontStop) as Box<dyn Host>, None),
+        (
+            Box::new(CountingHost(Default::default(), true)),
+            Some(EndedBy::Restart),
+        ),
+    ] {
+        let (_home, mut s, _) = taken(true);
+        s.host = host;
+        s.state.agents.get_mut("eng").unwrap().backend = Backend::Agy;
+        s.command(&request(json!({"op":"suspend"}))).unwrap();
+        s.state = load(&s.home).unwrap();
+        assert_eq!(ended_by(&s), [by]);
+    }
+    // A sous that stays where it is because it could not be stopped for its move.
+    let (_home, mut s, _) = taken(true);
+    s.host = Box::new(WontStop);
+    let mut sous = s.state.agents.remove("eng").unwrap();
+    (sous.name, sous.role) = ("sous".into(), "sous".into());
+    s.state.tickets[0].cook = "sous".into();
+    let mut other = sous.clone();
+    other.backend = Backend::Codex;
+    s.state.agents.insert("sous".into(), sous);
+    s.state.lead_switch = Some(crate::state::LeadSwitch {
+        phase: crate::state::SwitchPhase::Stopping,
+        other: Box::new(other),
+        interrupted: false,
+        unstopped: false,
+        process: None,
+    });
+    s.step_lead_switch().unwrap();
+    assert!(s.state.lead_switch.is_none(), "kept");
+    hook(&mut s, "Interrupt", "p2", "");
+    assert_eq!(ended_by(&s), [Some(EndedBy::Interrupt)]);
 }

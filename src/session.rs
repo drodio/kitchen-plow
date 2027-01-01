@@ -1,3 +1,4 @@
+use crate::attempt::EndedBy;
 use crate::state::{Agent, Ticket};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -396,6 +397,8 @@ pub enum Lifecycle<'a> {
         outcome: String,
         text: String,
         silent: bool,
+        /// What cut it off, if the backend knows.
+        ended_by: Option<EndedBy>,
     },
     RecoveryFailed {
         text: String,

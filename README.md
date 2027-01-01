@@ -233,7 +233,17 @@ cook took the ticket, it doesn't send it again by itself. In `kitchen status --f
 - `uncertain`: it may have run in full, in part or not at all. Look at the cook's conversation, then leave it or run
   `kitchen resend TICKET`. Kitchen keeps it for a week.
 
-`attempts` lists each try, and a report's `attempt` says which one it answers. If the first try answers late, before the
+`attempts` lists each try. For one that was cut off, `ended_by` says by what, when Kitchen knows:
+
+- `restart`: its cook or Kitchen itself stopped or was restarted, in a crash or with `kitchen suspend`.
+- `release`, `clock_out`: you released the cook, or it was clocked out or replaced.
+- `interrupt`: someone stopped the turn in the cook's window.
+- `delivery`: the cook's backend refused the ticket, gave an error for it or didn't confirm it.
+
+`kitchen resend TICKET --after N` sends the ticket only if N is still its latest try. Otherwise it changes nothing and
+answers with the latest, so a script can ask twice and get one more try.
+
+A report's `attempt` says which try it answers. If the first try answers late, before the
 second is taken, the second is dropped. If both answer, you get both reports, and the later one says the work may have been
 done twice.
 

@@ -47,7 +47,9 @@ pub const VERSION: u64 = 8;
 /// would drop it on save and leave a failed account change without a rollback path.
 /// Version 18 permits a Codex sous and saves its move from or to Claude; a version 17 binary would
 /// check the sous's Codex login as a Claude one, and hand it no reports.
-pub const STATE_VERSION: u64 = 18;
+/// Version 19 saves what cut each attempt off; a version 18 binary would drop it on save, and work a
+/// crash cut off could no longer be told from work someone stopped.
+pub const STATE_VERSION: u64 = 19;
 /// The newest request and state formats a build reads, which are also the ones it writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Formats {
@@ -201,6 +203,12 @@ pub enum Request {
     /// it refuses it as an unknown op.
     Resend {
         ticket: String,
+    },
+    /// `Resend`, unless an attempt later than number `after` exists. It is an op of its own because a
+    /// supervisor that predates it would ignore a new field of `Resend` and send the ticket again.
+    ResendAfter {
+        ticket: String,
+        after: u32,
     },
     /// End a ticket that still waits in the queue, so it never goes out. A supervisor that predates
     /// it refuses it as an unknown op.
@@ -571,6 +579,10 @@ mod tests {
             Request::Withdraw {
                 ticket: "t1".into(),
             },
+            Request::ResendAfter {
+                ticket: "t1".into(),
+                after: 1,
+            },
             Request::Restart { name: "eng".into() },
             Request::Open {
                 resume: true,
@@ -838,6 +850,16 @@ mod tests {
         let saved = stamp_state(&read_state(input, "state file").unwrap()).unwrap();
         assert_eq!(saved["lead_before"]["account"], "work");
         assert!(read_up_to::<crate::state::State>(saved, "state file", 17).is_err());
+    }
+
+    #[test]
+    fn a_build_from_before_causes_refuses_the_state() {
+        let mut input: Value = serde_json::from_str(&fixture("state.json")).unwrap();
+        input["tickets"][0]["attempts"] =
+            json!([{"number":1,"outcome":"interrupted","ended_by":"restart"}]);
+        let saved = stamp_state(&read_state(input, "state file").unwrap()).unwrap();
+        assert_eq!(saved["tickets"][0]["attempts"][0]["ended_by"], "restart");
+        assert!(read_up_to::<crate::state::State>(saved, "state file", 18).is_err());
     }
 
     #[test]

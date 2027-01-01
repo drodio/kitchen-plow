@@ -1,5 +1,5 @@
 use crate::{
-    attempt::{Outcome, Standing},
+    attempt::{EndedBy, Outcome, Standing},
     session::Handle,
 };
 use serde::{Deserialize, Serialize};
@@ -618,6 +618,13 @@ impl State {
         t.status = outcome.into();
         t.finished_at = Some(crate::pause::now());
         self.push_report(ticket, attempt, text, outcome);
+    }
+    /// Reports the ticket interrupted, and why.
+    pub fn report_cut_off(&mut self, ticket: &str, text: String, by: EndedBy) {
+        if let Some(t) = self.tickets.iter_mut().find(|t| t.id == ticket) {
+            t.cut_off(by);
+        }
+        self.report(ticket, text, "interrupted");
     }
     /// Files `attempt`'s report, saying so when another attempt had finished too.
     pub fn push_report(
