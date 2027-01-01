@@ -3000,6 +3000,17 @@ fn a_cook_that_exits_while_its_queue_is_held_is_reported_once() {
         assert!(!saved.exists(), "{hold}");
     }
 }
+/// A process that has exited. It is ended only once its start time is read, which an exited one no longer has.
+fn ended_process() -> platform::Process {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let process = platform::Process::capture(child.id()).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    process
+}
 /// A Mac's restart ends every cook at once, and the sous took each report minutes after `kitchen
 /// open --resume` had brought that cook back, so each looked like a new failure to check.
 #[test]
@@ -3018,10 +3029,7 @@ fn an_exit_a_resume_has_fixed_is_not_told_to_the_sous() {
         let sous_box = s.home.join("agents/sous-session/mailbox");
         fs::create_dir_all(&sous_box).unwrap();
         fs::write(sous_box.join("ready"), "").unwrap();
-        let mut gone = std::process::Command::new("true").spawn().unwrap();
-        let process = platform::Process::capture(gone.id()).unwrap();
-        gone.wait().unwrap();
-        s.state.agents.get_mut("eng").unwrap().handle = Handle::Terminal(process);
+        s.state.agents.get_mut("eng").unwrap().handle = Handle::Terminal(ended_process());
         s.last_liveness = None;
         s.tick().unwrap();
         assert_eq!(reports_saying(&s, "Claude exited"), 1, "{case}");
@@ -3064,9 +3072,7 @@ fn an_exit_a_resume_has_fixed_is_not_told_to_the_sous() {
         }
         // Its next exit is news again.
         let a = s.state.agents.get_mut("eng").unwrap();
-        let mut gone = std::process::Command::new("true").spawn().unwrap();
-        a.handle = Handle::Terminal(platform::Process::capture(gone.id()).unwrap());
-        gone.wait().unwrap();
+        a.handle = Handle::Terminal(ended_process());
         s.last_liveness = None;
         s.tick().unwrap();
         assert_eq!(s.state.reports.len(), 2, "{case}");

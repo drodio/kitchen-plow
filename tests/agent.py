@@ -81,7 +81,8 @@ if sys.argv[1:2] == ['resume']:
 (root / 'launch-args.json').write_text(json.dumps(sys.argv[1:]))
 launch_env = {k:os.environ.get(k) for k in ['CLAUDE_CODE_CHILD_SESSION','CLAUDE_CODE_PARENT_SESSION_ID','CLAUDE_CODE_MAX_OUTPUT_TOKENS','PROFILE_SENTINEL','CLAUDE_CODE_OAUTH_TOKEN','CLAUDE_CODE_OAUTH_REFRESH_TOKEN','CLAUDE_CODE_USE_BEDROCK','CLAUDE_CONFIG_DIR','ANTHROPIC_API_KEY','ANTHROPIC_BASE_URL','AWS_ACCESS_KEY_ID','CODEX_HOME','OPENAI_API_KEY','CODEX_API_KEY','KITCHEN_DEFAULT_CODEX_HOME']}
 launch_env['rex'] = sorted(k for k in os.environ if k.startswith(('REX_', 'OSC7577_', 'TERM_PROGRAM')))
-(root / 'launch-env.json').write_text(json.dumps(launch_env))
+(root / 'launch-env.new').write_text(json.dumps(launch_env))
+(root / 'launch-env.new').rename(root / 'launch-env.json')
 if sys.argv[1:2] == ['resume']:
     # A test can hold the window's check-in until it removes this file.
     while (fixture / 'slow-window').exists():
