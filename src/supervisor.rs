@@ -965,12 +965,15 @@ impl Supervisor {
     }
     /// Stops the Codex turn `name` runs its ticket in, or ran it in when it was released before, and
     /// the commands its turns left running, for a release. Says whether a turn or a command may
-    /// still run, and why. A turn someone else started is left alone, and so is a sous without one.
+    /// still run, and why. A turn someone else started is left alone, and so is the sous.
     fn stop_codex_ticket(&mut self, name: &str) -> Result<(bool, Vec<String>)> {
         let codex = |a: &&Agent| a.backend == Backend::Codex;
         let Some(a) = self.state.agents.get(name).filter(codex) else {
             return Ok((false, Vec::new()));
         };
+        if name == "sous" {
+            return Ok((a.prompt.is_some() || a.released.is_some(), Vec::new()));
+        }
         let mut a = a.clone();
         let ours = if a.prompt.is_some() {
             a.prompt == a.ticket_prompt
@@ -982,9 +985,6 @@ impl Supervisor {
         };
         if !ours {
             return Ok((true, Vec::new()));
-        }
-        if a.prompt.is_none() && name == "sous" {
-            return Ok((false, Vec::new()));
         }
         let warnings = self.codex.interrupt(&a, codex::stop_by());
         let (ticket, told) = (a.active.clone(), self.state.reports.len());

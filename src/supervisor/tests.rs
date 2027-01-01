@@ -1389,12 +1389,19 @@ fn a_release_leaves_a_codex_turn_someone_typed_running_and_says_so() {
         assert_eq!(released.unwrap()["still_running"], true);
     }
     assert!(s.state.reports[0].text.contains("may still be running"));
-    // The sous runs no ticket, so a command it left is its own.
+    // Nothing of the sous's is stopped, not even a turn that a ticket to it started.
     let mut sous = s.state.agents["eng"].clone();
-    (sous.name, sous.released) = ("sous".into(), None);
+    (sous.name, sous.active, sous.released) = ("sous".into(), None, None);
     s.state.agents.insert("sous".into(), sous);
     let released = s.command(&request(json!({"op":"release","name":"sous"})));
     assert_eq!(released.unwrap()["still_running"], false);
+    s.state.agents.get_mut("sous").unwrap().prompt = Some("t1-turn".into());
+    s.state.tickets[0].prepare("sous", 1);
+    s.state.tickets[0].accepted(Some("t1-turn".into()));
+    for _ in 0..2 {
+        let released = s.command(&request(json!({"op":"release","name":"sous"})));
+        assert_eq!(released.unwrap()["still_running"], true);
+    }
     let asked = ["turn/interrupt", "thread/backgroundTerminals/clean"];
     assert!(!(mock.requests().iter()).any(|r| asked.iter().any(|m| r["method"] == *m)));
 }
