@@ -1,4 +1,5 @@
 use crate::{
+    attempt::EndedBy,
     platform,
     session::{self, Adapter, Events, Launch, Lifecycle},
     settings::Permissions,
@@ -7,10 +8,10 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     env,
     io::ErrorKind,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
 };
@@ -25,24 +26,47 @@ impl std::fmt::Display for Refusal {
     }
 }
 impl std::error::Error for Refusal {}
+/// Whether Codex turned a request down, or was never asked, so what was wanted did not start.
+pub fn refused(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Refusal>().is_some()
+}
+
+/// How long a turn of the sous's may stay unanswered before kitchen connects anew.
+fn unanswered() -> Duration {
+    #[cfg(feature = "test-host")]
+    if let Some(wait) = std::env::var("KITCHEN_TEST_CODEX_UNANSWERED_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        return Duration::from_millis(wait);
+    }
+    Duration::from_secs(60)
+}
 
 pub struct Client {
+    home: PathBuf,
     socket: platform::CodexSocket,
     sequence: u64,
+    /// A turn of the sous's that timed out and is still unanswered. Codex may start it yet.
+    owed: Option<(u64, Instant)>,
     events: VecDeque<Value>,
     /// The cooks hired with a tier shorthand whose threads are on the tier's newest model, as
     /// looked up when the thread started, resumed or last took a ticket on this connection.
     current: HashSet<String>,
 }
 impl Client {
-    pub fn connect() -> Result<Self> {
-        let path = codex_home()?.join("app-server-control/app-server-control.sock");
+    pub fn connect(home: &Path, named: bool) -> Result<Self> {
+        let path = home.join("app-server-control/app-server-control.sock");
         #[cfg(feature = "test-host")]
-        let path = env::var_os("KITCHEN_TEST_CODEX_SOCKET")
-            .map(std::path::PathBuf::from)
-            .unwrap_or(path);
+        let path = if named {
+            path
+        } else {
+            env::var_os("KITCHEN_TEST_CODEX_SOCKET")
+                .map(PathBuf::from)
+                .unwrap_or(path)
+        };
         if !path.exists() {
-            let mut start = Command::new("codex");
+            let mut start = command(home, named);
             // The daemon serves every kitchen, so it takes no supervisor's kitchen either.
             for name in session::inherited_vars() {
                 start.env_remove(name);
@@ -53,18 +77,20 @@ impl Client {
                 .output()
                 .context("Codex is not installed; install it and sign in first")?;
             if !output.status.success() {
+                // Its output may quote the account's configuration, so name the command instead.
                 bail!(
-                    "cannot start Codex's shared daemon: {}",
-                    String::from_utf8_lossy(&output.stderr)
+                    "cannot start Codex's app-server daemon ({}); to see why, run: CODEX_HOME='{}' codex app-server daemon start",
+                    output.status,
+                    home.display()
                 );
             }
         }
-        Self::connect_at(&path)
+        Self::connect_at(&path, home)
             .with_context(|| format!("could not connect to Codex at {}", path.display()))
     }
-    fn connect_at(path: &Path) -> Result<Self> {
+    fn connect_at(path: &Path, home: &Path) -> Result<Self> {
         loop {
-            match Self::connect_once(path) {
+            match Self::connect_once(path, home) {
                 Err(error)
                     if error.chain().any(|cause| {
                         cause
@@ -78,10 +104,12 @@ impl Client {
             }
         }
     }
-    fn connect_once(path: &Path) -> Result<Self> {
+    fn connect_once(path: &Path, home: &Path) -> Result<Self> {
         let mut client = Self {
+            home: home.to_path_buf(),
             socket: platform::codex_socket(path)?,
             sequence: 0,
+            owed: None,
             events: VecDeque::new(),
             current: HashSet::new(),
         };
@@ -131,7 +159,15 @@ impl Client {
     }
     fn receive(&mut self) -> Result<Option<Value>> {
         match self.socket.read() {
-            Ok(Message::Text(text)) => Ok(Some(serde_json::from_str(&text)?)),
+            Ok(Message::Text(text)) => {
+                let value: Value = serde_json::from_str(&text)?;
+                if self.owed.is_some_and(|(id, _)| value["id"] == id)
+                    && value.get("method").is_none()
+                {
+                    self.owed = None;
+                }
+                Ok(Some(value))
+            }
             Ok(Message::Close(_)) => bail!("Codex control socket closed"),
             Ok(_) => Ok(None),
             Err(Error::Io(e))
@@ -146,7 +182,15 @@ impl Client {
         if let Some(event) = self.events.pop_front() {
             return Ok(Some(event));
         }
-        self.receive()
+        let event = self.receive()?;
+        if event.is_none()
+            && self
+                .owed
+                .is_some_and(|(_, since)| since.elapsed() >= unanswered())
+        {
+            bail!("a turn was never answered");
+        }
+        Ok(event)
     }
     pub fn start_thread(&mut self, agent: &Agent, environment: Value) -> Result<String> {
         let model = tier(agent).map(|t| self.newest_model(t)).transpose()?;
@@ -213,7 +257,7 @@ impl Client {
             .max()
             .map(|(_, id)| id)
             .with_context(|| {
-                format!("Codex lists no {tier} model. To choose a model explicitly, pass its ID to kitchen hire --model.")
+                format!("Codex lists no {tier} model. To choose a model explicitly, pass its ID to kitchen hire --model, or for the sous to kitchen lead-model.")
             })
     }
     /// `writable` adds folders outside the agent's cwd that the sandbox lets it write.
@@ -223,7 +267,14 @@ impl Client {
         text: &str,
         writable: &[std::path::PathBuf],
     ) -> Result<String> {
-        self.follow_tier(agent)?;
+        // Nothing has been asked of the thread yet, so any failure here is one before the turn.
+        self.follow_tier(agent).map_err(|e| {
+            if refused(&e) {
+                e
+            } else {
+                Refusal(format!("{e:#}"), Value::Null).into()
+            }
+        })?;
         let mut params = json!({
             "threadId": agent.session,
             "input": [{"type": "text", "text": text}],
@@ -231,10 +282,14 @@ impl Client {
             "model": if tier(agent).is_some() { None } else { agent.model.as_deref() },
             "effort": agent.effort,
         });
-        for (key, value) in turn_access(agent.permissions, writable) {
+        for (key, value) in turn_access(agent.permissions, writable, agent.name == "sous") {
             params[key] = value;
         }
-        let response = self.request("turn/start", params)?;
+        let response = self.request("turn/start", params);
+        if agent.name == "sous" && response.as_ref().is_err_and(|e| !refused(e)) {
+            self.owed = Some((self.sequence, Instant::now()));
+        }
+        let response = response?;
         Ok(response["turn"]["id"]
             .as_str()
             .context("Codex returned no turn id")?
@@ -246,7 +301,7 @@ impl Client {
         let mut params = json!({
             "threadId": agent.session,
             "excludeTurns": true,
-            "config": environment(home, agent)?,
+            "config": environment(home, agent, &self.home)?,
         });
         // A thread the server reloads would otherwise take the user's defaults for turns typed
         // in its window.
@@ -316,10 +371,12 @@ fn thread_access(permissions: Permissions) -> Vec<(&'static str, Value)> {
         ],
     }
 }
-/// Approval and sandbox fields for `turn/start`; `writable` only matters inside the sandbox.
+/// Approval and sandbox fields for `turn/start`; `writable` and `network` only matter inside the
+/// sandbox. Without network access a command can't reach kitchen's socket either.
 fn turn_access(
     permissions: Permissions,
     writable: &[std::path::PathBuf],
+    network: bool,
 ) -> Vec<(&'static str, Value)> {
     match permissions {
         Permissions::Auto => vec![
@@ -327,7 +384,7 @@ fn turn_access(
             ("approvalsReviewer", json!("auto_review")),
             (
                 "sandboxPolicy",
-                json!({"type": "workspaceWrite", "networkAccess": false, "writableRoots": writable}),
+                json!({"type": "workspaceWrite", "networkAccess": network, "writableRoots": writable}),
             ),
         ],
         Permissions::Yolo => vec![
@@ -336,12 +393,14 @@ fn turn_access(
         ],
     }
 }
-pub fn check_login() -> Result<()> {
+fn check_login(home: &Path, named: bool) -> Result<()> {
     #[cfg(feature = "test-host")]
-    if env::var_os("KITCHEN_TEST_CODEX_SOCKET").is_some() {
+    if env::var_os("KITCHEN_TEST_CODEX_SOCKET").is_some()
+        && env::var_os("KITCHEN_TEST_CODEX_BIN").is_none()
+    {
         return Ok(());
     }
-    let output = Command::new("codex")
+    let output = command(home, named)
         .args(["login", "status"])
         .output()
         .context("Codex is not installed; install it and sign in first")?;
@@ -350,12 +409,13 @@ pub fn check_login() -> Result<()> {
     }
     Ok(())
 }
-pub fn environment(home: &Path, agent: &Agent) -> Result<Value> {
+fn environment(home: &Path, agent: &Agent, directory: &Path) -> Result<Value> {
     let vars = session::environment(home, &agent.name, &agent.execution)?;
     let mut vars: std::collections::BTreeMap<_, _> = vars
         .into_iter()
         .filter(|(k, _)| !k.starts_with("KITCHEN_TEST_"))
         .collect();
+    vars.extend(home_vars(agent, directory)?);
     let path = Command::new("bash")
         .args(["-lc", "printf %s \"$PATH\""])
         .output()?;
@@ -381,21 +441,48 @@ pub fn environment(home: &Path, agent: &Agent) -> Result<Value> {
         &mut config,
         json!({
             "shell_environment_policy.set": vars,
-            "shell_environment_policy.exclude": ["REX_*", "OSC7577_*", "TERM_PROGRAM*"],
+            "shell_environment_policy.exclude": if agent.account.is_some() { vec!["REX_*", "OSC7577_*", "TERM_PROGRAM*", "OPENAI_*", "CODEX_*"] } else { vec!["REX_*", "OSC7577_*", "TERM_PROGRAM*"] },
         }),
     );
+    if agent.name == "sous" {
+        // Turns typed in its window take the thread's sandbox, not the last ticket's.
+        config["sandbox_workspace_write.network_access"] = json!(true);
+    }
     Ok(config)
 }
 /// The cooks.codex block of the kitchen.json files as thread config, read once at hire.
-fn overlay(home: &Path) -> Result<Value> {
+fn overlay(home: &Path, directory: &Path, provider: Option<&str>) -> Result<Value> {
     let overlay = crate::kitchen_json::read(home)?.cooks.codex;
     // A server may come from either file.
     let (global, folder) = crate::kitchen_json::paths(home)?;
     let files = format!("{} or {}", folder.display(), global.display());
-    let user: toml::Table = std::fs::read_to_string(codex_home()?.join("config.toml"))
+    let user: toml::Table = std::fs::read_to_string(directory.join("config.toml"))
         .ok()
         .and_then(|text| text.parse().ok())
         .unwrap_or_default();
+    // The agent's window opens the thread with Codex's own config alone, and closes at once when
+    // the thread's provider isn't in it.
+    if let Some(provider) = provider
+        && user
+            .get("model_providers")
+            .and_then(|p| p.get(provider))
+            .is_none()
+    {
+        let key = format!("model_providers.{provider}");
+        let here = overlay.config.keys().any(|k| {
+            k.strip_prefix(&key)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        }) || overlay
+            .config
+            .get("model_providers")
+            .is_some_and(|p| p.get(provider).is_some());
+        if here {
+            bail!(
+                "define the model provider {provider} in {}, not in {files}: Codex opens the cook's window without kitchen.json's config",
+                directory.join("config.toml").display()
+            );
+        }
+    }
     let mut config = Value::Object(overlay.config);
     for (name, mut server) in overlay.mcp_servers {
         // A dot would make the name a path into another of Codex's servers.
@@ -418,19 +505,76 @@ fn overlay(home: &Path) -> Result<Value> {
     }
     Ok(config)
 }
-fn codex_home() -> Result<std::path::PathBuf> {
-    Ok(match env::var_os("CODEX_HOME") {
+/// The user's own Codex folder.
+pub fn codex_home() -> Result<std::path::PathBuf> {
+    let path: PathBuf = match env::var_os("CODEX_HOME") {
         Some(home) => home.into(),
         None => {
             std::path::PathBuf::from(env::var_os("HOME").context("HOME is not set")?).join(".codex")
         }
-    })
+    };
+    let path = if path.is_absolute() {
+        path
+    } else {
+        env::current_dir()?.join(path)
+    };
+    Ok(std::fs::canonicalize(&path).unwrap_or(path))
 }
-fn launch(home: &Path, agent: &Agent) -> Result<Launch> {
+
+/// The folder an agent's Codex saves its conversations in.
+pub fn home_of(home: &Path, agent: &Agent) -> Result<PathBuf> {
+    let saved = agent.binding.as_ref().map(|b| b.folder.path.clone());
+    let Some(name) = &agent.account else {
+        return saved.map_or_else(codex_home, Ok);
+    };
+    let named = crate::kitchen_json::read(home)?.codex_home(name)?;
+    if saved.is_some_and(|saved| saved != named) {
+        return Err(crate::binding::Refusal::mismatch(format!(
+            "account {name} in kitchen.json has another codex_home than when {} was hired on it. Put it back, or clock {} out and hire it again.",
+            agent.name, agent.name
+        )));
+    }
+    Ok(named)
+}
+
+/// The login folder an agent runs with. A named account's agent is also told the default one, so a
+/// kitchen it opens keeps that as its own default.
+fn home_vars(agent: &Agent, directory: &Path) -> Result<Vec<(String, String)>> {
+    let mut vars = vec![("CODEX_HOME".into(), directory.display().to_string())];
+    if agent.account.is_some() {
+        vars.push((DEFAULT_HOME.into(), codex_home()?.display().to_string()));
+    }
+    Ok(vars)
+}
+/// Set for a named account's agent; a supervisor started under one restores `CODEX_HOME` from it.
+pub const DEFAULT_HOME: &str = "KITCHEN_DEFAULT_CODEX_HOME";
+
+fn command(home: &Path, named: bool) -> Command {
+    let program = String::from("codex");
+    #[cfg(feature = "test-host")]
+    let program = env::var("KITCHEN_TEST_CODEX_BIN").unwrap_or(program);
+    let mut cmd = Command::new(program);
+    if named {
+        for (key, _) in env::vars_os() {
+            if key
+                .to_str()
+                .is_some_and(|key| key.starts_with("OPENAI_") || key.starts_with("CODEX_"))
+            {
+                cmd.env_remove(key);
+            }
+        }
+    }
+    cmd.env("CODEX_HOME", home);
+    cmd
+}
+
+fn launch(home: &Path, agent: &Agent, directory: &Path) -> Result<Launch> {
     std::fs::create_dir_all(home.join("agents").join(&agent.execution))?;
     let program = String::from("codex");
     #[cfg(feature = "test-host")]
     let program = env::var("KITCHEN_TEST_AGENT").unwrap_or(program);
+    let mut vars = session::environment(home, &agent.name, &agent.execution)?;
+    vars.extend(home_vars(agent, directory)?);
     Ok(Launch {
         program,
         args: vec![
@@ -438,7 +582,12 @@ fn launch(home: &Path, agent: &Agent) -> Result<Launch> {
             agent.session.clone().context("missing Codex thread id")?,
         ],
         cwd: agent.cwd.clone(),
-        env: session::environment(home, &agent.name, &agent.execution)?,
+        env: vars,
+        unset: if agent.account.is_some() {
+            vec!["OPENAI_*".into(), "CODEX_*".into()]
+        } else {
+            Vec::new()
+        },
     })
 }
 pub fn report(turn: &Value) -> (String, bool) {
@@ -471,25 +620,353 @@ pub fn finished(turn: &Value) -> Option<Lifecycle<'static>> {
         outcome: outcome.into(),
         silent: silent && outcome == "completed" && turn["error"].is_null(),
         text,
+        // A turn Codex itself died in reads the same as one someone stopped.
+        ended_by: None,
     })
 }
 
+/// Each canonical CODEX_HOME owns its connection and reconnect lifecycle. Executions stay bound
+/// to their original connection so a config edit cannot redirect an in-flight turn.
 #[derive(Default)]
 pub struct Runtime {
+    accounts: BTreeMap<PathBuf, AccountRuntime>,
+    bindings: BTreeMap<String, PathBuf>,
+    /// Executions whose account folder can't be used, already reported.
+    unavailable: HashSet<String>,
+}
+impl Runtime {
+    fn for_agent(&mut self, home: &Path, agent: &Agent) -> Result<&mut AccountRuntime> {
+        let directory = match self.bindings.get(&agent.execution) {
+            Some(path) => path.clone(),
+            None => {
+                let path = home_of(home, agent)?;
+                // A default daemon may inherit its terminal's API-key login. A named profile must
+                // never share that daemon and depend on which cook came first.
+                if let Some(name) = &agent.account
+                    && path == codex_home()?
+                {
+                    bail!(
+                        "Codex account {name} uses the default CODEX_HOME; hire without --account or choose a separate login folder"
+                    );
+                }
+                self.bindings.insert(agent.execution.clone(), path.clone());
+                path
+            }
+        };
+        Ok(self
+            .accounts
+            .entry(directory.clone())
+            .or_insert_with(|| AccountRuntime {
+                directory,
+                named: agent.account.is_some(),
+                ..Default::default()
+            }))
+    }
+    fn existing(&mut self, agent: &Agent) -> Result<&mut AccountRuntime> {
+        let directory = self.bindings.get(&agent.execution).cloned().or_else(|| {
+            if agent.account.is_none() {
+                home_of(Path::new(""), agent).ok()
+            } else {
+                None
+            }
+        });
+        directory
+            .and_then(|dir| self.accounts.get_mut(&dir))
+            .context("Codex account connection unavailable; try again after reconnect")
+    }
+    fn group(&self, state: &State, directory: &Path) -> State {
+        State {
+            agents: state
+                .agents
+                .iter()
+                .filter(|(_, a)| {
+                    a.backend == session::Backend::Codex
+                        && self
+                            .bindings
+                            .get(&a.execution)
+                            .is_some_and(|p| p == directory)
+                })
+                .map(|(name, a)| (name.clone(), a.clone()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+    pub fn interrupt(&mut self, agent: &Agent) -> Vec<String> {
+        if agent.backend != session::Backend::Codex {
+            return Vec::new();
+        }
+        match self.existing(agent) {
+            Ok(runtime) => runtime.interrupt(agent),
+            Err(error) => vec![format!(
+                "{}: {error:#}; remote turn may still be running",
+                agent.name
+            )],
+        }
+    }
+    pub fn retire(&mut self, agent: &Agent) -> Vec<String> {
+        if agent.backend != session::Backend::Codex {
+            return Vec::new();
+        }
+        match self.existing(agent) {
+            Ok(runtime) => runtime.retire(agent),
+            Err(error) => vec![format!(
+                "{}: {error:#}; remote thread was not archived",
+                agent.name
+            )],
+        }
+    }
+    /// Checks that a new agent could start: signed in, Codex answering, its model listed.
+    pub fn preflight(&mut self, home: &Path, state: &State, agent: &Agent) -> Result<()> {
+        self.for_agent(home, agent)?;
+        let directory = self.bindings[&agent.execution].clone();
+        let group = self.group(state, &directory);
+        let runtime = self.accounts.get_mut(&directory).unwrap();
+        runtime.check_login()?;
+        runtime.connect(home, &group)?;
+        if let Some(tier) = tier(agent) {
+            runtime.client()?.newest_model(tier)?;
+        }
+        Ok(())
+    }
+    /// Archives the conversation of an agent that is no longer in `state`.
+    pub fn archive(&mut self, home: &Path, state: &State, agent: &Agent) -> Result<()> {
+        self.for_agent(home, agent)?;
+        let directory = self.bindings[&agent.execution].clone();
+        let group = self.group(state, &directory);
+        let runtime = self.accounts.get_mut(&directory).unwrap();
+        runtime.connect(home, &group)?;
+        let warnings = runtime.retire(agent);
+        if !warnings.is_empty() {
+            bail!("{}", warnings.join("; "));
+        }
+        Ok(())
+    }
+    /// Whether an agent's Codex can be asked for anything now.
+    pub fn connected(&mut self, agent: &Agent) -> bool {
+        self.existing(agent).is_ok_and(|r| r.client.is_some())
+    }
+    /// Whether a turn of the sous's timed out and is still unanswered.
+    pub fn owes(&mut self, agent: &Agent) -> bool {
+        let client = self.existing(agent).ok().and_then(|r| r.client.as_ref());
+        client.is_some_and(|c| c.owed.is_some())
+    }
+    /// Starts a turn with `text` that isn't a ticket, and returns its id.
+    pub fn tell(&mut self, home: &Path, agent: &Agent, text: &str) -> Result<String> {
+        let dirs = session::shared_dirs(home)?;
+        (self.for_agent(home, agent)?.client()?).start_turn(agent, text, &dirs)
+    }
+    /// The model an agent's next turn runs on has changed.
+    pub fn model_changed(&mut self, agent: &Agent) {
+        if let Ok(client) = self.existing(agent).and_then(AccountRuntime::client) {
+            client.current.remove(&agent.name);
+        }
+    }
+    pub fn failed(&mut self, agent: &Agent, text: String) -> Lifecycle<'static> {
+        match self.existing(agent) {
+            Ok(runtime) => runtime.failed(agent, text),
+            Err(_) => Lifecycle::RecoveryFailed {
+                text,
+                interrupted: false,
+            },
+        }
+    }
+    #[cfg(test)]
+    pub fn for_test(path: &Path) -> Self {
+        let directory = codex_home().unwrap();
+        Self {
+            accounts: BTreeMap::from([(
+                directory.clone(),
+                AccountRuntime::for_test(path, directory),
+            )]),
+            ..Default::default()
+        }
+    }
+    #[cfg(test)]
+    pub fn client(&mut self) -> Result<&mut Client> {
+        self.accounts
+            .get_mut(&codex_home()?)
+            .context("missing test account")?
+            .client()
+    }
+    #[cfg(test)]
+    pub fn reconnect_for_test(&mut self, path: &Path, home: &Path, state: &State) -> Result<()> {
+        for a in state
+            .agents
+            .values()
+            .filter(|a| a.backend == session::Backend::Codex)
+        {
+            self.for_agent(home, a)?;
+        }
+        let directory = codex_home()?;
+        let group = self.group(state, &directory);
+        self.accounts
+            .get_mut(&directory)
+            .context("missing test account")?
+            .reconnect_for_test(path, home, &group)
+    }
+}
+impl Adapter for Runtime {
+    fn hire(&mut self, home: &Path, state: &State, agent: &mut Agent) -> Result<Option<Launch>> {
+        self.for_agent(home, agent)?;
+        let directory = self.bindings[&agent.execution].clone();
+        // Codex signs in within its folder, so the folder is what every later start goes back to.
+        agent.binding = Some(crate::binding::Binding {
+            account: agent.account.clone(),
+            folder: crate::binding::Folder::named(directory.clone()),
+            launcher: None,
+            who: None,
+            endpoint: false,
+        });
+        let group = self.group(state, &directory);
+        self.accounts
+            .get_mut(&directory)
+            .unwrap()
+            .hire(home, &group, agent)
+    }
+    fn bootstrap(&mut self, home: &Path, agent: &Agent) -> Result<String> {
+        self.for_agent(home, agent)?.bootstrap(home, agent)
+    }
+    fn reopen(&mut self, home: &Path, state: &State, agent: &Agent) -> Result<()> {
+        // Bind the whole saved roster before reconnecting, so only this daemon's conversations
+        // are reconciled, including peers which have not reopened their terminal UI yet.
+        for a in state
+            .agents
+            .values()
+            .filter(|a| a.backend == session::Backend::Codex)
+        {
+            let _ = self.for_agent(home, a);
+        }
+        self.for_agent(home, agent)?;
+        let directory = self.bindings[&agent.execution].clone();
+        let group = self.group(state, &directory);
+        self.accounts
+            .get_mut(&directory)
+            .unwrap()
+            .reopen(home, &group, agent)
+    }
+    fn launch(&mut self, home: &Path, agent: &Agent, resume: bool) -> Result<Launch> {
+        self.for_agent(home, agent)?.launch(home, agent, resume)
+    }
+    fn turns_outlive_ui(&self) -> bool {
+        true
+    }
+    fn accepts_tickets(&self, _: &Agent) -> bool {
+        true
+    }
+    fn deliver(&mut self, home: &Path, agent: &Agent, t: &Ticket) -> Result<Option<String>> {
+        self.for_agent(home, agent)?.deliver(home, agent, t)
+    }
+    fn poll(&mut self, home: &Path, state: &State) -> Result<Events<'static>> {
+        let mut events = Vec::new();
+        for a in state
+            .agents
+            .values()
+            .filter(|a| a.backend == session::Backend::Codex)
+        {
+            let known = self.unavailable.contains(&a.execution);
+            match self.for_agent(home, a) {
+                Ok(runtime) if known => {
+                    // Connecting makes every cook of the account ready. When another cook already
+                    // holds the connection, only this one is checked against it.
+                    let only = State {
+                        agents: BTreeMap::from([(a.name.clone(), a.clone())]),
+                        ..Default::default()
+                    };
+                    if runtime.client.is_some()
+                        && let Err(error) = runtime.reconcile(home, &only)
+                    {
+                        eprintln!("Codex reconcile {}: {error:#}", a.name);
+                    }
+                    self.unavailable.remove(&a.execution);
+                }
+                Ok(_) => {}
+                // Every event saves the state, so this is told once, not on every poll.
+                Err(_) if known => {}
+                Err(error) => {
+                    self.unavailable.insert(a.execution.clone());
+                    events.push((a.name.clone(), Lifecycle::Ready(false)));
+                    events.push((
+                        a.name.clone(),
+                        Lifecycle::Notice {
+                            // A later outage is reported again.
+                            key: format!("{}:account:{}", a.execution, crate::pause::now()),
+                            text: format!(
+                                "Codex account unavailable: {error:#}. {}'s tickets wait until it can be used again. If its window has closed by then, run kitchen open --resume.",
+                                a.name
+                            ),
+                            outcome: "warning",
+                        },
+                    ));
+                }
+            }
+        }
+        self.bindings.retain(|execution, _| {
+            state
+                .agents
+                .values()
+                .any(|a| a.backend == session::Backend::Codex && a.execution == *execution)
+        });
+        self.unavailable
+            .retain(|execution| state.agents.values().any(|a| a.execution == *execution));
+        self.accounts
+            .retain(|path, _| self.bindings.values().any(|p| p == path));
+        for directory in self.accounts.keys().cloned().collect::<Vec<_>>() {
+            let group = self.group(state, &directory);
+            let runtime = self.accounts.get_mut(&directory).unwrap();
+            match runtime.poll(home, &group) {
+                Ok(facts) => events.extend(facts),
+                Err(error) => {
+                    eprintln!("Codex account disconnected: {error:#}");
+                    runtime.client = None;
+                    events.extend(
+                        group
+                            .agents
+                            .values()
+                            .map(|a| (a.name.clone(), Lifecycle::Ready(false))),
+                    );
+                }
+            }
+        }
+        Ok(events)
+    }
+}
+
+/// The least time between two tries at connecting.
+const RECONNECT: Duration = Duration::from_secs(3);
+#[derive(Default)]
+struct AccountRuntime {
+    directory: PathBuf,
+    named: bool,
     client: Option<Client>,
     last_connect: Option<Instant>,
+    /// How long to wait after that before trying again.
+    reconnect_after: Duration,
     /// Facts found while reconnecting, held until the next poll hands them to the supervisor,
     /// each with the execution it was found for.
     pending: Vec<(String, (String, Lifecycle<'static>))>,
-}
-impl Runtime {
+    /// A test runtime talks to a mock server, so no Codex install or sign-in is needed.
     #[cfg(test)]
-    pub fn for_test(path: &Path) -> Self {
+    mocked: bool,
+}
+impl AccountRuntime {
+    #[cfg(test)]
+    pub fn for_test(path: &Path, directory: PathBuf) -> Self {
         Self {
-            client: Some(Client::connect_at(path).unwrap()),
+            client: Some(Client::connect_at(path, &directory).unwrap()),
+            directory,
+            named: false,
             last_connect: None,
+            reconnect_after: RECONNECT,
             pending: Vec::new(),
+            mocked: true,
         }
+    }
+    fn check_login(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.mocked {
+            return Ok(());
+        }
+        check_login(&self.directory, self.named)
     }
 
     pub fn client(&mut self) -> Result<&mut Client> {
@@ -552,13 +1029,21 @@ impl Runtime {
         if self.client.is_some() {
             return Ok(());
         }
-        self.last_connect = Some(Instant::now());
-        self.client = Some(Client::connect()?);
+        let started = Instant::now();
+        self.last_connect = Some(started);
+        let client = Client::connect(&self.directory, self.named);
+        // The supervisor does nothing else meanwhile, so a Codex that hangs is asked less often.
+        self.reconnect_after = if client.is_err() && started.elapsed() >= Duration::from_secs(10) {
+            Duration::from_secs(60)
+        } else {
+            RECONNECT
+        };
+        self.client = Some(client?);
         self.reconcile(home, state)
     }
     #[cfg(test)]
     pub fn reconnect_for_test(&mut self, path: &Path, home: &Path, state: &State) -> Result<()> {
-        self.client = Some(Client::connect_at(path)?);
+        self.client = Some(Client::connect_at(path, &self.directory)?);
         self.reconcile(home, state)
     }
     /// Checks each saved Codex conversation against the server after a (re)connect.
@@ -649,10 +1134,14 @@ impl Runtime {
             ),
         };
         Lifecycle::RecoveryFailed {
-            text: format!(
-                "{text}\nClock out and rehire {} to continue; the turn was not resent.",
-                agent.name
-            ),
+            text: if agent.name == "sous" {
+                format!("{text}\nThe turn was not resent.")
+            } else {
+                format!(
+                    "{text}\nClock out and rehire {} to continue; the turn was not resent.",
+                    agent.name
+                )
+            },
             interrupted: interrupted.is_ok(),
         }
     }
@@ -681,7 +1170,7 @@ impl Runtime {
         } else if self.client.is_none()
             && self
                 .last_connect
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+                .is_none_or(|t| t.elapsed() >= self.reconnect_after)
             && let Err(e) = self.connect(home, state)
         {
             eprintln!("Codex reconnect: {e:#}");
@@ -725,7 +1214,8 @@ impl Runtime {
                     }
                 } else {
                     Lifecycle::Notice {
-                        key: format!("codex-request:{}", event["id"]),
+                        // Each daemon numbers its own requests.
+                        key: format!("codex-request:{}:{}", self.directory.display(), event["id"]),
                         text,
                         outcome: "blocked",
                     }
@@ -759,9 +1249,15 @@ impl Runtime {
                                 .context("Codex completion has no turn id")?,
                         )?;
                     }
-                    let Some(fact) = finished(&turn) else {
+                    let Some(mut fact) = finished(&turn) else {
                         continue;
                     };
+                    // Told as it happened, so Codex was there to be asked to stop.
+                    if let Lifecycle::TurnFinished { ended_by, .. } = &mut fact
+                        && turn["status"] == "interrupted"
+                    {
+                        *ended_by = Some(EndedBy::Interrupt);
+                    }
                     fact
                 }
                 "thread/tokenUsage/updated" => {
@@ -776,6 +1272,7 @@ impl Runtime {
                         percent: max
                             .filter(|m| *m > 0)
                             .map(|m| (input.saturating_mul(100) / m) as f64),
+                        rate_limits: None,
                     })
                 }
                 _ => continue,
@@ -786,17 +1283,17 @@ impl Runtime {
     }
 }
 
-impl Adapter for Runtime {
+impl Adapter for AccountRuntime {
     fn hire(&mut self, home: &Path, state: &State, agent: &mut Agent) -> Result<Option<Launch>> {
-        if agent.name == "sous" {
-            bail!("the sous must use Claude");
-        }
-        check_login()?;
-        if agent.overlay.is_null() {
-            agent.overlay = overlay(home)?;
+        self.check_login()?;
+        // The cooks' block of kitchen.json isn't the sous's.
+        if agent.overlay.is_null() && agent.name == "sous" {
+            agent.overlay = json!({});
+        } else if agent.overlay.is_null() {
+            agent.overlay = overlay(home, &self.directory, agent.provider.as_deref())?;
         }
         self.connect(home, state)?;
-        let environment = environment(home, agent)?;
+        let environment = environment(home, agent, &self.directory)?;
         agent.session = Some(self.client()?.start_thread(agent, environment)?);
         Ok(None)
     }
@@ -819,7 +1316,7 @@ impl Adapter for Runtime {
         if resume {
             self.client()?.prepare_ui_resume(agent)?;
         }
-        launch(home, agent)
+        launch(home, agent, &self.directory)
     }
     fn turns_outlive_ui(&self) -> bool {
         true
@@ -829,7 +1326,11 @@ impl Adapter for Runtime {
     }
     fn deliver(&mut self, home: &Path, agent: &Agent, t: &Ticket) -> Result<Option<String>> {
         let dirs = session::shared_dirs(home)?;
-        let text = format!("Kitchen ticket {}\n{}", t.id, t.text);
+        let text = if agent.name == "sous" {
+            crate::claude::envelope(agent, t)
+        } else {
+            format!("Kitchen ticket {}\n{}{}", t.id, t.sent_again_note(), t.text)
+        };
         self.client()?.start_turn(agent, &text, &dirs).map(Some)
     }
     fn poll(&mut self, home: &Path, state: &State) -> Result<Events<'static>> {
@@ -844,6 +1345,14 @@ fn tier(agent: &Agent) -> Option<&str> {
 }
 
 fn role(home: &Path, role: &str) -> Result<String> {
+    if role == "sous" {
+        // Codex loads none of kitchen's plugin, so the skill the instructions name comes along.
+        return Ok(format!(
+            "{}\n\n# The using-kitchen skill\n\n{}\n\nWhen a sandbox restriction blocks work you need to do, request the native permission escalation with a concrete justification. Kitchen sends you tickets and cooks' reports as messages, so end your turn instead of waiting for one. Acknowledge these standing instructions briefly, then wait for the first message. Do no work yet.",
+            crate::claude::write_sous_role(home)?,
+            include_str!("../plugin/skills/using-kitchen/SKILL.md"),
+        ));
+    }
     let role = std::fs::read_to_string(session::role_prompt_path(home, role))?;
     Ok(format!(
         "{role}\nWhen a sandbox restriction blocks work required by your ticket (network or writing outside the folder), request the native permission escalation with a concrete justification; do not report failure without requesting it. Acknowledge these standing instructions briefly, then wait for your first ticket. Do no work yet."

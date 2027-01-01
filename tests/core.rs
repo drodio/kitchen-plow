@@ -51,6 +51,7 @@ impl Kitchen {
             .env("HOME", self.home.path())
             .env("KITCHEN_RUNTIME_DIR", runtime::test_runtime())
             .env("KITCHEN_HOME", self.home.path())
+            .env("KITCHEN_TEST_CODEX_RETRY_MS", "300")
             .env(
                 "KITCHEN_TEST_AGENT",
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/agent.py"),
@@ -80,13 +81,19 @@ impl Kitchen {
         response
     }
     fn wait(&self, check: impl Fn(&Value) -> bool) -> Value {
+        self.wait_up_to(10, check)
+    }
+    fn wait_up_to(&self, seconds: u64, check: impl Fn(&Value) -> bool) -> Value {
         let start = Instant::now();
         loop {
             let v = self.call(&["status", "--full"]);
             if check(&v) {
                 return v;
             }
-            assert!(start.elapsed() < Duration::from_secs(10), "timed out: {v}");
+            assert!(
+                start.elapsed() < Duration::from_secs(seconds),
+                "timed out: {v}"
+            );
             thread::sleep(Duration::from_millis(30));
         }
     }
@@ -153,6 +160,18 @@ impl Drop for Kitchen {
         }
     }
 }
+/// Waits for `child` to exit. One that never does fails its test by name, instead of holding up the
+/// whole run.
+fn wait_to_exit(child: &mut std::process::Child) -> std::process::ExitStatus {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "still running");
+        thread::sleep(Duration::from_millis(30));
+    }
+}
 /// Closes the kitchen, then puts back its folder and saved project, so a test can stage the
 /// saved state a reopen will find. Close itself deletes the folder.
 fn close_keeping_record(k: &Kitchen) -> PathBuf {
@@ -192,7 +211,18 @@ fn older_supervisor_refusals() {
         (
             &["status", "--full", "--since", "e.1"][..],
             "status-changes",
-            "ERR_KITCHEN This kitchen's supervisor does not support status filters. Run `kitchen status --full` without filters.",
+            "ERR_KITCHEN This kitchen's supervisor does not support this status filter. Run `kitchen status --full` without filters.",
+        ),
+        (
+            &["status", "--full", "--latest"][..],
+            "status-latest",
+            "ERR_KITCHEN This kitchen's supervisor does not support this status filter. Run `kitchen status --full` without filters.",
+        ),
+        // It would press the key if `press` just carried the session as a field it doesn't know.
+        (
+            &["press", "eng", "3", "--expect", "x", "--execution", "e1"][..],
+            "press-in",
+            "ERR_KITCHEN UNSUPPORTED: this kitchen doesn't know the request op \"press-in\".",
         ),
     ] {
         let k = Kitchen::new();
@@ -238,6 +268,7 @@ fn status_since_and_tickets_narrow_a_full_status() {
         .as_str()
         .unwrap()
         .to_owned();
+    k.call(&["hire", "flash"]);
     let changed = k.call(&["status", "--full", "--since", cursor]);
     let ids: Vec<_> = changed["tickets"]
         .as_array()
@@ -249,11 +280,19 @@ fn status_since_and_tickets_narrow_a_full_status() {
     assert!(agent(&changed, "sous")["ready"] == true);
     let named = k.call(&["status", "--full", "--tickets", &id]);
     assert_eq!(named["tickets"][0]["id"], json!(id));
+    assert_eq!(changed["lifecycle"][0]["agent"], "flash");
+    assert_eq!(named["lifecycle"], json!([]));
     assert!(changed["schedules"].is_array() && named["schedules"].is_array());
+    let latest = k.call(&["status", "--full", "--latest"]);
+    assert!(latest["tickets"].is_array() && latest["reports"].is_array());
+    assert!(latest.get("cursor").is_none(), "{latest}");
+    assert_eq!(latest["lifecycle"], json!([]));
     for args in [
         &["status", "--since", cursor][..],
         &["status", "--full", "--since", "stale.1"],
         &["status", "--full", "--tickets", "nope"],
+        &["status", "--latest"],
+        &["status", "--full", "--latest", "--tickets", &id],
     ] {
         let out = k.command().args(args).output().unwrap();
         assert!(!out.status.success() && out.stdout.is_empty(), "{args:?}");
@@ -365,7 +404,7 @@ fn plain_process_roundtrip_queue_replay_and_nested_hooks() {
             .iter()
             .all(|r| r["id"] != report)
     );
-    // Stop just the sous, let a cook finish, then open a fresh sous without wiping cooks.
+    // Stop just the sous, let a cook finish, then bring the sous back without wiping cooks.
     let sous = agent(&state, "sous");
     let pid = sous["handle"]["Hosted"]
         .as_str()
@@ -375,12 +414,13 @@ fn plain_process_roundtrip_queue_replay_and_nested_hooks() {
     unsafe {
         libc::kill(pid, libc::SIGTERM);
     }
+    wait_for_exit(pid.into());
     let id = k.call(&["ticket", "worker", "after sous exits"])["ticket"]
         .as_str()
         .unwrap()
         .to_owned();
-    // Reopening preserves the cook and delivers outstanding reports to the new sous.
-    k.call(&["open", "--detach"]);
+    // Reopening preserves the cook and delivers outstanding reports to the sous.
+    k.call(&["open", "--resume", "--detach"]);
     let state = k.wait(|s| {
         s["tickets"]
             .as_array()
@@ -389,14 +429,15 @@ fn plain_process_roundtrip_queue_replay_and_nested_hooks() {
             .any(|t| t["id"] == id && t["status"] == "completed")
     });
     assert_eq!(agent(&state, "worker")["execution"], exec);
-    let new_exec = agent(&state, "sous")["execution"].clone();
+    assert_ne!(agent(&state, "sous")["execution"], sous["execution"]);
+    let session = agent(&state, "sous")["session"].clone();
     k.wait(|s| {
         s["reports"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|r| r["acknowledged"] == false)
-            .all(|r| r["sent_to"] == new_exec)
+            .all(|r| r["sent_to"] == session)
     });
     let out = k.command().args(["peek", "worker"]).output().unwrap();
     assert!(!out.status.success());
@@ -455,7 +496,19 @@ fn hook_ignores_state_from_a_newer_kitchen() {
         (6, true),
         (7, true),
         (8, true),
-        (9, false),
+        (9, true),
+        (10, true),
+        (11, true),
+        (12, true),
+        (13, true),
+        (14, true),
+        (15, true),
+        (16, true),
+        (17, true),
+        (18, true),
+        (19, true),
+        (20, true),
+        (21, false),
         (0, false),
     ] {
         let home = k.home.path().join(format!("kitchens/v{version}"));
@@ -546,14 +599,22 @@ fn report_while_sous_is_down_replays_on_reopen() {
             .iter()
             .any(|r| r["ticket"] == id)
     });
-    k.call(&["open", "--detach"]);
+    k.call(&["open", "--resume", "--detach"]);
     let state = k.wait(|s| s["reports"][0]["sent_to"].is_string());
     assert_ne!(agent(&state, "sous")["execution"], old);
     assert_eq!(agent(&state, "worker")["execution"], worker);
     assert_eq!(
         state["reports"][0]["sent_to"],
-        agent(&state, "sous")["execution"]
+        agent(&state, "sous")["session"]
     );
+}
+
+/// An open that found the sous running brought back the supervisor that had died.
+fn assert_revived(output: &Output) {
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{error}");
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["already_running"], true, "{answer}");
 }
 
 #[test]
@@ -603,8 +664,7 @@ fn confirmed_delivery_survives_restart() {
             .args(["open", "--detach"])
             .output()
             .unwrap();
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("attach sous"));
+        assert_revived(&output);
         assert!(
             fs::canonicalize(k.instance().join("bin/kitchen")).is_ok(),
             "reopen must not create a self-referential binary link"
@@ -728,7 +788,7 @@ fn a_supervisor_crash_mid_delivery_never_resends_a_ticket() {
             fs::write(mailbox.join("uncertain.claimed"), "{}").unwrap();
         }
         let output = k.command().args(["open", "--detach"]).output().unwrap();
-        assert!(String::from_utf8_lossy(&output.stderr).contains("attach sous"));
+        assert_revived(&output);
         if claimed {
             let state = k.wait(|s| agent(s, "worker")["ready"] == true);
             assert_eq!(agent(&state, "worker")["active"], "uncertain");
@@ -862,6 +922,2127 @@ fn write_global(k: &Kitchen, text: impl AsRef<[u8]>) -> PathBuf {
     fs::write(&path, text).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     path
+}
+
+#[test]
+fn a_cook_hired_under_an_account_starts_through_its_launcher_on_every_launch() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"]}}})
+            .to_string(),
+    );
+    k.open();
+    let launch_env = |s: &Value, name: &str| -> Value {
+        let execution = agent(s, name)["execution"].as_str().unwrap().to_owned();
+        let path = k
+            .instance()
+            .join(format!("agents/{execution}/launch-env.json"));
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    k.call(&["hire", "eng", "--account", "work"]);
+    k.call(&["hire", "plain"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "plain")["ready"] == true);
+    assert_eq!(launch_env(&ready, "eng")["PROFILE_SENTINEL"], "work");
+    assert!(launch_env(&ready, "plain")["PROFILE_SENTINEL"].is_null());
+    // The launcher is given Claude's whole command line.
+    assert!(launch_args(&k, agent(&ready, "eng")).contains(&"--settings".to_owned()));
+    let row = |name: &str| {
+        k.call(&["status"])["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(row("eng")["account"], "work");
+    assert!(row("plain").get("account").is_none());
+
+    // A resumed cook starts through the same launcher.
+    let first = agent(&ready, "eng")["execution"].clone();
+    k.call(&["suspend"]);
+    k.call(&["open", "--resume", "--detach"]);
+    let resumed =
+        k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != first);
+    assert_eq!(launch_env(&resumed, "eng")["PROFILE_SENTINEL"], "work");
+    assert_eq!(row("eng")["account"], "work");
+}
+
+#[test]
+fn a_cook_under_an_account_does_not_inherit_the_default_accounts_login() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"]}}})
+            .to_string(),
+    );
+    // The default account's settings sign Claude in through a key helper, which outranks a token.
+    let default_config = k.home.path().join(".claude");
+    fs::create_dir_all(&default_config).unwrap();
+    fs::write(
+        default_config.join("settings.json"),
+        json!({"apiKeyHelper": "echo default-account-key"}).to_string(),
+    )
+    .unwrap();
+    // The supervisor runs with the default account's login in its environment.
+    let mut open = k.command();
+    for var in [
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CONFIG_DIR",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
+        "AWS_ACCESS_KEY_ID",
+    ] {
+        open.env(var, "default-account");
+    }
+    // Claude settings that don't choose a login still reach every cook.
+    open.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "1234");
+    assert!(
+        open.args(["open", "--detach"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    k.call(&["hire", "eng", "--account", "work"]);
+    k.call(&["hire", "plain"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "plain")["ready"] == true);
+    let launch_env = |name: &str| -> Value {
+        let execution = agent(&ready, name)["execution"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let path = k
+            .instance()
+            .join(format!("agents/{execution}/launch-env.json"));
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    let (eng, plain) = (launch_env("eng"), launch_env("plain"));
+    assert_eq!(eng["PROFILE_SENTINEL"], "work");
+    assert_eq!(eng["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "1234");
+    for var in [
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
+        "AWS_ACCESS_KEY_ID",
+    ] {
+        assert!(eng[var].is_null(), "{var} reached the work cook: {eng}");
+        // A cook without an account keeps the default login.
+        assert_eq!(plain[var], "default-account");
+    }
+    // The work cook reads a clean folder kitchen keeps for the account, not ~/.claude.
+    let config = PathBuf::from(eng["CLAUDE_CONFIG_DIR"].as_str().unwrap());
+    assert_eq!(
+        fs::canonicalize(&config).unwrap(),
+        fs::canonicalize(k.instance().join("accounts/work")).unwrap()
+    );
+    assert!(
+        !fs::read_dir(&config).unwrap().any(|_| true),
+        "{config:?} is not empty"
+    );
+    assert_eq!(plain["CLAUDE_CONFIG_DIR"], "default-account");
+}
+
+#[test]
+fn a_moved_cook_resumes_its_conversation_through_the_new_accounts_launcher() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"]}}})
+            .to_string(),
+    );
+    k.open();
+    k.call(&["hire", "eng"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true);
+    let (first, session) = (
+        agent(&ready, "eng")["execution"].clone(),
+        agent(&ready, "eng")["session"].as_str().unwrap().to_owned(),
+    );
+    let transcript = PathBuf::from(agent(&ready, "eng")["transcript"].as_str().unwrap());
+    fs::write(&transcript, "{\"turn\":1}\n").unwrap();
+    let launch_env = |s: &Value| -> Value {
+        let execution = agent(s, "eng")["execution"].as_str().unwrap().to_owned();
+        let path = k
+            .instance()
+            .join(format!("agents/{execution}/launch-env.json"));
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+
+    let moved = k.call(&["move", "eng", "--account", "work"]);
+    assert_eq!(moved["to"], "work");
+    assert!(moved["from"].is_null());
+    let after =
+        k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != first);
+    assert_eq!(launch_env(&after)["PROFILE_SENTINEL"], "work");
+    let args = launch_args(&k, agent(&after, "eng"));
+    let at = args.iter().position(|a| a == "--resume").expect("resumed");
+    assert_eq!(args[at + 1], session);
+    // Its conversation was copied to where the work account's Claude looks for it.
+    let copy = fs::canonicalize(k.instance())
+        .unwrap()
+        .join("accounts/work/projects")
+        .join(transcript.parent().unwrap().file_name().unwrap())
+        .join(transcript.file_name().unwrap());
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "{\"turn\":1}\n");
+    let row = k.call(&["status"])["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "eng")
+        .unwrap()
+        .clone();
+    assert_eq!(row["account"], "work");
+
+    // Without --account it moves back to the user's own login.
+    let second = agent(&after, "eng")["execution"].clone();
+    k.call(&["move", "eng"]);
+    let back =
+        k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != second);
+    assert!(launch_env(&back)["PROFILE_SENTINEL"].is_null());
+    assert!(agent(&back, "eng")["agent"].get("account").is_none());
+    // A move keeps the cook on the roster, so its history still holds only the hire.
+    let history = back["lifecycle"].as_array().unwrap();
+    assert_eq!(history.len(), 1, "{history:?}");
+    assert_eq!(history[0]["execution"], first);
+}
+
+/// Claude looked for the conversation in the launcher's folder, found none and exited, after the
+/// move had already stopped the agent.
+#[test]
+fn a_move_whose_launcher_reads_another_config_folder_stops_nothing_and_names_the_setting() {
+    let k = Kitchen::new();
+    let folder = |name: &str| {
+        let path = fs::canonicalize(k.home.path()).unwrap().join(name);
+        fs::create_dir(&path).unwrap();
+        path
+    };
+    let (read, other) = (folder("read-by-claude"), folder("other"));
+    let accounts = |config_dir: Option<&Path>| {
+        let set = format!("CLAUDE_CONFIG_DIR={}", read.display());
+        let mut work = json!({"launcher": ["/usr/bin/env", set]});
+        if let Some(dir) = config_dir {
+            work["config_dir"] = json!(dir);
+        }
+        write_global(&k, json!({"accounts": {"work": work}}).to_string());
+    };
+    accounts(None);
+    k.open();
+    k.call(&["hire", "eng"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "sous")["ready"] == true);
+    for name in ["eng", "sous"] {
+        fs::write(agent(&ready, name)["transcript"].as_str().unwrap(), "{}\n").unwrap();
+    }
+    let moves: [(&str, &[&str]); 2] = [
+        ("eng", &["move", "eng", "--account", "work"]),
+        (
+            "sous",
+            &["move", "--cutover", "--account", "work", "--", "sous"],
+        ),
+    ];
+    let says = format!("Set config_dir to {}", read.display());
+    for (attempt, config_dir) in [None, Some(other.as_path())].into_iter().enumerate() {
+        accounts(config_dir);
+        for (name, args) in moves {
+            k.call(args);
+            // Each refusal is told once.
+            let after = k.wait(|s| {
+                let told = s["reports"].as_array().unwrap().iter();
+                told.filter(|r| r["cook"] == name && r["text"].as_str().unwrap().contains(&says))
+                    .count()
+                    > attempt
+            });
+            let (was, is) = (agent(&ready, name), agent(&after, name));
+            assert_eq!(is["execution"], was["execution"], "{name} {config_dir:?}");
+            assert_eq!(is["handle"], was["handle"], "{name} {config_dir:?}");
+            assert!(is["account"].is_null(), "{name} {config_dir:?}");
+            let mut rows = after["agents"].as_array().unwrap().iter();
+            let row = rows.find(|a| a["agent"]["name"] == name).unwrap();
+            assert_eq!(row["alive"], true, "{name} {config_dir:?}");
+        }
+    }
+
+    // With the setting it asks for, both moves go through and Claude finds the conversation.
+    accounts(Some(&read));
+    for (name, args) in moves {
+        k.call(args);
+        let first = agent(&ready, name);
+        k.wait(|s| {
+            agent(s, name)["ready"] == true
+                && agent(s, name)["account"] == "work"
+                && agent(s, name)["execution"] != first["execution"]
+        });
+        let transcript = Path::new(first["transcript"].as_str().unwrap());
+        let copy = read
+            .join("projects")
+            .join(transcript.parent().unwrap().file_name().unwrap())
+            .join(transcript.file_name().unwrap());
+        assert_eq!(fs::read_to_string(copy).unwrap(), "{}\n", "{name}");
+    }
+}
+
+#[test]
+fn a_cook_moved_mid_turn_carries_the_rest_of_that_turn_to_the_new_account() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env"]}}}).to_string(),
+    );
+    k.open();
+    k.call(&["hire", "eng"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true);
+    let first = agent(&ready, "eng")["execution"].clone();
+    let transcript = PathBuf::from(agent(&ready, "eng")["transcript"].as_str().unwrap());
+    fs::write(&transcript, "{\"turn\":1}\n").unwrap();
+    k.call(&["ticket", "eng", "sleep=3 a long turn"]);
+    k.wait(|s| agent(s, "eng")["busy"] == true);
+
+    k.call(&["move", "eng", "--account", "work"]);
+    // The cook is still in its turn, and Claude keeps writing that turn to the old transcript.
+    let mut old = fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript)
+        .unwrap();
+    std::io::Write::write_all(&mut old, b"{\"turn\":2}\n").unwrap();
+    drop(old);
+    k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != first);
+
+    let copy = fs::canonicalize(k.instance())
+        .unwrap()
+        .join("accounts/work/projects")
+        .join(transcript.parent().unwrap().file_name().unwrap())
+        .join(transcript.file_name().unwrap());
+    assert_eq!(
+        fs::read_to_string(&copy).unwrap(),
+        "{\"turn\":1}\n{\"turn\":2}\n"
+    );
+}
+
+#[test]
+fn a_busy_sous_cuts_over_with_its_conversation_and_queued_work() {
+    let k = Kitchen::new();
+    let account_config = k.home.path().join("work-account");
+    fs::create_dir(&account_config).unwrap();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {
+            "launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"],
+            "config_dir": account_config,
+        }}})
+        .to_string(),
+    );
+    k.open();
+    let instance = k.instance();
+    let lead_id = instance.file_name().unwrap().to_str().unwrap();
+    k.call(&["hire", "worker"]);
+    let ready = k.wait(|s| agent(s, "worker")["ready"] == true);
+    let worker = agent(&ready, "worker");
+    let old = agent(&ready, "sous");
+    let session = old["session"].as_str().unwrap();
+    let transcript = Path::new(old["transcript"].as_str().unwrap());
+    let transcript_text =
+        "{\"type\":\"user\",\"message\":{\"content\":\"Continue the saved work\"}}\n";
+    fs::write(transcript, transcript_text).unwrap();
+
+    let peer = k.home.path().join("peer");
+    fs::create_dir(&peer).unwrap();
+    let out = k
+        .command()
+        .current_dir(&peer)
+        .args(["open", "--detach"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let question = k.call(&["ticket", "sous", "Question for peer", "--kitchen", "peer"]);
+    let question_id = question["ticket"].as_str().unwrap();
+    let from_peer = |work, options: &[&str]| {
+        let out = k
+            .command()
+            .current_dir(&peer)
+            .args(["--kitchen-id", lead_id, "ticket", "sous", work])
+            .args(options)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+        response["ticket"].as_str().unwrap().to_owned()
+    };
+
+    // Hold the accepted turn until its process exits, independent of machine speed.
+    fs::write(k.home.path().join("hold-sous-turn"), "").unwrap();
+    let active = k.call(&["ticket", "sous", "HOLD_SOUS_TURN"])["ticket"].clone();
+    k.wait(|s| {
+        agent(s, "sous")["busy"] == true
+            && s["tickets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["full_id"] == active && t["status"] == "completed")
+    });
+    let reply = from_peer("QUEUED_PEER_ANSWER", &["--reply-to", question_id]);
+    let followup = from_peer("QUEUED_PEER_QUESTION", &[]);
+    let worker_ticket = k.call(&["ticket", "worker", "PRESERVE_UNREAD_REPORT"])["ticket"].clone();
+    let before = k.wait(|s| {
+        s["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["ticket"] == worker_ticket)
+    });
+    let report = before["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["ticket"] == worker_ticket)
+        .unwrap();
+    assert!(report["sent_to"].is_null());
+    assert_eq!(report["acknowledged"], false);
+
+    k.call(&["move", "--cutover", "--account", "work", "--", "sous"]);
+    let after = k.wait(|s| {
+        agent(s, "sous")["execution"] != old["execution"]
+            && s["tickets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["full_id"] == followup && t["status"] == "completed")
+            && s["reports"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["full_id"] == report["full_id"] && r["sent_to"] == session)
+    });
+    let sous = agent(&after, "sous");
+    assert_eq!(sous["session"], session);
+    assert_eq!(sous["account"], "work");
+    assert_eq!(agent(&after, "worker")["execution"], worker["execution"]);
+    assert_eq!(agent(&after, "worker")["handle"], worker["handle"]);
+    assert!(
+        after["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["full_id"] == report["full_id"] && r["acknowledged"] == false)
+    );
+
+    let dir = instance
+        .join("agents")
+        .join(sous["execution"].as_str().unwrap());
+    let args: Vec<String> =
+        serde_json::from_slice(&fs::read(dir.join("launch-args.json")).unwrap()).unwrap();
+    assert!(
+        args.windows(2)
+            .any(|pair| pair[0] == "--resume" && pair[1] == session)
+    );
+    let env: Value =
+        serde_json::from_slice(&fs::read(dir.join("launch-env.json")).unwrap()).unwrap();
+    assert_eq!(env["PROFILE_SENTINEL"], "work");
+    let launched_config = Path::new(env["CLAUDE_CONFIG_DIR"].as_str().unwrap());
+    assert_eq!(
+        fs::canonicalize(launched_config).unwrap(),
+        fs::canonicalize(account_config).unwrap()
+    );
+    let copied = launched_config
+        .join("projects")
+        .join(transcript.parent().unwrap().file_name().unwrap())
+        .join(transcript.file_name().unwrap());
+    assert_eq!(fs::read_to_string(copied).unwrap(), transcript_text);
+
+    let tickets = after["tickets"].as_array().unwrap();
+    let accepted = tickets.iter().find(|t| t["full_id"] == active).unwrap();
+    assert_eq!(accepted["status"], "completed");
+    let answered = tickets.iter().find(|t| t["full_id"] == reply).unwrap();
+    assert_eq!(answered["status"], "completed");
+    assert_eq!(answered["reply_to"], question_id);
+    let queried = tickets.iter().find(|t| t["full_id"] == followup).unwrap();
+    assert_eq!(queried["origin"], answered["origin"]);
+    let received = fs::read_to_string(dir.join("received.jsonl")).unwrap();
+    assert!(!received.contains("HOLD_SOUS_TURN"), "{received}");
+    assert!(
+        received.contains("Continue the interrupted work from this conversation."),
+        "{received}"
+    );
+    assert!(received.contains("PRESERVE_UNREAD_REPORT"), "{received}");
+    let answer = received.find("QUEUED_PEER_ANSWER").unwrap();
+    let question = received.find("QUEUED_PEER_QUESTION").unwrap();
+    assert!(answer < question, "{received}");
+    assert!(
+        received.contains(&format!("Answer to your ticket {question_id}")),
+        "{received}"
+    );
+    assert!(
+        received.contains(&format!("--reply-to {followup}")),
+        "{received}"
+    );
+}
+
+/// The `--model` its sous was last launched with.
+fn lead_model_flag(k: &Kitchen, s: &Value) -> Option<String> {
+    let execution = agent(s, "sous")["execution"].as_str().unwrap();
+    let path = k
+        .instance()
+        .join(format!("agents/{execution}/launch-args.json"));
+    let args: Vec<String> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let mut pairs = args.windows(2);
+    pairs.find(|p| p[0] == "--model").map(|p| p[1].clone())
+}
+/// A kitchen whose sous runs on the `work` account, and that sous. The account's launcher starts it
+/// with what `sentinel` holds.
+fn open_on_work_account(k: &Kitchen) -> Value {
+    fs::write(k.home.path().join("sentinel"), "right").unwrap();
+    let script = format!(
+        "PROFILE_SENTINEL=$(cat '{}') exec \"$@\"",
+        k.home.path().join("sentinel").display()
+    );
+    let work = json!({"launcher": ["/bin/sh", "-c", script, "sh"]});
+    write_global(k, json!({"accounts": {"work": work}}).to_string());
+    k.open();
+    let first = agent(&k.call(&["status", "--full"]), "sous").clone();
+    fs::write(first["transcript"].as_str().unwrap(), "{}\n").unwrap();
+    k.call(&["move", "--cutover", "--account", "work", "--", "sous"]);
+    let ready =
+        k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "sous")["account"] == "work");
+    agent(&ready, "sous").clone()
+}
+
+#[test]
+fn a_busy_sous_changes_model_and_back_keeping_its_account_conversation_and_queue() {
+    let k = Kitchen::new();
+    let lead = open_on_work_account(&k);
+    fs::write(k.home.path().join("hold-sous-turn"), "").unwrap();
+    k.call(&["ticket", "sous", "HOLD_SOUS_TURN"]);
+    k.wait(|s| agent(s, "sous")["busy"] == true);
+    let queued = k.call(&["ticket", "sous", "SENT_DURING_THE_SWITCH"])["ticket"].clone();
+
+    let told = k.call(&["lead-model", "opus"]);
+    assert_eq!((&told["from"], &told["to"]), (&Value::Null, &json!("opus")));
+    let after = k.wait(|s| {
+        let mut tickets = s["tickets"].as_array().unwrap().iter();
+        agent(s, "sous")["cutover"].is_null()
+            && tickets.any(|t| t["full_id"] == queued && t["status"] == "completed")
+    });
+    let sous = agent(&after, "sous");
+    assert_eq!(lead_model_flag(&k, &after).as_deref(), Some("opus"));
+    assert_eq!(
+        (&sous["model"], &sous["account"]),
+        (&json!("opus"), &json!("work"))
+    );
+    assert_eq!(sous["session"], lead["session"]);
+    let received = k.instance().join(format!(
+        "agents/{}/received.jsonl",
+        sous["execution"].as_str().unwrap()
+    ));
+    let received = fs::read_to_string(received).unwrap();
+    assert!(
+        received.contains("Your model changed while you were working."),
+        "{received}"
+    );
+    assert!(received.contains("SENT_DURING_THE_SWITCH"), "{received}");
+
+    let again = k.command().args(["lead-model", "opus"]).output().unwrap();
+    let error = String::from_utf8_lossy(&again.stderr);
+    assert!(error.contains("already runs on that model"), "{error}");
+
+    // Changing the account keeps the model, and `default` is saved, so later resumes name it too.
+    k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "sous")["busy"] == false);
+    k.call(&["move", "--cutover", "--", "sous"]);
+    let own =
+        k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "sous")["account"].is_null());
+    assert_eq!(lead_model_flag(&k, &own).as_deref(), Some("opus"));
+    k.call(&["lead-model", "default"]);
+    let back =
+        k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "sous")["model"] == "default");
+    // Resumed without the flag, Claude would stay on opus.
+    assert_eq!(lead_model_flag(&k, &back).as_deref(), Some("default"));
+    assert_eq!(agent(&back, "sous")["session"], lead["session"]);
+}
+
+#[test]
+fn a_model_change_that_loses_the_conversation_is_undone_by_open_resume() {
+    let k = Kitchen::new();
+    let lead = open_on_work_account(&k);
+    let sentinel = k.home.path().join("sentinel");
+    fs::write(k.home.path().join("hold-sous-turn"), "").unwrap();
+    k.call(&["ticket", "sous", "HOLD_SOUS_TURN"]);
+    k.wait(|s| agent(s, "sous")["busy"] == true);
+    let queued = k.call(&["ticket", "sous", "WORK_AFTER_RECOVERY"])["ticket"].clone();
+    fs::write(&sentinel, "wrong-session").unwrap();
+    k.call(&["lead-model", "opus"]);
+    let failed = k.wait(|s| {
+        let mut rows = s["agents"].as_array().unwrap().iter();
+        agent(s, "sous")["cutover"]["phase"] == "failed"
+            && rows.any(|a| a["agent"]["name"] == "sous" && a["alive"] == false)
+    });
+    assert!(
+        agent(&failed, "sous")["model"].is_null(),
+        "still reports the model it had"
+    );
+    let why = agent(&failed, "sous")["blocked"]["reason"]
+        .as_str()
+        .unwrap();
+    assert!(why.contains("kitchen lead-model MODEL"), "{why}");
+
+    fs::write(&sentinel, "right").unwrap();
+    k.call(&["open", "--resume", "--detach"]);
+    let resumed = k.wait(|s| {
+        let mut tickets = s["tickets"].as_array().unwrap().iter();
+        tickets.any(|t| t["full_id"] == queued && t["status"] == "completed")
+    });
+    let sous = agent(&resumed, "sous");
+    assert!(sous["cutover"].is_null(), "{sous}");
+    assert!(sous["model"].is_null());
+    assert_eq!(lead_model_flag(&k, &resumed), None);
+    let received = k.instance().join(format!(
+        "agents/{}/received.jsonl",
+        sous["execution"].as_str().unwrap()
+    ));
+    let received = fs::read_to_string(received).unwrap();
+    assert!(received.contains("Your model changed"), "{received}");
+    assert_eq!(
+        (&sous["account"], &sous["session"]),
+        (&json!("work"), &lead["session"])
+    );
+}
+
+#[test]
+fn an_account_change_after_a_failed_model_change_drops_the_model_and_is_told_as_one() {
+    let k = Kitchen::new();
+    open_on_work_account(&k);
+    fs::write(k.home.path().join("hold-sous-turn"), "").unwrap();
+    k.call(&["ticket", "sous", "HOLD_SOUS_TURN"]);
+    k.wait(|s| agent(s, "sous")["busy"] == true);
+    fs::write(k.home.path().join("sentinel"), "wrong-session").unwrap();
+    k.call(&["lead-model", "opus"]);
+    k.wait(|s| agent(s, "sous")["cutover"]["phase"] == "failed");
+
+    k.call(&["move", "--cutover", "--", "sous"]);
+    let after =
+        k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "sous")["account"].is_null());
+    assert!(agent(&after, "sous")["model"].is_null());
+    assert_eq!(lead_model_flag(&k, &after), None);
+    let received = k.instance().join(format!(
+        "agents/{}/received.jsonl",
+        agent(&after, "sous")["execution"].as_str().unwrap()
+    ));
+    k.wait(|_| fs::read_to_string(&received).is_ok_and(|r| r.contains("Your account changed")));
+}
+
+/// Every text turn asked of `thread`, the role turn first.
+fn codex_turns(mock: &codex_mock::Server, thread: &Value) -> Vec<Value> {
+    let requests = mock.requests().into_iter();
+    requests
+        .filter(|r| r["method"] == "turn/start" && r["params"]["threadId"] == *thread)
+        .map(|r| r["params"].clone())
+        .collect()
+}
+fn turn_text(turn: &Value) -> &str {
+    turn["input"][0]["text"].as_str().unwrap()
+}
+/// Whether the sous leads on `backend`, with no switch left.
+fn leads_on(s: &Value, backend: &str) -> bool {
+    let sous = agent(s, "sous");
+    s["lead_switch"].is_null() && sous["backend"] == backend && sous["ready"] == true
+}
+fn received_by_sous(k: &Kitchen, s: &Value) -> String {
+    let execution = agent(s, "sous")["execution"].as_str().unwrap();
+    let path = k
+        .instance()
+        .join(format!("agents/{execution}/received.jsonl"));
+    fs::read_to_string(path).unwrap_or_default()
+}
+#[test]
+fn a_sous_moves_to_codex_and_back_with_its_queue_its_reports_and_a_handoff() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let lead = open_on_work_account(&k);
+    let said = [
+        json!({"type":"user","timestamp":"2026-01-01T00:00:00Z","message":{"content":"SHIP_THE_BLUE_BUTTON"}}),
+        json!({"type":"assistant","timestamp":"2026-01-01T00:00:01Z","message":{"content":[{"type":"text","text":"I asked eng to paint it."}]}}),
+    ];
+    let transcript = lead["transcript"].as_str().unwrap();
+    fs::write(transcript, format!("{}\n{}\n", said[0], said[1])).unwrap();
+    k.call(&["hire", "eng"]);
+    fs::write(k.home.path().join("hold-sous-turn"), "").unwrap();
+    k.call(&["ticket", "sous", "HOLD_SOUS_TURN"]);
+    k.wait(|s| agent(s, "sous")["busy"] == true);
+    let waiting = k.call(&["ticket", "sous", "SENT_TO_THE_CLAUDE_SOUS"])["ticket"].clone();
+    k.call(&["ticket", "eng", "PAINT_IT"]);
+    k.wait(|s| !s["reports"].as_array().unwrap().is_empty());
+
+    // The Claude sous never runs another turn: its usage may be why it is replaced.
+    let told = k.call(&["lead-model", "--backend", "codex", "sol"]);
+    assert_eq!(
+        (&told["from"], &told["to"]),
+        (&json!("claude"), &json!("codex"))
+    );
+    let on_codex = k.wait(|s| {
+        leads_on(s, "codex")
+            && ticket_status(s, &waiting) == "completed"
+            && !s["reports"][0]["sent_to"].is_null()
+            && agent(s, "sous")["busy"] == false
+    });
+    let sous = agent(&on_codex, "sous").clone();
+    assert_eq!(
+        (&sous["model"], &sous["account"]),
+        (&json!("sol"), &Value::Null)
+    );
+    let turns = codex_turns(&mock, &sous["session"]);
+    let texts: Vec<_> = turns.iter().map(turn_text).collect();
+    assert!(
+        texts[0].starts_with("You are the Sous Chef."),
+        "{}",
+        texts[0]
+    );
+    assert!(texts[0].contains("kitchen reports --ack"), "{}", texts[0]);
+    let handoff = k.instance().join("notes/sous-handoff.md");
+    assert!(texts[1].contains(handoff.to_str().unwrap()), "{}", texts[1]);
+    assert!(
+        texts[2].contains("From: outside\nSENT_TO_THE_CLAUDE_SOUS"),
+        "{}",
+        texts[2]
+    );
+    assert!(
+        texts[3].contains("Cook eng") && texts[3].contains("PAINT_IT"),
+        "{}",
+        texts[3]
+    );
+    assert_eq!(texts.len(), 4, "{texts:?}");
+    // Without network access its commands can't reach kitchen's socket.
+    assert!(
+        turns
+            .iter()
+            .all(|t| t["sandboxPolicy"]["networkAccess"] == true)
+    );
+    let written = fs::read_to_string(&handoff).unwrap();
+    for part in [
+        "moved from Claude to Codex",
+        "in the middle of a turn",
+        "SHIP_THE_BLUE_BUTTON",
+        "I asked eng to paint it.",
+        "SENT_TO_THE_CLAUDE_SOUS",
+        "`eng`: role _default, on Claude",
+    ] {
+        assert!(written.contains(part), "no {part:?} in {written}");
+    }
+    let reports = on_codex["reports"].as_array().unwrap();
+    assert!(reports.iter().all(|r| r["cook"] == "eng"), "{reports:?}");
+
+    // And back, from the middle of a turn.
+    let session = sous["session"].as_str().unwrap();
+    let day = k.home.path().join(".codex/sessions/2026/01/01");
+    fs::create_dir_all(&day).unwrap();
+    let item = json!({"type":"event_msg","timestamp":"2026-01-01T00:00:02Z","payload":{"type":"item_completed","item":{"type":"AgentMessage","content":[{"type":"Text","text":"SAID_ON_CODEX"}]}}});
+    fs::write(
+        day.join(format!("rollout-1-{session}.jsonl")),
+        format!("{item}\n"),
+    )
+    .unwrap();
+    k.call(&["ticket", "sous", "LONG_TURN sleep=5"]);
+    k.wait(|s| agent(s, "sous")["busy"] == true);
+    let later = k.call(&["ticket", "sous", "SENT_TO_THE_CODEX_SOUS"])["ticket"].clone();
+    k.call(&["lead-model", "--backend", "claude"]);
+    let back = k.wait(|s| {
+        leads_on(s, "claude")
+            && ticket_status(s, &later) == "completed"
+            && received_by_sous(&k, s).contains("PAINT_IT")
+    });
+    let sous = agent(&back, "sous");
+    assert_eq!(sous["account"], "work", "as it was before Codex");
+    assert_ne!(sous["session"], lead["session"]);
+    let received = received_by_sous(&k, &back);
+    assert!(received.contains(handoff.to_str().unwrap()), "{received}");
+    assert!(received.contains("SENT_TO_THE_CODEX_SOUS"), "{received}");
+    let written = fs::read_to_string(&handoff).unwrap();
+    for part in [
+        "moved from Codex to Claude",
+        "in the middle of a turn",
+        "SAID_ON_CODEX",
+    ] {
+        assert!(written.contains(part), "no {part:?} in {written}");
+    }
+    let requests = mock.requests();
+    let asked = |method: &str| {
+        requests
+            .iter()
+            .any(|r| r["method"] == method && r["params"]["threadId"] == session)
+    };
+    assert!(asked("turn/interrupt") && asked("thread/archive"));
+}
+
+#[test]
+fn a_codex_sous_that_cannot_start_leaves_the_claude_one_leading() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let lead = open_on_work_account(&k);
+    // Codex answers, so the old sous is stopped, and then it won't take the role.
+    mock.reject(&["turn/start"]);
+    k.call(&["lead-model", "--backend", "codex"]);
+    let back = k.wait(|s| {
+        leads_on(s, "claude")
+            && received_by_sous(&k, s).contains("could not start the sous on Codex")
+    });
+    let sous = agent(&back, "sous");
+    assert_eq!(
+        (&sous["session"], &sous["account"]),
+        (&lead["session"], &json!("work"))
+    );
+    assert_ne!(sous["execution"], lead["execution"]);
+    let received = received_by_sous(&k, &back);
+    assert!(received.contains("rejected turn/start"), "{received}");
+    k.call(&["ticket", "sous", "STILL_LEADING"]);
+    k.wait(|s| received_by_sous(&k, s).contains("STILL_LEADING"));
+}
+
+#[test]
+fn a_move_to_a_codex_that_does_not_answer_is_refused_before_the_sous_stops() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let lead = open_on_work_account(&k);
+    mock.reject(&["model/list"]);
+    let refused = |args: &[&str], why: &str| {
+        let out = k.command().args(args).output().unwrap();
+        let error = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success() && error.contains(why), "{error}");
+    };
+    refused(
+        &["lead-model", "--backend", "codex", "sol"],
+        "rejected model/list",
+    );
+    refused(&["lead-model", "--backend", "agy"], "claude or codex");
+    refused(
+        &["lead-model", "--backend", "claude"],
+        "already runs on Claude",
+    );
+    refused(
+        &["lead-model", "--backend", "codex", "opus"],
+        "other backend",
+    );
+    let after = k.call(&["status", "--full"]);
+    assert!(after["lead_switch"].is_null());
+    assert_eq!(agent(&after, "sous")["execution"], lead["execution"]);
+}
+
+#[test]
+fn a_claude_sous_that_cannot_start_leaves_the_codex_one_leading() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    k.call(&["open", "--backend", "codex", "--detach"]);
+    let lead = agent(&k.wait(|s| leads_on(s, "codex")), "sous").clone();
+    fs::write(k.home.path().join("exit-start"), "").unwrap();
+    k.call(&["lead-model", "--backend", "claude"]);
+    let back =
+        k.wait(|s| leads_on(s, "codex") && agent(s, "sous")["execution"] != lead["execution"]);
+    assert_eq!(agent(&back, "sous")["session"], lead["session"]);
+    k.wait(|_| {
+        codex_turns(&mock, &lead["session"])
+            .iter()
+            .any(|t| turn_text(t).contains("could not start the sous on Claude"))
+    });
+}
+
+#[test]
+fn a_kitchen_opens_on_codex_and_resumes_the_same_conversation() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    k.call(&["open", "--backend", "codex", "--model", "sol", "--detach"]);
+    // The command returns once the sous can take tickets.
+    let lead = agent(&k.call(&["status", "--full"]), "sous").clone();
+    assert_eq!(
+        (&lead["ready"], &lead["backend"]),
+        (&json!(true), &json!("codex"))
+    );
+    k.call(&["ticket", "sous", "BEFORE"]);
+    k.wait(|s| agent(s, "sous")["busy"] == false && ticket_done(s, "BEFORE"));
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    let listed = k.call(&["ls"]);
+    assert_eq!(listed["kitchens"][0]["resumable"], true, "{listed}");
+    k.call(&["open", "--resume", "--detach"]);
+    let resumed = k.wait(|s| leads_on(s, "codex"));
+    assert_eq!(agent(&resumed, "sous")["session"], lead["session"]);
+    k.call(&["ticket", "sous", "AFTER"]);
+    k.wait(|s| ticket_done(s, "AFTER"));
+    let turns = codex_turns(&mock, &lead["session"]);
+    assert!(turn_text(turns.last().unwrap()).ends_with("AFTER"));
+    assert!(resumed["reports"].as_array().unwrap().is_empty());
+
+    // Another model needs no restart: Codex takes one with each turn.
+    let out = k.command().args(["lead-model", "opus"]).output().unwrap();
+    assert!(!out.status.success());
+    k.call(&["lead-model", "gpt-6-astra"]);
+    k.call(&["ticket", "sous", "ON_ASTRA"]);
+    k.wait(|s| ticket_done(s, "ON_ASTRA"));
+    let turns = codex_turns(&mock, &lead["session"]);
+    assert_eq!(turns.last().unwrap()["model"], "gpt-6-astra");
+
+    let out = (k.command().args(["open", "--backend", "codex", "--detach"]))
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("already has a sous"), "{error}");
+}
+fn ticket_done(s: &Value, text: &str) -> bool {
+    let mut tickets = s["tickets"].as_array().unwrap().iter();
+    tickets.any(|t| t["text"] == text && t["status"] == "completed")
+}
+
+/// Runs a command that must fail, and returns what it said.
+fn refusal_of(k: &Kitchen, args: &[&str]) -> String {
+    let out = k.command().args(args).output().unwrap();
+    assert!(!out.status.success(), "{args:?} worked");
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+fn open_on_codex(k: &Kitchen) -> Value {
+    k.call(&["open", "--backend", "codex", "--detach"]);
+    agent(&k.wait(|s| leads_on(s, "codex")), "sous").clone()
+}
+
+#[test]
+fn a_sous_that_has_exited_moves_to_codex() {
+    let k = Kitchen::new();
+    let _mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    k.open();
+    let s = k.call(&["status", "--full"]);
+    kill_hard(hosted(agent(&s, "sous")));
+    k.wait(|s| agent(s, "sous")["ready"] == false);
+    k.call(&["lead-model", "--backend", "codex"]);
+    k.wait(|s| leads_on(s, "codex"));
+}
+
+#[test]
+fn a_kitchen_whose_claude_sous_cannot_resume_moves_to_codex() {
+    let k = Kitchen::new();
+    let _mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    fs::create_dir_all(k.home.path().join(".claude")).unwrap();
+    k.open();
+    let s = k.call(&["status", "--full"]);
+    fs::write(agent(&s, "sous")["transcript"].as_str().unwrap(), "{}\n").unwrap();
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    fs::write(k.home.path().join(".claude/signed-out"), "").unwrap();
+    refusal_of(&k, &["open", "--resume", "--detach"]);
+    k.call(&["lead-model", "--backend", "codex"]);
+    k.wait(|s| leads_on(s, "codex"));
+    k.call(&["open", "--resume", "--detach"]);
+}
+
+#[test]
+fn what_codex_refuses_or_loses_still_reaches_the_sous() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let lead = open_on_codex(&k);
+    k.call(&["hire", "eng"]);
+    // Refused, so nothing started: it all waits, and nobody is told that it was lost.
+    mock.reject(&["turn/start"]);
+    let first = k.call(&["ticket", "sous", "T_ONE"])["ticket"].clone();
+    let second = k.call(&["ticket", "sous", "T_TWO"])["ticket"].clone();
+    k.call(&["ticket", "eng", "REFUSED_WORK"]);
+    k.wait(|s| !s["reports"].as_array().unwrap().is_empty());
+    thread::sleep(MANY_TICKS);
+    let s = k.call(&["status", "--full"]);
+    assert_eq!(ticket_status(&s, &first), "queued");
+    assert_eq!(ticket_status(&s, &second), "queued");
+    assert_eq!(
+        s["reports"].as_array().unwrap().len(),
+        1,
+        "{}",
+        s["reports"]
+    );
+    mock.reject(&[]);
+    let turns = |text: &str| {
+        let sent = codex_turns(&mock, &lead["session"]);
+        let mut sent = sent.iter().map(|t| turn_text(t).to_owned());
+        sent.by_ref().filter(|t| t.contains(text)).count()
+    };
+    let s = k.wait(|s| !s["reports"][0]["sent_to"].is_null() && turns("REFUSED_WORK") > 0);
+    let sent = codex_turns(&mock, &lead["session"]);
+    let last = |text: &str| sent.iter().rposition(|t| turn_text(t).contains(text));
+    assert!(last("T_ONE") < last("T_TWO") && last("T_TWO") < last("REFUSED_WORK"));
+    assert_eq!(ticket_status(&s, &first), "completed");
+    assert_eq!(ticket_status(&s, &second), "completed");
+    assert_eq!(
+        s["reports"].as_array().unwrap().len(),
+        1,
+        "{}",
+        s["reports"]
+    );
+
+    // Codex takes this one and hangs up, so it isn't sent again: the sous is pointed to it.
+    mock.drop_answer("LOST_WORK");
+    k.call(&["ticket", "eng", "LOST_WORK"]);
+    k.wait(|_| turns("Kitchen can't tell whether you got report") == 1);
+    thread::sleep(MANY_TICKS);
+    assert_eq!(turns("LOST_WORK"), 1);
+}
+
+#[test]
+fn a_sous_whose_conversation_is_gone_keeps_its_queue_after_a_failed_move() {
+    for from in ["claude", "codex"] {
+        let k = Kitchen::new();
+        let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+        let to = if from == "claude" {
+            k.open();
+            let s = k.call(&["status", "--full"]);
+            let _ = fs::remove_file(agent(&s, "sous")["transcript"].as_str().unwrap());
+            fs::write(k.home.path().join("hold-sous-turn"), "").unwrap();
+            k.call(&["ticket", "sous", "HOLD_SOUS_TURN"]);
+            mock.reject(&["turn/start"]);
+            "codex"
+        } else {
+            open_on_codex(&k);
+            k.call(&["ticket", "sous", "LONG_TURN sleep=5"]);
+            mock.reject(&["thread/resume"]);
+            fs::write(k.home.path().join("exit-start"), "").unwrap();
+            "claude"
+        };
+        let lead = agent(&k.wait(|s| agent(s, "sous")["busy"] == true), "sous").clone();
+        let waiting = k.call(&["ticket", "sous", "NEVER_SENT"])["ticket"].clone();
+        k.call(&["lead-model", "--backend", to]);
+        // Neither sous can start, so it stays stopped, with its conversation and its queue.
+        let s = k.wait(|s| agent(s, "sous")["blocked"]["id"] == "startup");
+        let sous = agent(&s, "sous");
+        assert_eq!(
+            (&sous["backend"], &sous["session"]),
+            (&json!(from), &lead["session"])
+        );
+        assert_eq!(ticket_status(&s, &waiting), "queued", "{from}");
+        let said = sous["blocked"]["reason"].as_str().unwrap();
+        assert!(said.contains("kitchen open --resume"), "{said}");
+        let error = refusal_of(&k, &["open", "--detach"]);
+
+        // What it names starts a new conversation, and the queue goes there.
+        let s = if from == "claude" {
+            for text in [said, &error] {
+                assert!(text.contains("kitchen start-over"), "{text}");
+            }
+            let over = k.call(&["start-over"]);
+            assert_eq!(over["code"], "started_over", "{over}");
+            k.call(&["start-delivery", over["attempt"].as_str().unwrap()]);
+            k.wait(|s| ticket_status(s, &waiting) == "completed")
+        } else {
+            for text in [said, &error, &refusal_of(&k, &["start-over"])] {
+                assert!(text.contains("lead-model --backend claude"), "{text}");
+            }
+            fs::remove_file(k.home.path().join("exit-start")).unwrap();
+            k.call(&["lead-model", "--backend", "claude"]);
+            k.wait(|s| leads_on(s, "claude") && ticket_status(s, &waiting) == "completed")
+        };
+        assert_ne!(agent(&s, "sous")["session"], lead["session"], "{from}");
+        let received = received_by_sous(&k, &s);
+        assert!(received.contains("NEVER_SENT"), "{received}");
+        assert!(received.contains("sous-handoff.md"), "{received}");
+    }
+}
+
+#[test]
+fn a_stopped_kitchen_whose_codex_conversation_is_gone_moves_to_claude_as_it_says() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let lead = open_on_codex(&k);
+    suspend(&k);
+    mock.reject(&["thread/resume"]);
+    for args in [&["open", "--detach"][..], &["start-over"]] {
+        let said = refusal_of(&k, args);
+        let (first, then) = (
+            said.find("kitchen open --resume"),
+            said.find("kitchen lead-model --backend claude"),
+        );
+        assert!(first.is_some() && first < then, "{said}");
+    }
+    let said = refusal_of(&k, &["open", "--resume", "--detach"]);
+    assert!(said.contains("lead-model --backend claude"), "{said}");
+    k.call(&["lead-model", "--backend", "claude"]);
+    let s = k.wait(|s| leads_on(s, "claude"));
+    assert_ne!(agent(&s, "sous")["session"], lead["session"]);
+}
+
+#[test]
+fn a_codex_turn_that_could_not_be_stopped_is_stopped_later_or_reported() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let lead = open_on_codex(&k);
+    k.call(&["ticket", "sous", "LONG_TURN sleep=5"]);
+    let busy = k.wait(|s| agent(s, "sous")["prompt"].is_string());
+    let turn = agent(&busy, "sous")["prompt"].clone();
+    mock.reject(&["turn/interrupt"]);
+    k.call(&["lead-model", "--backend", "claude"]);
+    k.wait(|s| leads_on(s, "claude"));
+    let interrupts = || {
+        let requests = mock.requests().into_iter();
+        let ours =
+            requests.filter(|r| r["method"] == "turn/interrupt" && r["params"]["turnId"] == turn);
+        ours.count()
+    };
+    k.wait(|_| interrupts() == 2);
+    let handoff = fs::read_to_string(k.instance().join("notes/sous-handoff.md")).unwrap();
+    assert!(
+        handoff.contains("didn't confirm that it stopped"),
+        "{handoff}"
+    );
+    assert_ne!(lead["session"], Value::Null);
+}
+
+/// How many turns of `thread` were asked for with `text` in them.
+fn turns_with(mock: &codex_mock::Server, thread: &Value, text: &str) -> usize {
+    let turns = codex_turns(mock, thread);
+    turns.iter().filter(|t| turn_text(t).contains(text)).count()
+}
+
+#[test]
+fn one_message_codex_refuses_holds_nothing_else_up() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let lead = open_on_codex(&k);
+    k.call(&["hire", "eng"]);
+    mock.reject_text("TOO_LONG");
+    let long = k.call(&["ticket", "sous", "TOO_LONG"])["ticket"].clone();
+    let refused = k.wait(|s| agent(s, "sous")["blocked"]["id"] == "codex-refuses");
+    let why = agent(&refused, "sous")["blocked"]["reason"].as_str();
+    assert!(why.unwrap().contains("maximum length"), "{refused}");
+    let brief = k.call(&["status"]);
+    let rows = brief["agents"].as_array().unwrap();
+    let row = rows.iter().find(|a| a["name"] == "sous").unwrap();
+    assert_eq!(
+        (&row["state"], &row["blocked"]["id"]),
+        (&json!("blocked"), &json!("codex-refuses"))
+    );
+    let short = k.call(&["ticket", "sous", "SHORT"])["ticket"].clone();
+    let s =
+        k.wait(|s| ticket_status(s, &short) == "completed" && ticket_status(s, &long) != "queued");
+    assert_eq!(ticket_status(&s, &long), "interrupted");
+    k.wait(|_| {
+        turns_with(
+            &mock,
+            &lead["session"],
+            "Codex refused this ticket and took others",
+        ) == 1
+    });
+
+    // The same for a report, which stays in kitchen reports.
+    k.call(&["ticket", "eng", "TOO_LONG"]);
+    k.call(&["ticket", "eng", "NEXT_ONE"]);
+    let s = k.wait(|s| {
+        turns_with(&mock, &lead["session"], "Codex refused to hand you report") == 1
+            && turns_with(&mock, &lead["session"], "NEXT_ONE") == 1
+            && agent(s, "sous")["blocked"].is_null()
+    });
+    let reports = s["reports"].as_array().unwrap();
+    let refused = |r: &&Value| {
+        let sent = r["sent_to"].as_str().unwrap_or_default();
+        sent.starts_with("refused by Codex")
+    };
+    assert_eq!(reports.iter().filter(refused).count(), 1, "{reports:?}");
+}
+
+#[test]
+fn a_ticket_codex_refuses_can_be_withdrawn_and_is_not_offered_again() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let lead = open_on_codex(&k);
+    mock.reject_text("TOO_LONG");
+    let long = k.call(&["ticket", "sous", "TOO_LONG"])["ticket"].clone();
+    k.wait(|s| agent(s, "sous")["blocked"]["id"] == "codex-refuses");
+    k.call(&["withdraw", long.as_str().unwrap()]);
+    let offered = turns_with(&mock, &lead["session"], "TOO_LONG");
+    let short = k.call(&["ticket", "sous", "SHORT"])["ticket"].clone();
+    let s = k
+        .wait(|s| ticket_status(s, &short) == "completed" && agent(s, "sous")["blocked"].is_null());
+    assert_eq!(ticket_status(&s, &long), "interrupted");
+    thread::sleep(MANY_TICKS);
+    assert_eq!(turns_with(&mock, &lead["session"], "TOO_LONG"), offered);
+    let s = k.call(&["status", "--full"]);
+    assert!(s["reports"].as_array().unwrap().is_empty(), "{s}");
+}
+
+#[test]
+fn the_handoff_leaves_out_what_was_withdrawn() {
+    let k = Kitchen::new();
+    let _mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    k.open();
+    k.call(&["hire", "eng"]);
+    fs::write(k.home.path().join("hold-sous-turn"), "").unwrap();
+    k.call(&["ticket", "sous", "HOLD_SOUS_TURN"]);
+    k.call(&["ticket", "eng", "sleep=60 STILL_RUNNING"]);
+    k.wait(|s| agent(s, "sous")["busy"] == true && agent(s, "eng")["busy"] == true);
+    for (to, text) in [("sous", "TAKEN_BACK_1"), ("eng", "TAKEN_BACK_2")] {
+        let id = k.call(&["ticket", to, text])["ticket"].clone();
+        k.call(&["withdraw", id.as_str().unwrap()]);
+    }
+    k.call(&["ticket", "eng", "STILL_WAITING"]);
+    k.call(&["lead-model", "--backend", "codex"]);
+    k.wait(|s| leads_on(s, "codex"));
+    let written = fs::read_to_string(k.instance().join("notes/sous-handoff.md")).unwrap();
+    assert!(!written.contains("TAKEN_BACK"), "{written}");
+    for kept in ["STILL_RUNNING", "STILL_WAITING"] {
+        assert!(written.contains(kept), "{written}");
+    }
+}
+
+#[test]
+fn a_failed_move_to_codex_goes_back_to_the_copy_only_once_that_had_a_turn() {
+    for had_a_turn in [false, true] {
+        let k = Kitchen::new();
+        let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+        let original = move_into_a_copy(&k, |_| ());
+        if had_a_turn {
+            k.call(&["ticket", "sous", "SAID_IN_THE_COPY"]);
+            k.wait(|s| ticket_done(s, "SAID_IN_THE_COPY") && agent(s, "sous")["copy"].is_null());
+        }
+        let before = agent(&k.call(&["status", "--full"]), "sous").clone();
+        assert_eq!(before["copy"].is_null(), had_a_turn, "{before}");
+        assert_eq!(before["session"] != original["session"], had_a_turn);
+        fs::remove_file(k.home.path().join("copy-session")).unwrap();
+        mock.reject(&["turn/start"]);
+        k.call(&["lead-model", "--backend", "codex"]);
+        let back = k.wait(|s| {
+            leads_on(s, "claude")
+                && received_by_sous(&k, s).contains("could not start the sous on Codex")
+        });
+        let sous = agent(&back, "sous");
+        assert_eq!(sous["session"], before["session"], "{had_a_turn}");
+        assert!(sous["copy"].is_null(), "{sous}");
+    }
+}
+
+#[test]
+fn several_messages_codex_refuses_hold_nothing_else_up() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    open_on_codex(&k);
+    mock.reject_text("TOO_LONG");
+    let long = [1, 2, 3].map(|n| {
+        let text = format!("TOO_LONG {n}");
+        k.call(&["ticket", "sous", &text])["ticket"].clone()
+    });
+    let short = k.call(&["ticket", "sous", "SHORT"])["ticket"].clone();
+    k.wait_up_to(20, |s| {
+        ticket_status(s, &short) == "completed"
+            && long.iter().all(|t| ticket_status(s, t) == "interrupted")
+            && agent(s, "sous")["blocked"].is_null()
+    });
+}
+
+#[test]
+fn a_kitchen_reopens_while_codex_refuses_its_sous() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    open_on_codex(&k);
+    k.call(&["hire", "eng"]);
+    mock.reject(&["turn/start"]);
+    k.call(&["ticket", "eng", "WORK"]);
+    let s = k.wait(|s| agent(s, "sous")["blocked"]["id"] == "codex-refuses");
+    suspend(&k);
+    k.call(&["open", "--resume", "--detach"]);
+    k.wait(|s| agent(s, "sous")["blocked"]["id"] == "codex-refuses");
+    let brief = k.call(&["status", "--metadata"]);
+    let rows = brief["agents"].as_array().unwrap();
+    let row = rows.iter().find(|a| a["name"] == "sous").unwrap();
+    assert_eq!(row["state"], "blocked");
+    // With nothing left to hand over, nothing is refused.
+    let report = s["reports"][0]["id"].as_str().unwrap();
+    k.call(&["reports", "--ack", report]);
+    k.wait(|s| agent(s, "sous")["blocked"].is_null());
+}
+
+#[test]
+fn a_turn_codex_never_answers_does_not_hold_the_sous_up_for_good() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let mut open = k.command();
+    open.env("KITCHEN_TEST_CODEX_UNANSWERED_MS", "3000").args([
+        "open",
+        "--backend",
+        "codex",
+        "--detach",
+    ]);
+    assert!(open.output().unwrap().status.success());
+    let lead = agent(&k.wait(|s| leads_on(s, "codex")), "sous").clone();
+    k.call(&["hire", "coder", "--backend", "codex"]);
+    k.wait(|s| agent(s, "coder")["ready"] == true);
+    mock.ignore("NEVER_ANSWERED");
+    // A cook's holds up nothing of the sous's.
+    k.call(&["ticket", "coder", "NEVER_ANSWERED"]);
+    let first = k.call(&["ticket", "sous", "FIRST"])["ticket"].clone();
+    k.wait_up_to(20, |s| ticket_status(s, &first) == "completed");
+    thread::sleep(Duration::from_secs(4));
+    let requests = mock.requests().into_iter();
+    let connections = requests.filter(|r| r["method"] == "initialize").count();
+    assert_eq!(connections, 1);
+    // The sous's own does, until kitchen connects anew.
+    k.call(&["ticket", "sous", "NEVER_ANSWERED"]);
+    let waits = k.call(&["ticket", "sous", "WAITS"])["ticket"].clone();
+    let s = k.wait_up_to(20, |s| agent(s, "sous")["blocked"]["id"] == "codex-refuses");
+    assert_eq!(ticket_status(&s, &waits), "queued");
+    k.wait_up_to(20, |s| {
+        ticket_status(s, &waits) == "completed" && agent(s, "sous")["blocked"].is_null()
+    });
+    assert_eq!(turns_with(&mock, &lead["session"], "NEVER_ANSWERED"), 1);
+}
+
+#[test]
+fn a_model_tier_codex_stops_listing_loses_nothing() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    k.call(&["open", "--backend", "codex", "--model", "sol", "--detach"]);
+    let lead = agent(&k.wait(|s| leads_on(s, "codex")), "sous").clone();
+    mock.no_models(true);
+    // The connection drops, so the tier is looked up again.
+    mock.drop_answer("GOES_OUT");
+    k.call(&["ticket", "sous", "GOES_OUT"]);
+    k.wait(|_| turns_with(&mock, &lead["session"], "GOES_OUT") == 1);
+    let waits = k.call(&["ticket", "sous", "WAITS"])["ticket"].clone();
+    let s = k.wait(|s| {
+        agent(s, "sous")["blocked"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("lists no sol model"))
+    });
+    assert_eq!(ticket_status(&s, &waits), "queued");
+    mock.no_models(false);
+    k.wait(|s| ticket_status(s, &waits) == "completed" && agent(s, "sous")["blocked"].is_null());
+}
+
+#[test]
+fn a_slow_codex_is_left_to_catch_up() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    k.open();
+    mock.stall("You have just taken over", Duration::from_secs(16));
+    k.call(&["lead-model", "--backend", "codex"]);
+    let s = k.wait(|s| s["lead_switch"].is_null() && agent(s, "sous")["backend"] == "codex");
+    let thread = agent(&s, "sous")["session"].clone();
+    let s = k.wait_up_to(20, |s| agent(s, "sous")["blocked"]["id"] == "codex-refuses");
+    // Nothing more is asked of it meanwhile, so kitchen still answers.
+    let asked = Instant::now();
+    k.call(&["status"]);
+    assert!(asked.elapsed() < Duration::from_secs(3), "{s}");
+    k.wait_up_to(20, |s| {
+        agent(s, "sous")["blocked"].is_null() && s["reports"][0]["sent_to"] == thread
+    });
+    // Once as itself, and once quoted in the report that it may not have arrived.
+    assert_eq!(turns_with(&mock, &thread, "You have just taken over"), 2);
+}
+
+#[test]
+fn a_supervisor_killed_while_it_hands_over_a_message_sends_no_report_twice() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let lead = open_on_codex(&k);
+    k.call(&["hire", "eng"]);
+    mock.stall("CUT_OFF", Duration::from_secs(3));
+    k.call(&["ticket", "eng", "CUT_OFF"]);
+    let started = Instant::now();
+    while turns_with(&mock, &lead["session"], "CUT_OFF") == 0 {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(5));
+    }
+    kill_hard(saved_state(&k)["supervisor"]["pid"].as_i64().unwrap());
+    k.call(&["open", "--resume", "--detach"]);
+    k.wait_up_to(20, |_| {
+        turns_with(
+            &mock,
+            &lead["session"],
+            "Kitchen can't tell whether you got report",
+        ) == 1
+    });
+    thread::sleep(MANY_TICKS);
+    assert_eq!(turns_with(&mock, &lead["session"], "CUT_OFF"), 1);
+}
+
+#[test]
+fn a_second_move_keeps_what_the_first_handed_over() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let lead = open_on_work_account(&k);
+    let said = json!({"type":"user","timestamp":"2026-01-01T00:00:00Z","message":{"content":"SHIP_THE_BLUE_BUTTON"}});
+    fs::write(lead["transcript"].as_str().unwrap(), format!("{said}\n")).unwrap();
+    // It checks in, and then Codex takes no turn from it.
+    mock.reject_text("You have just taken over");
+    k.call(&["lead-model", "--backend", "codex"]);
+    k.wait(|s| leads_on(s, "codex") && !agent(s, "sous")["blocked"].is_null());
+    k.call(&["lead-model", "--backend", "claude"]);
+    let s = k.wait(|s| {
+        leads_on(s, "claude") && received_by_sous(&k, s).contains("You have just taken over")
+    });
+    let received = received_by_sous(&k, &s);
+    assert!(
+        !received.contains("Until now the sous ran on Claude"),
+        "{received}"
+    );
+    let notes = k.instance().join("notes");
+    let handoff = fs::read_to_string(notes.join("sous-handoff.md")).unwrap();
+    let earlier = fs::read_dir(&notes).unwrap().map(|e| e.unwrap().path());
+    let earlier = earlier
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("sous-handoff-")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(earlier.len(), 1);
+    assert!(handoff.contains(earlier[0].to_str().unwrap()), "{handoff}");
+    let first = fs::read_to_string(&earlier[0]).unwrap();
+    assert!(first.contains("SHIP_THE_BLUE_BUTTON"), "{first}");
+}
+
+#[test]
+fn the_handoff_reaches_the_new_sous_when_its_connection_drops() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    k.open();
+    mock.drop_answer("You have just taken over");
+    k.call(&["lead-model", "--backend", "codex"]);
+    let s = k.wait(|s| leads_on(s, "codex"));
+    k.wait(|_| {
+        let turns = codex_turns(&mock, &agent(&s, "sous")["session"]);
+        let told = turns
+            .iter()
+            .filter(|t| turn_text(t).contains("You have just taken over"));
+        told.count() == 2
+    });
+}
+
+#[test]
+fn a_kitchen_opened_on_codex_keeps_your_own_login() {
+    let k = Kitchen::new();
+    let _mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    open_on_codex(&k);
+    let saved = saved_state(&k)["own_login"].clone();
+    let s = k.call(&["status", "--full"]);
+    kill_hard(s["supervisor_pid"].as_i64().unwrap());
+    let (claude, codex) = (k.home.path().join("c2"), k.home.path().join("x2"));
+    fs::create_dir_all(&claude).unwrap();
+    fs::create_dir_all(&codex).unwrap();
+    let mut open = k.command();
+    open.env("CLAUDE_CONFIG_DIR", &claude)
+        .env("CODEX_HOME", &codex)
+        .args(["open", "--resume", "--detach"]);
+    assert!(open.output().unwrap().status.success());
+    k.wait(|s| leads_on(s, "codex"));
+    k.call(&["hire", "coder", "--backend", "codex"]);
+    k.call(&["lead-model", "--backend", "claude"]);
+    k.wait(|s| leads_on(s, "claude"));
+    let state = saved_state(&k);
+    for (agent, elsewhere) in [("sous", &claude), ("coder", &codex)] {
+        let folder = state["agents"][agent]["binding"]["folder"]["path"].as_str();
+        assert_ne!(folder.unwrap(), elsewhere.to_str().unwrap(), "{agent}");
+    }
+    assert!(saved["claude"]["path"].is_string(), "{saved}");
+}
+
+#[test]
+fn resume_only_leaves_a_codex_sous_as_it_was_saved() {
+    let k = Kitchen::new();
+    let _mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let lead = open_on_codex(&k);
+    suspend(&k);
+    let state = saved_state(&k);
+    assert!(refusal_of(&k, &["resume-only"]).contains("kitchen open --resume"));
+    let undo = refusal_of(&k, &["recover-change"]);
+    assert!(
+        undo.contains("has no change to undo; kitchen open --resume"),
+        "{undo}"
+    );
+    assert_eq!(saved_state(&k), state);
+    k.call(&["open", "--resume", "--detach"]);
+    let back = k.wait(|s| leads_on(s, "codex"));
+    assert_eq!(agent(&back, "sous")["session"], lead["session"]);
+}
+
+/// A Codex model change is one save with no restart, so there is never one to undo.
+#[test]
+fn a_codex_sous_takes_a_recoverable_model_change_and_has_none_to_undo() {
+    let k = Kitchen::new();
+    let _mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let lead = open_on_codex(&k);
+    assert_eq!(k.call(&["recover-change", "--check"])["code"], "supported");
+    k.call(&["lead-model", "--recoverable", "sol"]);
+    let answer = resume_answer(start_recovery(&k, "recover-change", &[]));
+    assert_eq!(answer["code"], "already_running", "{answer}");
+    let after = k.wait(|s| leads_on(s, "codex"));
+    let sous = agent(&after, "sous");
+    assert_eq!(
+        (&sous["model"], &sous["session"]),
+        (&json!("sol"), &lead["session"])
+    );
+}
+
+/// A move that fails goes back by itself, so undoing a change has to wait for it.
+#[test]
+fn recover_change_leaves_a_sous_on_its_way_to_codex_alone() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    k.open();
+    mock.hold_check_ins(true);
+    k.call(&["lead-model", "--backend", "codex"]);
+    k.wait(|s| s["lead_switch"]["phase"] == "starting");
+    let answer = resume_answer(start_recovery(&k, "recover-change", &[]));
+    assert_eq!(answer["code"], "busy", "{answer}");
+    mock.hold_check_ins(false);
+    k.wait(|s| leads_on(s, "codex"));
+}
+
+#[test]
+fn a_supervisor_killed_while_the_sous_moves_leaves_one_sous_and_the_queue() {
+    for phase in ["stopping", "starting"] {
+        let k = Kitchen::new();
+        let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+        let mut open = k.command();
+        open.env("KITCHEN_TEST_SLOW_STOP", "1")
+            .args(["open", "--detach"]);
+        assert!(open.output().unwrap().status.success());
+        let first = k.call(&["status", "--full"]);
+        let lead = agent(&first, "sous").clone();
+        fs::write(lead["transcript"].as_str().unwrap(), "{}\n").unwrap();
+        let pid = |s: &Value| {
+            let execution = agent(s, "sous")["execution"].as_str().unwrap();
+            fs::read_to_string(k.instance().join(format!("agents/{execution}/sous-pid")))
+                .ok()
+                .and_then(|p| p.parse::<i32>().ok())
+        };
+        let before = k.call(&["status", "--full"]);
+        let old = pid(&before).unwrap();
+        fs::write(k.instance().join("slow-exit"), "3").unwrap();
+        // The new sous doesn't check in before the kill, however slowly the test looks.
+        mock.hold_check_ins(true);
+        k.call(&["lead-model", "--backend", "codex"]);
+        let seen = k.wait(|s| s["lead_switch"]["phase"] == phase);
+        let queued = k.call(&["ticket", "sous", "QUEUED_MIDWAY"])["ticket"].clone();
+        let supervisor = seen["supervisor_pid"].as_i64().unwrap() as i32;
+        unsafe { libc::kill(supervisor, libc::SIGKILL) };
+        let started = Instant::now();
+        while unsafe { libc::kill(supervisor, 0) } == 0 {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(saved_state(&k)["lead_switch"]["phase"], phase);
+        mock.hold_check_ins(false);
+        // It starts a supervisor, which goes on with the move; one that is under way refuses it.
+        let _ = k
+            .command()
+            .args(["open", "--resume", "--detach"])
+            .output()
+            .unwrap();
+        // A check-in that nobody was there to hear is given up on after 30 seconds, and then the
+        // old sous leads again.
+        let started = Instant::now();
+        let after = loop {
+            let s = k.call(&["status", "--full"]);
+            let leads = leads_on(&s, "codex") || leads_on(&s, "claude");
+            // One that was just being handed over may have run, so it is reported, not sent again.
+            let mut reports = s["reports"].as_array().unwrap().iter();
+            let told = reports.any(|r| r["ticket"] == queued && r["outcome"] == "interrupted");
+            if leads && (told || ticket_status(&s, &queued) == "completed") {
+                break s;
+            }
+            assert!(started.elapsed() < Duration::from_secs(50), "{phase}: {s}");
+            thread::sleep(Duration::from_millis(100));
+        };
+        assert_ne!(
+            unsafe { libc::kill(old, 0) },
+            0,
+            "{phase}: the old sous still runs"
+        );
+        let sous = agent(&after, "sous");
+        if sous["backend"] == "claude" {
+            assert_eq!(sous["session"], lead["session"], "{phase}");
+        }
+    }
+}
+
+/// Moves the sous of a kitchen to a login where Claude goes on in a copy of its conversation, and
+/// waits until it has checked in. Returns the kitchen and the sous from before the move.
+fn moved_into_a_copy(before_moving: impl Fn(&Kitchen)) -> (Kitchen, Value) {
+    let k = Kitchen::new();
+    let lead = move_into_a_copy(&k, before_moving);
+    (k, lead)
+}
+fn move_into_a_copy(k: &Kitchen, before_moving: impl Fn(&Kitchen)) -> Value {
+    write_global(
+        k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env"]}}}).to_string(),
+    );
+    k.open();
+    let lead = agent(&k.call(&["status", "--full"]), "sous").clone();
+    fs::write(
+        lead["transcript"].as_str().unwrap(),
+        "Said before the move\n",
+    )
+    .unwrap();
+    before_moving(k);
+    fs::write(k.home.path().join("copy-session"), "").unwrap();
+    k.call(&["move", "--cutover", "--account", "work", "--", "sous"]);
+    k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "sous")["account"] == "work");
+    lead
+}
+
+#[test]
+fn a_sous_moved_into_a_copy_of_its_conversation_goes_on_there_with_its_queue() {
+    let (k, lead) = moved_into_a_copy(|k| {
+        fs::write(k.home.path().join("hold-sous-turn"), "").unwrap();
+        k.call(&["ticket", "sous", "HOLD_SOUS_TURN"]);
+        k.wait(|s| agent(s, "sous")["busy"] == true);
+        k.call(&["ticket", "sous", "SENT_DURING_THE_MOVE"]);
+    });
+    let done = k.wait(|s| {
+        let mut tickets = s["tickets"].as_array().unwrap().iter();
+        agent(s, "sous")["session"] != lead["session"]
+            && agent(s, "sous")["busy"] == false
+            && tickets.all(|t| t["status"] == "completed")
+    });
+    let sous = agent(&done, "sous").clone();
+    assert!(
+        sous["cutover"].is_null() && sous["copy"].is_null(),
+        "{sous}"
+    );
+    let received = k.instance().join(format!(
+        "agents/{}/received.jsonl",
+        sous["execution"].as_str().unwrap()
+    ));
+    let received = fs::read_to_string(received).unwrap();
+    for text in ["Your account changed", "SENT_DURING_THE_MOVE"] {
+        assert_eq!(received.matches(text).count(), 1, "{received}");
+    }
+
+    // The copy is the conversation it comes back to from now on.
+    fs::remove_file(k.home.path().join("copy-session")).unwrap();
+    k.call(&["suspend"]);
+    k.call(&["open", "--resume", "--detach"]);
+    let back = k.wait(|s| {
+        agent(s, "sous")["ready"] == true && agent(s, "sous")["execution"] != sous["execution"]
+    });
+    assert_eq!(agent(&back, "sous")["session"], sous["session"]);
+}
+
+#[test]
+fn a_sous_stopped_before_its_copy_has_a_turn_comes_back_to_the_original_conversation() {
+    let (k, lead) = moved_into_a_copy(|_| ());
+    // The original isn't the new login's, so Claude makes a copy each time it is resumed there.
+    k.call(&["suspend"]);
+    k.call(&["open", "--resume", "--detach"]);
+    let again = k.wait(|s| agent(s, "sous")["ready"] == true);
+    assert_eq!(agent(&again, "sous")["session"], lead["session"]);
+    k.call(&["suspend"]);
+    let answer = resume_only(&k, &[]);
+    assert_eq!(answer["code"], "resumed", "{answer}");
+    let again = k.call(&["status", "--full"]);
+    assert_eq!(agent(&again, "sous")["session"], lead["session"]);
+    fs::remove_file(k.home.path().join("copy-session")).unwrap();
+    k.call(&["suspend"]);
+    let opened = k.call(&["open", "--resume", "--detach"]);
+    assert!(
+        opened.get("warnings").is_none_or(|w| w == &json!([])),
+        "{opened}"
+    );
+    let back = k.wait(|s| agent(s, "sous")["ready"] == true);
+    let sous = agent(&back, "sous");
+    assert_eq!(
+        (&sous["session"], &sous["account"]),
+        (&lead["session"], &json!("work"))
+    );
+}
+
+#[test]
+fn a_copy_whose_file_came_after_the_supervisor_went_is_the_one_resume_only_brings_back() {
+    let (k, _) = moved_into_a_copy(|_| ());
+    let copy = agent(&k.call(&["status", "--full"]), "sous")["copy"].clone();
+    k.call(&["suspend"]);
+    fs::write(copy["transcript"].as_str().unwrap(), "Said in the copy\n").unwrap();
+    fs::remove_file(k.home.path().join("copy-session")).unwrap();
+    let answer = resume_only(&k, &[]);
+    assert_eq!(answer["code"], "resumed", "{answer}");
+    let back = k.call(&["status", "--full"]);
+    assert_eq!(agent(&back, "sous")["session"], copy["session"]);
+}
+
+#[test]
+fn a_report_waiting_when_the_sous_goes_on_in_a_copy_is_told_to_it_once() {
+    let (k, lead) = moved_into_a_copy(|k| {
+        k.call(&["hire", "eng"]);
+        k.wait(|s| agent(s, "eng")["ready"] == true);
+        fs::write(k.home.path().join("hold-sous-turn"), "").unwrap();
+        k.call(&["ticket", "sous", "HOLD_SOUS_TURN"]);
+        k.wait(|s| agent(s, "sous")["busy"] == true);
+        k.call(&["ticket", "eng", "REPORTED_DURING_THE_MOVE"]);
+        k.wait(|s| s["reports"].as_array().is_some_and(|r| !r.is_empty()));
+    });
+    let switched = k.wait(|s| {
+        agent(s, "sous")["session"] != lead["session"] && agent(s, "sous")["busy"] == false
+    });
+    // Another turn after the switch, by when a second telling would have come.
+    k.call(&["ticket", "sous", "AFTER_THE_SWITCH"]);
+    let received = k.instance().join(format!(
+        "agents/{}/received.jsonl",
+        agent(&switched, "sous")["execution"].as_str().unwrap()
+    ));
+    k.wait(|_| fs::read_to_string(&received).is_ok_and(|r| r.contains("AFTER_THE_SWITCH")));
+    std::thread::sleep(Duration::from_secs(1));
+    let received = fs::read_to_string(&received).unwrap();
+    assert_eq!(
+        received.matches("Completed by eng").count(),
+        1,
+        "{received}"
+    );
+}
+
+#[test]
+fn recover_change_mutation_commands_use_recovery_capable_operations() {
+    let k = Kitchen::new();
+    let lead = open_on_work_account(&k);
+    assert_eq!(k.call(&["recover-change", "--check"])["code"], "supported");
+    k.call(&["lead-model", "--recoverable", "opus"]);
+    k.wait(|s| agent(s, "sous")["model"] == "opus" && agent(s, "sous")["cutover"].is_null());
+    k.call(&["move", "--cutover", "--recoverable", "--", "sous"]);
+    let back =
+        k.wait(|s| agent(s, "sous")["account"].is_null() && agent(s, "sous")["cutover"].is_null());
+    assert_eq!(agent(&back, "sous")["session"], lead["session"]);
+    assert_eq!(agent(&back, "sous")["model"], "opus");
+}
+
+#[test]
+fn recover_change_probe_never_starts_or_changes_a_supervisor() {
+    let k = Kitchen::new();
+    k.open();
+    let saved = fs::read(k.instance().join("state.json")).unwrap();
+    let answer = k.call(&["recover-change", "--check"]);
+    assert_eq!(answer["code"], "supported", "{answer}");
+    assert_eq!(fs::read(k.instance().join("state.json")).unwrap(), saved);
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    let saved = fs::read(k.instance().join("state.json")).unwrap();
+    let out = k
+        .command()
+        .args(["recover-change", "--check"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "a stopped supervisor cannot confirm capability"
+    );
+    assert_eq!(fs::read(k.instance().join("state.json")).unwrap(), saved);
+    assert!(
+        !k.instance().join("control.sock").exists()
+            || !k.command().arg("status").output().unwrap().status.success()
+    );
+}
+
+#[test]
+fn recover_change_keeps_ambiguous_legacy_account_changes_untouched() {
+    let mut c = Crashed::new();
+    let path = c.k.instance().join("state.json");
+    let mut saved: Value = serde_json::from_slice(&c.state).unwrap();
+    saved["agents"]["sous"]["cutover"] = json!({
+        "account": "unavailable", "phase": "failed", "interrupted": false
+    });
+    c.state = serde_json::to_vec(&saved).unwrap();
+    fs::write(&path, &c.state).unwrap();
+    let answer = resume_answer(start_recovery(&c.k, "recover-change", &[]));
+    assert_eq!(answer["code"], "binding_unknown", "{answer}");
+    c.assert_still_saved("a legacy change without its original path");
+}
+
+#[test]
+fn recover_change_keeps_a_ready_original_lead_before_its_change_stopped_it() {
+    let k = Kitchen::new();
+    k.open();
+    let before = k.call(&["status", "--full"]);
+    kill_hard(before["supervisor_pid"].as_i64().unwrap());
+    let path = k.instance().join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["agents"]["sous"]["cutover"] = json!({
+        "account": "unavailable", "phase": "requested", "interrupted": false
+    });
+    fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let answer = resume_answer(start_recovery(&k, "recover-change", &[]));
+    assert_eq!(answer["code"], "already_running", "{answer}");
+    let back = k.call(&["status", "--full"]);
+    assert_eq!(
+        agent(&back, "sous")["execution"],
+        agent(&before, "sous")["execution"]
+    );
+    assert_eq!(
+        agent(&back, "sous")["session"],
+        agent(&before, "sous")["session"]
+    );
+    assert!(agent(&back, "sous")["cutover"].is_null());
+    assert_eq!(back["delivery"]["awaiting_release"], answer["attempt"]);
+}
+
+#[test]
+fn recover_change_refuses_a_surviving_previous_lead_without_changing_state() {
+    let k = Kitchen::new();
+    k.open();
+    let before = k.call(&["status", "--full"]);
+    let pid = hosted(agent(&before, "sous"));
+    kill_hard(before["supervisor_pid"].as_i64().unwrap());
+    let path = k.instance().join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["agents"]["sous"]["cutover"] = json!({
+        "account": "work", "phase": "failed", "interrupted": false
+    });
+    let saved = serde_json::to_vec(&state).unwrap();
+    fs::write(&path, &saved).unwrap();
+    let answer = resume_answer(start_recovery(&k, "recover-change", &[]));
+    assert_eq!(answer["code"], "still_exiting", "{answer}");
+    assert_eq!(
+        unsafe { libc::kill(pid as i32, 0) },
+        0,
+        "the old lead stayed alive"
+    );
+    assert_eq!(fs::read(&path).unwrap(), saved);
+}
+
+#[test]
+fn recover_change_survives_a_cutoff_without_replacing_its_conversation() {
+    for phase in ["stopping", "failed"] {
+        for point in ["written", "recorded", "saving", "saved"] {
+            let mut c = Crashed::new();
+            let path = c.k.instance().join("state.json");
+            let mut saved: Value = serde_json::from_slice(&c.state).unwrap();
+            saved["agents"]["sous"]["cutover"] = json!({
+                "account": "unavailable", "model": "opus", "changes_model": true,
+                "phase": phase, "interrupted": false,
+                "original_transcript": saved["agents"]["sous"]["transcript"]
+            });
+            c.state = serde_json::to_vec(&saved).unwrap();
+            fs::write(&path, &c.state).unwrap();
+            c.cut_off_in("recover-change", &format!("sous {point}"));
+            let answer = resume_answer(start_recovery(&c.k, "recover-change", &[]));
+            assert!(
+                ["resumed", "already_running"].contains(&answer["code"].as_str().unwrap()),
+                "{phase} {point}: {answer}"
+            );
+            let back = c.assert_back(point);
+            let sous = agent(&back, "sous");
+            assert!(sous["cutover"].is_null(), "{phase} {point}: {sous}");
+            assert_eq!(sous["model"], saved["agents"]["sous"]["model"]);
+            assert_eq!(sous["account"], saved["agents"]["sous"]["account"]);
+            assert_eq!(times_given(&c.k, "still queued"), 0);
+            assert!(!c.k.home.path().join("two-sous").exists());
+        }
+    }
+}
+
+#[test]
+fn recover_change_restores_the_original_account_and_holds_work_until_release() {
+    recover_from_wrong_session_cutover(&["recover-change"]);
+}
+
+#[test]
+fn recover_change_restores_the_original_model_and_holds_work_until_release() {
+    let k = Kitchen::new();
+    let lead = open_on_work_account(&k);
+    fs::write(k.home.path().join("hold-sous-turn"), "").unwrap();
+    k.call(&["ticket", "sous", "HOLD_SOUS_TURN"]);
+    k.wait(|s| agent(s, "sous")["busy"] == true);
+    let queued = k.call(&["ticket", "sous", "WORK_AFTER_RECOVERY"])["ticket"].clone();
+    fs::write(k.home.path().join("sentinel"), "wrong-session").unwrap();
+    k.call(&["lead-model", "opus"]);
+    let failed = k.wait(|s| {
+        agent(s, "sous")["cutover"]["phase"] == "failed"
+            && s["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["agent"]["name"] == "sous" && a["alive"] == false)
+    });
+    assert_eq!(agent(&failed, "sous")["session"], lead["session"]);
+    assert_eq!(agent(&failed, "sous")["account"], lead["account"]);
+    assert_eq!(agent(&failed, "sous")["model"], lead["model"]);
+    fs::write(k.home.path().join("sentinel"), "right").unwrap();
+
+    // A failed rollback leaves both the failed change and its work on disk.
+    let state = fs::read(k.instance().join("state.json")).unwrap();
+    fs::write(k.home.path().join("exit-start"), "").unwrap();
+    let refused = resume_answer(start_recovery(&k, "recover-change", &[]));
+    assert_eq!(refused["code"], "start_timed_out", "{refused}");
+    assert_eq!(fs::read(k.instance().join("state.json")).unwrap(), state);
+    fs::remove_file(k.home.path().join("exit-start")).unwrap();
+    fs::write(k.home.path().join("copy-session"), "").unwrap();
+    let refused = resume_answer(start_recovery(&k, "recover-change", &[]));
+    assert_eq!(refused["code"], "conversation_missing", "{refused}");
+    assert_eq!(fs::read(k.instance().join("state.json")).unwrap(), state);
+    fs::remove_file(k.home.path().join("copy-session")).unwrap();
+
+    let answer = resume_answer(start_recovery(&k, "recover-change", &[]));
+    assert_eq!(answer["code"], "resumed", "{answer}");
+    let recovered = k.call(&["status", "--full"]);
+    let sous = agent(&recovered, "sous");
+    assert_eq!(
+        (&sous["session"], &sous["account"], &sous["model"]),
+        (&lead["session"], &lead["account"], &lead["model"])
+    );
+    assert!(sous["cutover"].is_null(), "{sous}");
+    assert_eq!(lead_model_flag(&k, &recovered).as_deref(), Some("default"));
+    assert_eq!(times_given(&k, "WORK_AFTER_RECOVERY"), 0);
+    assert_eq!(
+        ticket(&recovered, queued.as_str().unwrap())["status"],
+        "queued"
+    );
+    assert_eq!(recovered["delivery"]["awaiting_release"], answer["attempt"]);
+    k.call(&["start-delivery", answer["attempt"].as_str().unwrap()]);
+    k.wait(|s| {
+        s["tickets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["full_id"] == queued && t["status"] == "completed")
+    });
+    assert_eq!(times_given(&k, "WORK_AFTER_RECOVERY"), 1);
+}
+
+#[test]
+fn a_wrong_session_cutover_stops_the_replacement_and_can_recover_on_the_original_account() {
+    recover_from_wrong_session_cutover(&["move", "--cutover", "--", "sous"]);
+}
+
+#[test]
+fn open_resume_restores_the_original_account_after_a_wrong_session_cutover() {
+    recover_from_wrong_session_cutover(&["open", "--resume", "--detach"]);
+}
+
+fn recover_from_wrong_session_cutover(retry: &[&str]) {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {
+            "work": {"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=wrong-session"]}
+        }})
+        .to_string(),
+    );
+    k.open();
+    let before = k.call(&["status", "--full"]);
+    let lead = agent(&before, "sous");
+    let session = lead["session"].as_str().unwrap();
+    let original = "Saved conversation before the account change\n";
+    fs::write(lead["transcript"].as_str().unwrap(), original).unwrap();
+    fs::write(k.home.path().join("hold-sous-turn"), "").unwrap();
+    let active = k.call(&["ticket", "sous", "HOLD_SOUS_TURN"])["ticket"].clone();
+    k.wait(|s| {
+        agent(s, "sous")["busy"] == true
+            && s["tickets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["full_id"] == active && t["status"] == "completed")
+    });
+    let queued = k.call(&["ticket", "sous", "WORK_AFTER_RECOVERY"])["ticket"].clone();
+
+    k.call(&["move", "--cutover", "--account", "work", "--", "sous"]);
+    let failed = k.wait(|s| agent(s, "sous")["cutover"]["phase"] == "failed");
+    let replacement = agent(&failed, "sous");
+    assert_eq!(replacement["session"], session);
+    assert!(replacement["account"].is_null());
+    assert_ne!(replacement["execution"], lead["execution"]);
+    assert_eq!(
+        fs::read_to_string(replacement["transcript"].as_str().unwrap()).unwrap(),
+        original
+    );
+    assert!(
+        failed["tickets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| { t["full_id"] == queued && t["status"] == "queued" })
+    );
+    k.wait(|s| {
+        s["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["agent"]["name"] == "sous" && a["alive"] == false)
+    });
+
+    if retry == ["recover-change"] {
+        let rejected = Path::new(replacement["transcript"].as_str().unwrap());
+        assert_eq!(
+            replacement["cutover"]["original_transcript"],
+            lead["transcript"]
+        );
+        assert_ne!(
+            replacement["transcript"], lead["transcript"],
+            "the failed move actually copied it"
+        );
+        fs::remove_file(rejected).unwrap();
+        fs::create_dir(rejected).unwrap();
+        let answer = resume_answer(start_recovery(&k, "recover-change", &[]));
+        assert_eq!(answer["code"], "resumed", "{answer}");
+        let held = k.call(&["status", "--full"]);
+        assert_eq!(agent(&held, "sous")["session"], session);
+        assert_eq!(
+            fs::read_to_string(lead["transcript"].as_str().unwrap()).unwrap(),
+            original
+        );
+        assert!(rejected.is_dir(), "the rejected copy must stay untouched");
+        assert!(agent(&held, "sous")["account"].is_null());
+        assert!(agent(&held, "sous")["cutover"].is_null());
+        assert_eq!(times_given(&k, "WORK_AFTER_RECOVERY"), 0);
+        assert_eq!(held["delivery"]["awaiting_release"], answer["attempt"]);
+        k.call(&["start-delivery", answer["attempt"].as_str().unwrap()]);
+    } else {
+        k.call(retry);
+    }
+    let resumed = k.wait(|s| {
+        agent(s, "sous")["ready"] == true
+            && s["tickets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["full_id"] == queued && t["status"] == "completed")
+    });
+    let recovered = agent(&resumed, "sous");
+    assert_eq!(recovered["session"], session);
+    assert!(recovered["account"].is_null());
+    assert!(recovered["cutover"].is_null());
+    assert_ne!(recovered["execution"], replacement["execution"]);
+}
+
+#[test]
+fn a_move_applied_by_another_restart_does_not_relaunch_the_cook_again() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"]}}})
+            .to_string(),
+    );
+    k.open();
+    k.call(&["hire", "eng"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true);
+    let first = agent(&ready, "eng")["execution"].clone();
+    k.call(&["ticket", "eng", "sleep=3 a long turn"]);
+    k.wait(|s| agent(s, "eng")["busy"] == true);
+    k.call(&["move", "eng", "--account", "work"]);
+
+    // The kitchen stops before the turn ends; reopening it resumes the cook on the new account.
+    k.call(&["suspend"]);
+    k.call(&["open", "--resume", "--detach"]);
+    let resumed =
+        k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != first);
+    let execution = agent(&resumed, "eng")["execution"].clone();
+    let env = k.instance().join(format!(
+        "agents/{}/launch-env.json",
+        execution.as_str().unwrap()
+    ));
+    let env: Value = serde_json::from_slice(&fs::read(env).unwrap()).unwrap();
+    assert_eq!(env["PROFILE_SENTINEL"], "work");
+    // The move is done: the relaunch loop leaves the resumed session alone.
+    for _ in 0..30 {
+        let s = k.call(&["status", "--full"]);
+        assert_eq!(agent(&s, "eng")["execution"], execution);
+        assert!(agent(&s, "eng").get("moving").is_none());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_moved_cook_whose_transcript_is_gone_is_kept_and_reported() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env"]}}}).to_string(),
+    );
+    k.open();
+    k.call(&["hire", "eng"]);
+    let ready = k.wait(|s| agent(s, "eng")["ready"] == true);
+    let first = agent(&ready, "eng")["execution"].clone();
+    let transcript = PathBuf::from(agent(&ready, "eng")["transcript"].as_str().unwrap());
+    k.call(&["ticket", "eng", "sleep=3 a long turn"]);
+    k.wait(|s| agent(s, "eng")["busy"] == true);
+    k.call(&["move", "eng", "--account", "work"]);
+    k.call(&["suspend"]);
+    // Claude Code clears old transcripts away while the kitchen is stopped.
+    fs::remove_file(&transcript).unwrap();
+    let opened = k.call(&["open", "--resume", "--detach"]);
+    let warning = opened["warnings"][0].as_str().unwrap();
+    assert!(warning.contains("transcript file is missing"), "{warning}");
+    let kept = k.call(&["status", "--full"]);
+    assert_eq!(agent(&kept, "eng")["execution"], first);
+    // Only a new hire starts it on another conversation.
+    k.call(&["hire", "eng"]);
+    k.wait(|s| agent(s, "eng")["ready"] == true && agent(s, "eng")["execution"] != first);
+}
+
+#[test]
+fn a_move_to_an_unknown_or_the_same_account_is_refused() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env"]}}}).to_string(),
+    );
+    k.open();
+    k.call(&["hire", "eng", "--account", "work"]);
+    k.wait(|s| agent(s, "eng")["ready"] == true);
+    let refused = |args: &[&str]| {
+        let out = k.command().args(args).output().unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let error = refused(&["move", "eng", "--account", "home"]);
+    assert!(error.contains("no account home in kitchen.json"), "{error}");
+    let error = refused(&["move", "eng", "--account", "work"]);
+    assert!(
+        error.contains("eng already runs on that account"),
+        "{error}"
+    );
+    let error = refused(&["move", "nobody", "--account", "work"]);
+    assert!(error.contains("nobody"), "{error}");
+}
+
+#[test]
+fn a_hire_under_an_unknown_account_or_an_unsupported_backend_is_refused() {
+    let k = Kitchen::new();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env"]}}}).to_string(),
+    );
+    k.open();
+    let refused = |args: &[&str]| {
+        let out = k.command().args(args).output().unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let error = refused(&["hire", "eng", "--account", "home"]);
+    assert!(
+        error.contains("no account home in kitchen.json; accounts there: work"),
+        "{error}"
+    );
+    let error = refused(&["hire", "eng", "--backend", "agy", "--account", "work"]);
+    assert!(
+        error.contains("--account is for Claude or Codex cooks"),
+        "{error}"
+    );
+    // A launcher runs a command, so a kitchen folder's file may not name one.
+    fs::write(
+        k.cwd.join(".kitchen.json"),
+        json!({"accounts": {"work": {"launcher": ["/bin/sh", "-c", "exit 1"]}}}).to_string(),
+    )
+    .unwrap();
+    let error = refused(&["hire", "eng", "--account", "work"]);
+    assert!(
+        error.contains("name accounts in the global kitchen.json"),
+        "{error}"
+    );
+    let status = k.call(&["status"]);
+    assert!(
+        status["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["name"] != "eng")
+    );
 }
 
 #[test]
@@ -1213,7 +3394,7 @@ fn control_request_can_arrive_after_accept() {
     assert!(response.ends_with('\n'), "{response}");
     assert_eq!(
         serde_json::from_str::<Value>(&response).unwrap(),
-        json!({"ok":true,"backends":["claude","codex","agy"],"version":7})
+        json!({"ok":true,"backends":["claude","codex","agy","hermes"],"build":"0.1.0 (local)","version":8})
     );
 }
 
@@ -1222,10 +3403,10 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     use std::{io::Read, os::unix::net::UnixStream};
     let k = Kitchen::new();
     k.open();
-    assert_eq!(k.call(&["status"])["version"], 7);
+    assert_eq!(k.call(&["status"])["version"], 8);
     let state_path = k.instance().join("state.json");
     let state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(state["version"], 8);
+    assert_eq!(state["version"], 20);
     let send = |line: &str| {
         let mut stream =
             UnixStream::connect(runtime::socket_path(&k.instance(), "control.sock").unwrap())
@@ -1244,7 +3425,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
         r#"UNSUPPORTED: this kitchen doesn't know the request op "frobnicate"."#
     );
     let before = k.call(&["status", "--full"]);
-    let refused = send(r#"{"op":"wake","version":8}"#)["error"]
+    let refused = send(r#"{"op":"wake","version":9}"#)["error"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1253,7 +3434,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     assert_eq!(
         refused,
         format!(
-            "UNSUPPORTED: this kitchen's supervisor (pid {pid}) runs an older build and reads up to format version 7, but the request uses version 8. Restart it with kill {pid}, then kitchen --kitchen-id {id} open --resume."
+            "UNSUPPORTED: this kitchen's supervisor (pid {pid}) runs an older build, kitchen 0.1.0 (local), and reads up to format version 8, but the request from a kitchen that didn't say its build uses version 9. Restart it with kill {pid}, then kitchen --kitchen-id {id} open --resume."
         )
     );
     // Run the two commands the refusal prints, from a folder that belongs to no kitchen.
@@ -1307,15 +3488,1857 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     let saved = fs::read(&state_path).unwrap();
     close_keeping_record(&k);
     let mut state: Value = serde_json::from_slice(&saved).unwrap();
-    state["version"] = json!(9);
-    fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    state["version"] = json!(21);
+    state["supervisor"]["build"] = json!("9.1.0 (77)");
+    let newer = serde_json::to_vec(&state).unwrap();
+    fs::write(&state_path, &newer).unwrap();
+    for args in [["open", "--detach"], ["open", "--resume"]] {
+        let out = k.command().args(args).output().unwrap();
+        assert!(!out.status.success());
+        let error = String::from_utf8_lossy(&out.stderr);
+        for part in [
+            "the kitchen was not opened or changed",
+            "UNSUPPORTED: state file",
+            "uses kitchen format version 21",
+            "kitchen 9.1.0 (77)",
+            "kitchen 0.1.0 (local)",
+        ] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+        assert_eq!(fs::read(&state_path).unwrap(), newer);
+        assert!(!k.instance().join("supervisor.log").exists());
+    }
+}
+
+/// A kitchen whose supervisor and sous died with a ticket in progress, one queued and a hook event
+/// waiting, and a cook still running.
+struct Crashed {
+    k: Kitchen,
+    state: Vec<u8>,
+    before: Value,
+}
+impl Crashed {
+    fn new() -> Self {
+        Self::of(Kitchen::new())
+    }
+    fn of(k: Kitchen) -> Self {
+        k.open();
+        k.call(&["hire", "worker"]);
+        k.wait(|s| agent(s, "worker")["ready"] == true);
+        k.call(&["ticket", "sous", "sleep=60 in progress"]);
+        k.wait(|s| agent(s, "sous")["prompt"].is_string());
+        k.call(&["ticket", "sous", "still queued"]);
+        let before = k.call(&["status", "--full"]);
+        kill_hard(before["supervisor_pid"].as_i64().unwrap());
+        kill_hard(hosted(agent(&before, "sous")));
+        let event = json!({"owned":true,"recorded_at":1,"execution":agent(&before, "worker")["execution"],
+            "payload":{"hook_event_name":"UserPromptSubmit","session_id":agent(&before, "worker")["session"],"prompt_id":"p","prompt":"typed"}});
+        fs::write(
+            k.instance().join("events/1-waiting.json"),
+            event.to_string(),
+        )
+        .unwrap();
+        let state = fs::read(k.instance().join("state.json")).unwrap();
+        Self { k, state, before }
+    }
+    /// The same, with a sous that never got as far as opening a conversation, which a plain open
+    /// may replace.
+    fn before_any_conversation() -> Self {
+        let mut c = Self::new();
+        c.state = forget_conversation(&c.k);
+        c
+    }
+    fn assert_unchanged(&self, when: &str) {
+        let home = self.k.instance();
+        let state = fs::read(home.join("state.json")).unwrap();
+        assert!(state == self.state, "{when}: state.json changed");
+        assert!(
+            home.join("events/1-waiting.json").exists(),
+            "{when}: the event is gone"
+        );
+        assert!(!home.join("opening.json").exists(), "{when}");
+        assert_eq!(self.sous_running(), 0, "{when}: a sous is still running");
+        assert_eq!(
+            unsafe { libc::kill(hosted(agent(&self.before, "worker")) as i32, 0) },
+            0
+        );
+    }
+    /// The folder of each sous of this kitchen that runs, by the pid each one records.
+    fn sous_dirs(&self) -> impl Iterator<Item = PathBuf> {
+        let started = fs::read_dir(self.k.instance().join("agents")).unwrap();
+        started.map(|a| a.unwrap().path()).filter(|dir| {
+            fs::read_to_string(dir.join("sous-pid"))
+                .is_ok_and(|pid| unsafe { libc::kill(pid.parse().unwrap(), 0) } == 0)
+        })
+    }
+    fn sous_running(&self) -> usize {
+        self.sous_dirs().count()
+    }
+    /// A sous records its pid a moment after it is started.
+    fn wait_for_running_sous(&self) {
+        let start = Instant::now();
+        while self.sous_running() == 0 {
+            assert!(start.elapsed() < Duration::from_secs(20), "no sous started");
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
+    /// It takes a stop as Claude does only once it is up, which is when it opens its transcript.
+    fn wait_for_sous_that_is_up(&self) {
+        let start = Instant::now();
+        let up = |d: PathBuf| d.join("saved-transcript.jsonl").exists();
+        while !self.sous_dirs().any(up) {
+            assert!(start.elapsed() < Duration::from_secs(20), "not up");
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
+    fn refused(&self, args: &[&str]) -> String {
+        let out = self.k.command().args(args).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+}
+/// As Claude leaves an agent that had no turn: it named its transcript, and wrote no file.
+fn forget_turns(agent: &mut Value) {
+    fs::remove_file(agent["transcript"].as_str().unwrap()).unwrap();
+    (agent["prompt"], agent["last_observed_turn"]) = (Value::Null, Value::Null);
+}
+/// Edits a stopped kitchen's state to that of a sous that never had a turn.
+fn forget_conversation(k: &Kitchen) -> Vec<u8> {
+    let path = k.instance().join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    forget_turns(&mut state["agents"]["sous"]);
+    fs::write(&path, state.to_string()).unwrap();
+    fs::read(path).unwrap()
+}
+fn hosted(agent: &Value) -> i64 {
+    agent["handle"]["Hosted"].as_str().unwrap().parse().unwrap()
+}
+fn kill_hard(pid: i64) {
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    wait_for_exit(pid);
+}
+
+#[test]
+fn a_plain_open_that_fails_leaves_the_saved_kitchen_as_it_was() {
+    let c = Crashed::before_any_conversation();
+    let fixture = |name: &str| c.k.home.path().join(name);
+    // Refused before anything starts.
+    let settings = fs::canonicalize(&c.k.cwd).unwrap().join(".kitchen.json");
+    fs::write(&settings, "{").unwrap();
+    c.refused(&["open", "--detach"]);
+    c.assert_unchanged("broken settings");
+    fs::remove_file(settings).unwrap();
+    // Started, and gone before it checked in.
+    fs::write(fixture("exit-start"), "").unwrap();
+    let error = c.refused(&["open", "--detach"]);
+    assert!(error.contains("exited before it checked in"), "{error}");
+    c.assert_unchanged("the sous exited");
+    fs::remove_file(fixture("exit-start")).unwrap();
+    // The next open finds everything the failed ones did.
+    c.k.call(&["open", "--detach"]);
+    let after = c.k.wait(|s| agent(s, "worker")["prompt"] == "p");
+    assert_eq!(c.sous_running(), 1);
+    assert_ne!(
+        agent(&after, "sous")["execution"],
+        agent(&c.before, "sous")["execution"]
+    );
+    assert_eq!(
+        agent(&after, "worker")["execution"],
+        agent(&c.before, "worker")["execution"]
+    );
+    assert!(!c.k.instance().join("events/1-waiting.json").exists());
+    // Only the open that succeeded gave up the ticket still queued for the old sous.
+    let given_up = after["reports"].as_array().unwrap().iter();
+    let given_up = given_up.filter(|r| r["cook"] == "sous" && r["outcome"] == "interrupted");
+    assert_eq!(given_up.count(), 1, "{after}");
+}
+
+/// A close that couldn't retire a cook leaves a saved kitchen with that cook and no sous.
+#[test]
+fn a_plain_open_that_fails_leaves_a_saved_kitchen_without_a_sous_as_it_was() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    k.open();
+    k.call(&["hire", "worker", "--backend", "codex"]);
+    let before = k.wait(|s| agent(s, "worker")["ready"] == true);
+    mock.reject(&["thread/archive"]);
+    assert_eq!(k.call(&["close"])["stopped"], false);
+    let path = k.instance().join("state.json");
+    let saved = fs::read(&path).unwrap();
+    let exit_start = k.home.path().join("exit-start");
+    fs::write(&exit_start, "").unwrap();
     let out = k.command().args(["open", "--detach"]).output().unwrap();
     assert!(!out.status.success());
-    let log = fs::read_to_string(k.instance().join("supervisor.log")).unwrap();
-    assert!(
-        log.contains("UNSUPPORTED: state file") && log.contains("uses kitchen format version 9"),
-        "{log}"
+    assert!(fs::read(&path).unwrap() == saved, "state.json changed");
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("exited before it checked in"), "{error}");
+    fs::remove_file(exit_start).unwrap();
+    k.open();
+    assert!(!k.instance().join("opening.json").exists());
+    assert_eq!(
+        agent(&k.call(&["status", "--full"]), "worker")["execution"],
+        agent(&before, "worker")["execution"]
     );
+    mock.reject(&[]);
+}
+
+#[test]
+fn a_foreground_open_saves_its_sous_only_once_it_has_checked_in() {
+    let c = Crashed::before_any_conversation();
+    let first_run = c.k.home.path().join("first-run");
+    fs::write(&first_run, "").unwrap();
+    let mut open = c.k.command();
+    let open = open.arg("open").stdin(Stdio::null());
+    let open = open.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut opened = open.spawn().unwrap();
+    c.wait_for_running_sous();
+    assert!(fs::read(c.k.instance().join("state.json")).unwrap() == c.state);
+    // Its terminal is closed before it checked in.
+    unsafe { libc::kill(opened.id() as i32, libc::SIGTERM) };
+    wait_to_exit(&mut opened);
+    c.k.wait_for_supervisor_exit();
+    c.assert_unchanged("its terminal closed");
+    fs::remove_file(first_run).unwrap();
+    let mut opened = open.spawn().unwrap();
+    c.k.wait_for_sous();
+    // Until the open reaches its supervisor, status shows the saved sous, which had checked in.
+    let old = &agent(&c.before, "sous")["execution"];
+    c.k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "sous")["execution"] != *old);
+    assert!(fs::read(c.k.instance().join("state.json")).unwrap() != c.state);
+    unsafe { libc::kill(opened.id() as i32, libc::SIGTERM) };
+    wait_to_exit(&mut opened);
+}
+
+#[test]
+fn a_plain_open_whose_sous_never_checks_in_leaves_the_saved_kitchen_as_it_was() {
+    let c = Crashed::before_any_conversation();
+    fs::write(c.k.home.path().join("first-run"), "").unwrap();
+    let mut open = c.k.command();
+    open.args(["open", "--detach"]);
+    let opening = open
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.wait_for_running_sous();
+    // Meanwhile it can be looked at, and nothing that would be lost is taken on.
+    let status = c.k.call(&["status", "--full"]);
+    assert_eq!(agent(&status, "sous")["ready"], false);
+    let error = c.refused(&["ticket", "worker", "new"]);
+    assert!(error.contains("still starting"), "{error}");
+    assert_eq!(resume_only(&c.k, &[])["code"], "busy");
+    assert!(fs::read(c.k.instance().join("state.json")).unwrap() == c.state);
+    let out = opening.wait_with_output().unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        error.contains("did not load kitchen's delivery mod")
+            && error.contains("left the saved kitchen as it was"),
+        "{error}"
+    );
+    c.assert_unchanged("no check-in");
+}
+
+#[test]
+fn a_plain_open_cut_off_before_the_check_in_leaves_one_sous_after_the_next() {
+    let c = Crashed::before_any_conversation();
+    let first_run = c.k.home.path().join("first-run");
+    fs::write(&first_run, "").unwrap();
+    c.k.call(&["open", "--detach", "--no-wait"]);
+    let status = c.k.call(&["status", "--full"]);
+    c.wait_for_running_sous();
+    assert_eq!(c.sous_running(), 1);
+    kill_hard(status["supervisor_pid"].as_i64().unwrap());
+    assert!(fs::read(c.k.instance().join("state.json")).unwrap() == c.state);
+    fs::remove_file(&first_run).unwrap();
+    c.k.open();
+    let after = c.k.call(&["status", "--full"]);
+    assert_ne!(
+        agent(&after, "sous")["execution"],
+        agent(&status, "sous")["execution"]
+    );
+    assert_eq!(c.sous_running(), 1);
+}
+
+#[test]
+fn a_hold_is_taken_while_a_plain_open_waits_for_its_sous() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+    let running = k.call(&["ticket", "worker", "sleep=60 in progress"]);
+    let before = k.wait(|s| agent(s, "worker")["prompt"].is_string());
+    k.call(&["ticket", "worker", "still queued"]);
+    kill_hard(before["supervisor_pid"].as_i64().unwrap());
+    kill_hard(hosted(agent(&before, "sous")));
+    let state = forget_conversation(&k);
+    let first_run = k.home.path().join("first-run");
+    fs::write(&first_run, "").unwrap();
+    k.call(&["open", "--detach", "--no-wait"]);
+    let held = k.call(&["hold", "stop-1"]);
+    let out = held["handed_over"].as_array().unwrap();
+    assert_eq!(out.len(), 1, "{held}");
+    assert_eq!(out[0]["ticket"], running["ticket"], "{held}");
+    assert!(fs::read(k.instance().join("state.json")).unwrap() == state);
+    fs::remove_file(&first_run).unwrap();
+    let after = k.wait(|s| agent(s, "sous")["ready"] == true);
+    assert_eq!(after["delivery"]["delivering"], false);
+    assert_eq!(after["delivery"]["holds"][0]["id"], "stop-1");
+}
+
+#[test]
+fn a_running_kitchens_failed_open_puts_its_sous_back() {
+    let k = Kitchen::new();
+    // The first sous exits before it opens a conversation.
+    fs::write(k.home.path().join("exit-start"), "").unwrap();
+    k.call(&["open", "--detach", "--no-wait"]);
+    let settled = k.wait(|s| s["agents"][0]["alive"] == false);
+    let before = settled.clone();
+    let state = fs::read(k.instance().join("state.json")).unwrap();
+    let out = k.command().args(["open", "--detach"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(fs::read(k.instance().join("state.json")).unwrap() == state);
+    let after = k.call(&["status", "--full"]);
+    assert_eq!(after["supervisor_pid"], settled["supervisor_pid"]);
+    assert_eq!(
+        agent(&after, "sous")["execution"],
+        agent(&before, "sous")["execution"]
+    );
+    fs::remove_file(k.home.path().join("exit-start")).unwrap();
+    k.open();
+}
+
+/// With the supervisor dead and the sous alive, a plain open brings the kitchen back, and says so.
+#[test]
+fn a_plain_open_restarts_the_supervisor_of_a_running_sous() {
+    let k = Kitchen::new();
+    k.open();
+    let before = k.call(&["status", "--full"]);
+    kill_hard(before["supervisor_pid"].as_i64().unwrap());
+    let opened = k.call(&["open", "--detach"]);
+    assert_eq!(opened["already_running"], true, "{opened}");
+    let after = k.call(&["status", "--full"]);
+    assert_ne!(after["supervisor_pid"], before["supervisor_pid"]);
+    assert_eq!(
+        agent(&after, "sous")["execution"],
+        agent(&before, "sous")["execution"]
+    );
+}
+
+/// `kitchen resume-only` in this test's kitchen, started from outside its folder.
+fn start_resume(k: &Kitchen, vars: &[(&str, &str)]) -> std::process::Child {
+    start_recovery(k, "resume-only", vars)
+}
+fn start_recovery(k: &Kitchen, command: &str, vars: &[(&str, &str)]) -> std::process::Child {
+    let mut c = k.command();
+    c.args([
+        "--kitchen-id",
+        k.instance().file_name().unwrap().to_str().unwrap(),
+    ]);
+    c.arg(command).current_dir(k.home.path());
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    c.envs(vars.iter().copied()).spawn().unwrap()
+}
+fn resume_answer(resume: std::process::Child) -> Value {
+    let out = resume.wait_with_output().unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{error}");
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!answer["text"].as_str().unwrap().is_empty(), "{answer}");
+    answer
+}
+fn resume_only(k: &Kitchen, vars: &[(&str, &str)]) -> Value {
+    resume_answer(start_resume(k, vars))
+}
+impl Crashed {
+    fn started(&self) -> usize {
+        started(&self.k)
+    }
+    fn assert_still_saved(&self, when: &str) {
+        self.assert_unchanged(when);
+        assert!(!self.k.instance().join("attempt.json").exists(), "{when}");
+    }
+    /// The kitchen has the one sous it had, with its conversation.
+    fn assert_back(&self, when: &str) -> Value {
+        let ready = |s: &Value, name| agent(s, name)["ready"] == true;
+        let after = self
+            .k
+            .wait_up_to(60, |s| ready(s, "sous") && ready(s, "worker"));
+        assert_eq!(self.sous_running(), 1, "{when}");
+        assert!(!self.k.home.path().join("two-sous").exists(), "{when}");
+        assert!(!self.k.instance().join("attempt.json").exists(), "{when}");
+        for name in ["sous", "worker"] {
+            let session = &agent(&self.before, name)["session"];
+            assert_eq!(&agent(&after, name)["session"], session, "{when}: {name}");
+        }
+        after
+    }
+    /// Starts a supervisor for `kitchen resume-only` and asks it, but has it killed at `point`.
+    fn cut_off(&self, point: &str) {
+        self.cut_off_in("resume-only", point);
+    }
+    fn cut_off_in(&self, op: &str, point: &str) {
+        // As the CLI names it to the supervisor it starts.
+        let home = fs::canonicalize(self.k.instance()).unwrap();
+        let die_at = self.k.home.path().join("die-at");
+        fs::write(&die_at, point).unwrap();
+        let mut c = self.k.command();
+        c.arg("supervisor").env("KITCHEN_INSTANCE", &home);
+        c.env("KITCHEN_OPENING", "resume-only");
+        let mut supervisor = c
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let socket = runtime::socket_path(&home, "control.sock").unwrap();
+        let start = Instant::now();
+        let mut stream = loop {
+            match std::os::unix::net::UnixStream::connect(&socket) {
+                Ok(stream) => break stream,
+                Err(e) => assert!(start.elapsed() < Duration::from_secs(20), "{e}"),
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        writeln!(stream, "{}", json!({"op":op,"version":8})).unwrap();
+        while supervisor.try_wait().unwrap().is_none() {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "{point}: never reached"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!die_at.exists(), "{point}");
+    }
+}
+/// How many times the sous was given the ticket with `text`, whichever of its processes got it.
+fn times_given(k: &Kitchen, text: &str) -> usize {
+    let agents = fs::read_dir(k.instance().join("agents")).unwrap();
+    let received =
+        agents.filter_map(|a| fs::read_to_string(a.unwrap().path().join("received.jsonl")).ok());
+    received.map(|r| r.matches(text).count()).sum()
+}
+
+#[test]
+fn resume_only_brings_the_same_conversation_back_and_waits_for_the_release() {
+    let c = Crashed::new();
+    let answer = resume_only(&c.k, &[]);
+    assert_eq!(answer["code"], "resumed", "{answer}");
+    let attempt = answer["attempt"].as_str().unwrap();
+    let after = c.assert_back("resumed");
+    let execution = |s: &Value, name: &str| agent(s, name)["execution"].clone();
+    assert_ne!(execution(&after, "sous"), execution(&c.before, "sous"));
+    // The cook that was still running is the same process.
+    assert_eq!(execution(&after, "worker"), execution(&c.before, "worker"));
+    assert!(!c.k.instance().join("events/1-waiting.json").exists());
+    // The ticket it was on isn't sent again, and the one behind it waits.
+    let standing = |s: &Value, text: &str| {
+        let tickets = s["tickets"].as_array().unwrap().iter();
+        let mut found = tickets.filter(|t| t["text"] == text);
+        found.next().unwrap()["standing"].clone()
+    };
+    assert_eq!(standing(&after, "sleep=60 in progress"), "uncertain");
+    assert_eq!(standing(&after, "still queued"), "waiting");
+    assert_eq!(after["delivery"]["awaiting_release"], attempt);
+    // Asking again, also after a lost answer, names the same release.
+    let again = resume_only(&c.k, &[]);
+    assert_eq!(again["code"], "already_running", "{again}");
+    assert_eq!(again["attempt"], attempt);
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(times_given(&c.k, "still queued"), 0);
+    let released = c.k.call(&["start-delivery", attempt]);
+    assert_eq!(released["code"], "released");
+    c.k.wait(|s| standing(s, "still queued") == "finished");
+    assert_eq!(times_given(&c.k, "still queued"), 1);
+    assert_eq!(times_given(&c.k, "in progress"), 1);
+    assert_eq!(resume_only(&c.k, &[])["attempt"], Value::Null);
+}
+
+#[test]
+fn a_resume_only_that_cannot_start_the_sous_says_why_and_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut c = Crashed::new();
+    let home = c.k.instance();
+    let started = c.started();
+    let refused = |c: &Crashed, code: &str, vars: &[(&str, &str)]| {
+        let answer = resume_only(&c.k, vars);
+        assert_eq!(answer["code"], code, "{answer}");
+        c.assert_still_saved(code);
+        assert_eq!(c.started(), started, "{code}: a sous was started");
+    };
+    let mode = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let transcript = PathBuf::from(agent(&c.before, "sous")["transcript"].as_str().unwrap());
+    let aside = c.k.home.path().join("aside");
+    fs::rename(&transcript, &aside).unwrap();
+    refused(&c, "conversation_missing", &[]);
+    fs::create_dir(&transcript).unwrap();
+    refused(&c, "conversation_unreadable", &[]);
+    fs::remove_dir(&transcript).unwrap();
+    fs::rename(&aside, &transcript).unwrap();
+    mode(&transcript, 0);
+    refused(&c, "conversation_unreadable", &[]);
+    mode(&transcript, 0o600);
+    mode(transcript.parent().unwrap(), 0);
+    let answer = resume_only(&c.k, &[]);
+    mode(transcript.parent().unwrap(), 0o700);
+    assert_eq!(answer["code"], "conversation_unreadable", "{answer}");
+    c.assert_still_saved("unreadable folder");
+
+    fs::rename(&c.k.cwd, &aside).unwrap();
+    refused(&c, "folder_missing", &[]);
+    fs::rename(&aside, &c.k.cwd).unwrap();
+    refused(
+        &c,
+        "runtime_missing",
+        &[("KITCHEN_TEST_AGENT", "/no/such/claude")],
+    );
+
+    let login = c.k.home.path().join(".claude");
+    fs::create_dir_all(&login).unwrap();
+    fs::write(login.join("signed-out"), "").unwrap();
+    refused(&c, "not_signed_in", &[]);
+    fs::remove_file(login.join("signed-out")).unwrap();
+    fs::write(login.join("signed-in-as"), "someone@else.example").unwrap();
+    refused(&c, "binding_mismatch", &[]);
+    fs::remove_file(login.join("signed-in-as")).unwrap();
+
+    c.k.call(&["hold", "a-stop"]);
+    refused(&c, "stopped", &[]);
+    c.k.call(&["lift-hold", "a-stop"]);
+
+    // A process that says it is an agent of this kitchen, and none that was saved.
+    let stranger = home.join("agents/nobody/settings.json");
+    let mut stranger = Command::new("/usr/bin/env")
+        .args([
+            "python3",
+            "-c",
+            "import time; time.sleep(100)",
+            "--settings",
+        ])
+        .arg(
+            fs::canonicalize(&home)
+                .unwrap()
+                .join(stranger.strip_prefix(&home).unwrap()),
+        )
+        .spawn()
+        .unwrap();
+    let answer = resume_only(&c.k, &[]);
+    stranger.kill().unwrap();
+    stranger.wait().unwrap();
+    assert_eq!(answer["code"], "survivor_unknown", "{answer}");
+    c.assert_still_saved("a stranger");
+
+    // What the saved state itself says.
+    let saved: Value = serde_json::from_slice(&c.state).unwrap();
+    type Edit = fn(&mut Value);
+    let edits: [(&str, Edit); 7] = [
+        ("binding_unknown", |s| {
+            s["agents"]["sous"]["carry"] = json!(true);
+        }),
+        ("binding_unknown", |s| {
+            s["agents"]["sous"]
+                .as_object_mut()
+                .unwrap()
+                .remove("binding");
+        }),
+        ("binding_unknown", |s| {
+            s["agents"]["sous"]["binding"]["endpoint"] = json!(true);
+        }),
+        ("conversation_missing", |s| {
+            s["agents"]["sous"]["transcript"] = Value::Null;
+        }),
+        ("nothing_saved", |s| {
+            s["agents"].as_object_mut().unwrap().remove("sous");
+        }),
+        ("closed", |s| s["run_state"] = json!("closed")),
+        ("version_unsupported", |s| s["version"] = json!(99)),
+    ];
+    for (code, edit) in edits {
+        let mut state = saved.clone();
+        edit(&mut state);
+        c.state = state.to_string().into_bytes();
+        fs::write(home.join("state.json"), &c.state).unwrap();
+        refused(&c, code, &[]);
+    }
+    for (changes_model, says) in [
+        (true, "change of model wasn't finished"),
+        (false, "change of account wasn't finished"),
+    ] {
+        let mut state = saved.clone();
+        state["agents"]["sous"]["cutover"] = json!({"account": null, "model": "opus",
+            "changes_model": changes_model, "phase": "failed", "interrupted": false});
+        c.state = state.to_string().into_bytes();
+        fs::write(home.join("state.json"), &c.state).unwrap();
+        let answer = resume_only(&c.k, &[]);
+        assert_eq!(answer["code"], "binding_unknown", "{answer}");
+        assert!(answer["text"].as_str().unwrap().contains(says), "{answer}");
+        c.assert_still_saved(says);
+    }
+    c.state = serde_json::to_vec(&saved).unwrap();
+    fs::write(home.join("state.json"), &c.state).unwrap();
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    c.assert_back("after every refusal");
+}
+
+#[test]
+fn a_resume_only_whose_sous_does_not_come_back_stops_it_and_changes_nothing() {
+    let c = Crashed::new();
+    let short = [("KITCHEN_TEST_RESUME_WAIT", "4")];
+    for (file, text, code, vars) in [
+        ("exit-start", "", "start_timed_out", &[][..]),
+        ("exit-after", "3", "start_timed_out", &[]),
+        ("first-run", "", "start_timed_out", &short),
+        ("other-session", "", "conversation_missing", &[]),
+    ] {
+        let file = c.k.home.path().join(file);
+        fs::write(&file, text).unwrap();
+        // One that is to exit later is held before its check-in until then.
+        let held = c.k.home.path().join("first-run");
+        fs::write(&held, "").unwrap();
+        let answer = resume_only(&c.k, vars);
+        assert_eq!(answer["code"], code, "{}: {answer}", file.display());
+        c.assert_still_saved(&file.display().to_string());
+        fs::remove_file(&held).unwrap();
+        let _ = fs::remove_file(&file);
+    }
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    c.assert_back("after every failed start");
+}
+
+#[test]
+fn a_resume_only_cut_off_at_any_point_leaves_one_sous_or_none() {
+    for point in [
+        "written", "started", "recorded", "saving", "saved", "ending",
+    ] {
+        for next in [
+            &["resume-only"][..],
+            &["open", "--resume", "--detach"],
+            &["open", "--detach"],
+        ] {
+            let when = format!("{point}, then {next:?}");
+            let c = Crashed::new();
+            let before = c.started();
+            if point == "ending" {
+                fs::write(c.k.home.path().join("other-session"), "").unwrap();
+            }
+            c.cut_off(&format!("sous {point}"));
+            let _ = fs::remove_file(c.k.home.path().join("other-session"));
+            assert!(c.sous_running() <= 1, "{when}");
+            let state = fs::read(c.k.instance().join("state.json")).unwrap();
+            assert_eq!(state == c.state, point != "saved", "{when}");
+            assert!(c.k.instance().join("attempt.json").exists(), "{when}");
+            // A plain open never replaces the conversation, so it only stops what was cut off.
+            let next = if next == ["open", "--detach"] && point != "saved" {
+                c.refused(next);
+                c.assert_still_saved(&when);
+                &["resume-only"][..]
+            } else {
+                next
+            };
+            let refused = next == ["resume-only"] && when.contains("detach");
+            let answer = c.k.call(next);
+            c.assert_back(&when);
+            if refused {
+                continue;
+            }
+            if next == ["resume-only"] {
+                // One still starting, or already saved, is the one that comes back.
+                let goes_on = ["recorded", "saving", "saved"].contains(&point);
+                let code = if point == "saved" {
+                    "already_running"
+                } else {
+                    "resumed"
+                };
+                assert_eq!(answer["code"], code, "{when}: {answer}");
+                // Any other was started, or about to be, and another one after it.
+                let starts = if goes_on { 1 } else { 2 };
+                assert_eq!(c.started(), before + starts, "{when}");
+                assert_eq!(times_given(&c.k, "still queued"), 0, "{when}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cook_whose_return_is_cut_off_comes_back_once_with_the_next_resume() {
+    for point in ["written", "started", "recorded", "saved"] {
+        let c = Crashed::new();
+        kill_hard(hosted(agent(&c.before, "worker")));
+        c.cut_off(&format!("worker {point}"));
+        let answer = resume_only(&c.k, &[]);
+        assert_eq!(answer["code"], "already_running", "{point}: {answer}");
+        let left = if point == "saved" {
+            json!([])
+        } else {
+            json!(["worker"])
+        };
+        assert_eq!(answer["cooks"], left, "{point}");
+        c.assert_back(point);
+        assert!(!c.k.home.path().join("two-worker").exists(), "{point}");
+    }
+}
+
+/// Brings the sous back while the worker, stopped too, is held at its check-in; `meanwhile` runs
+/// once the worker's new process is up.
+fn while_the_cook_comes_back(meanwhile: impl FnOnce(&Crashed)) -> Crashed {
+    let c = Crashed::new();
+    kill_hard(hosted(agent(&c.before, "worker")));
+    let held = c.k.home.path().join("first-run-worker");
+    fs::write(&held, "").unwrap();
+    let answer = resume_only(&c.k, &[]);
+    assert_eq!(answer["cooks"], json!(["worker"]), "{answer}");
+    let start = Instant::now();
+    while running(&c.k, "worker").is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(20), "no worker");
+        thread::sleep(Duration::from_millis(30));
+    }
+    meanwhile(&c);
+    fs::remove_file(&held).unwrap();
+    c
+}
+/// How many agents this kitchen ever started. Each start makes its folder first, so one stopped
+/// before its process could record a pid counts too.
+fn started(k: &Kitchen) -> usize {
+    fs::read_dir(k.instance().join("agents")).unwrap().count()
+}
+/// The pids of the running processes started for agent `name`, by what each one records.
+fn running(k: &Kitchen, name: &str) -> Vec<i32> {
+    let started = fs::read_dir(k.instance().join("agents")).unwrap();
+    let pids = started.filter_map(|a| {
+        let file = a.unwrap().path().join(format!("{name}-pid"));
+        fs::read_to_string(file).ok()?.parse().ok()
+    });
+    pids.filter(|pid| unsafe { libc::kill(*pid, 0) } == 0)
+        .collect()
+}
+fn wait_until_gone(pids: &[i32]) {
+    let start = Instant::now();
+    while pids.iter().any(|pid| unsafe { libc::kill(*pid, 0) } == 0) {
+        assert!(start.elapsed() < Duration::from_secs(20), "still running");
+        thread::sleep(Duration::from_millis(30));
+    }
+}
+fn told(s: &Value, text: &str) -> bool {
+    let mut reports = s["reports"].as_array().unwrap().iter();
+    reports.any(|r| r["text"].as_str().unwrap().contains(text))
+}
+
+#[test]
+fn a_plain_open_leaves_the_cooks_that_are_coming_back_alone() {
+    let c = while_the_cook_comes_back(|c| {
+        let pids = running(&c.k, "worker");
+        let error = c.refused(&["open", "--detach"]);
+        assert!(error.contains("already open"), "{error}");
+        thread::sleep(Duration::from_secs(1));
+        assert_eq!(running(&c.k, "worker"), pids, "it was stopped");
+    });
+    c.assert_back("after an open");
+}
+
+#[test]
+fn a_suspend_or_a_close_goes_through_when_the_starting_sous_is_slow_to_exit() {
+    for (command, code) in [("suspend", "suspended"), ("close", "closed")] {
+        let c = Crashed::new();
+        fs::write(c.k.home.path().join("first-run"), "").unwrap();
+        // Under a second supervisor it isn't that one's child, and takes a stop as a request.
+        c.cut_off("sous recorded");
+        c.wait_for_sous_that_is_up();
+        let pids = running(&c.k, "sous");
+        fs::write(c.k.instance().join("slow-exit"), "until removed").unwrap();
+        let resuming = start_resume(&c.k, &[]);
+        let start = Instant::now();
+        while !c
+            .k
+            .command()
+            .arg("status")
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
+            assert!(start.elapsed() < Duration::from_secs(20), "no supervisor");
+            thread::sleep(Duration::from_millis(30));
+        }
+        thread::sleep(Duration::from_secs(1));
+        c.k.call(&[command]);
+        let answer = resume_answer(resuming);
+        assert_eq!(answer["code"], code, "{answer}");
+        wait_until_gone(&pids);
+    }
+}
+
+#[test]
+fn a_starting_sous_that_runs_as_a_copy_of_itself_is_stopped_with_it() {
+    let c = Crashed::new();
+    let copies = c.k.home.path().join("copies-itself");
+    fs::write(&copies, "").unwrap();
+    // It comes back as such a copy too.
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    c.assert_back("as a copy");
+
+    // ps escapes such a name, and tests run without a locale, as a program started from the Dock.
+    let base = tempfile::tempdir().unwrap();
+    let base = base.path().join("Zoë 🧑‍🍳");
+    fs::create_dir(&base).unwrap();
+    let c = Crashed::of(Kitchen::new_in(&base));
+    let copies = c.k.home.path().join("copies-itself");
+    fs::write(&copies, "").unwrap();
+    c.cut_off("sous recorded");
+    c.wait_for_sous_that_is_up();
+    let first = running(&c.k, "sous");
+    let slow = c.k.instance().join("slow-exit");
+    fs::write(&slow, "until removed").unwrap();
+    c.k.call(&["open", "--resume", "--detach"]);
+    assert_eq!(
+        running(&c.k, "sous").iter().find(|p| first.contains(p)),
+        None
+    );
+    fs::remove_file(slow).unwrap();
+    c.assert_back("after a copy");
+}
+
+#[test]
+fn a_copy_that_a_starting_sous_leaves_as_it_is_stopped_is_stopped_too() {
+    let c = Crashed::new();
+    let fixture = |name: &str| c.k.home.path().join(name);
+    fs::write(fixture("copies-itself"), "").unwrap();
+    fs::write(fixture("copies-late"), "").unwrap();
+    fs::write(fixture("first-run"), "").unwrap();
+    c.cut_off("sous recorded");
+    c.wait_for_sous_that_is_up();
+    let first = running(&c.k, "sous");
+    c.k.call(&["hold", "a-stop"]);
+    // The hold refuses the resume, which stops the sous that was starting.
+    assert_eq!(resume_only(&c.k, &[])["code"], "stopped");
+    wait_until_gone(&first);
+    c.assert_still_saved("a late copy");
+}
+
+#[test]
+fn resume_only_says_starting_while_kitchen_restarts_the_sous_itself() {
+    for (command, what) in [
+        (&["lead-model", "opus"][..], "model"),
+        (&["move", "--account", "work", "--", "sous"], "account"),
+    ] {
+        let k = Kitchen::new();
+        let work = json!({"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"]});
+        write_global(&k, json!({"accounts": {"work": work}}).to_string());
+        k.open();
+        let before = k.call(&["status", "--full"]);
+        let sous = agent(&before, "sous");
+        fs::write(sous["transcript"].as_str().unwrap(), "{}\n").unwrap();
+        // Under a second supervisor it isn't that one's child, and takes a stop as a request.
+        kill_hard(before["supervisor_pid"].as_i64().unwrap());
+        let back = resume_only(&k, &[]);
+        assert_eq!(back["code"], "already_running", "{back}");
+        k.call(&["start-delivery", back["attempt"].as_str().unwrap()]);
+        let slow = k.instance().join("slow-exit");
+        fs::write(&slow, "until removed").unwrap();
+        k.call(command);
+        let status = k.wait(|s| {
+            let sous = agent(s, "sous");
+            sous["cutover"]["phase"] == "stopping" || sous["restarting"] == true
+        });
+        let answer = resume_only(&k, &[]);
+        assert_eq!(answer["code"], "starting", "{what}: {answer}");
+        assert_eq!(answer["attempt"], Value::Null, "{what}: {answer}");
+        // Its supervisor dies too: the old process doesn't count as the sous being back.
+        kill_hard(status["supervisor_pid"].as_i64().unwrap());
+        let state = fs::read(k.instance().join("state.json")).unwrap();
+        let answer = resume_only(&k, &[]);
+        assert_eq!(answer["code"], "binding_unknown", "{what}: {answer}");
+        let says = format!("change of {what} wasn't finished");
+        assert!(answer["text"].as_str().unwrap().contains(&says), "{answer}");
+        assert!(fs::read(k.instance().join("state.json")).unwrap() == state);
+        k.wait_for_supervisor_exit();
+        k.call(&["open", "--resume", "--detach"]);
+        fs::remove_file(slow).unwrap();
+        let after = k.wait_up_to(30, |s| {
+            let now = agent(s, "sous");
+            now["ready"] == true && now["execution"] != sous["execution"]
+        });
+        let expected = [("model", "opus"), ("account", "work")];
+        let expected = expected.iter().find(|(key, _)| *key == what).unwrap().1;
+        assert_eq!(agent(&after, "sous")[what], expected);
+        assert_eq!(resume_only(&k, &[])["code"], "already_running");
+    }
+}
+
+#[test]
+fn a_running_sous_whose_restart_or_move_was_cut_off_is_not_taken_back() {
+    for (key, code, turn_ended) in [
+        ("restarting", "still_exiting", false),
+        ("moving", "binding_unknown", false),
+        // The end of its turn, which the move was waiting for, is still to be read.
+        ("moving", "binding_unknown", true),
+    ] {
+        let k = Kitchen::new();
+        k.open();
+        let before = k.call(&["status", "--full"]);
+        kill_hard(before["supervisor_pid"].as_i64().unwrap());
+        let path = k.instance().join("state.json");
+        let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let sous = &mut state["agents"]["sous"];
+        sous[key] = json!(true);
+        let event = k.instance().join("events/1-waiting.json");
+        if turn_ended {
+            (sous["busy"], sous["prompt"]) = (json!(true), json!("p"));
+            let stop = json!({"owned": true, "recorded_at": 1, "execution": sous["execution"],
+                "payload": {"hook_event_name": "Stop", "session_id": sous["session"],
+                    "prompt_id": "p", "last_assistant_message": "done"}});
+            fs::write(&event, stop.to_string()).unwrap();
+        }
+        let state = state.to_string();
+        fs::write(&path, &state).unwrap();
+        let answer = resume_only(&k, &[]);
+        assert_eq!(answer["code"], code, "{key}: {answer}");
+        assert_eq!(event.exists(), turn_ended, "{key}");
+        assert!(fs::read_to_string(&path).unwrap() == state, "{key}");
+        assert_eq!(running(&k, "sous").len(), 1, "{key}");
+    }
+}
+
+#[test]
+fn a_ticket_for_a_cook_that_is_coming_back_waits_for_it() {
+    let c = while_the_cook_comes_back(|c| {
+        let s = c.k.call(&["status"]);
+        let mut agents = s["agents"].as_array().unwrap().iter();
+        let worker = agents.find(|a| a["name"] == "worker").unwrap();
+        assert_eq!(worker["state"], "starting", "{worker}");
+        c.k.call(&["ticket", "worker", "sent meanwhile"]);
+    });
+    let after = c.assert_back("with a ticket");
+    let attempt = after["delivery"]["awaiting_release"].as_str().unwrap();
+    c.k.call(&["start-delivery", attempt]);
+    c.k.wait_up_to(30, |_| times_given(&c.k, "sent meanwhile") == 1);
+}
+
+#[test]
+fn a_close_stops_the_cook_that_is_coming_back() {
+    let mut pids = Vec::new();
+    while_the_cook_comes_back(|c| {
+        pids = running(&c.k, "worker");
+        c.k.call(&["close"]);
+    });
+    wait_until_gone(&pids);
+}
+
+#[test]
+fn a_suspend_stops_the_cook_that_is_coming_back() {
+    let mut pids = Vec::new();
+    let c = while_the_cook_comes_back(|c| {
+        pids = running(&c.k, "worker");
+        c.k.call(&["suspend"]);
+    });
+    c.k.wait_for_supervisor_exit();
+    wait_until_gone(&pids);
+    assert!(!c.k.instance().join("attempt.json").exists());
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    c.assert_back("after a suspend");
+}
+
+#[test]
+fn a_cook_clocked_out_or_hired_again_while_it_comes_back_is_not_reported_missing() {
+    for command in ["clock-out", "hire"] {
+        let (mut pids, mut asked) = (Vec::new(), None);
+        let c = while_the_cook_comes_back(|c| {
+            pids = running(&c.k, "worker");
+            // A hire answers only once the new cook has checked in.
+            let mut c = c.k.command();
+            c.args([command, "worker"]).stdout(Stdio::null());
+            asked = Some(c.spawn().unwrap());
+            wait_until_gone(&pids);
+        });
+        assert!(asked.unwrap().wait().unwrap().success(), "{command}");
+        let after = c.k.wait(|_| !c.k.instance().join("attempt.json").exists());
+        assert!(!told(&after, "could not bring back"), "{command}: {after}");
+        let left = if command == "hire" { 1 } else { 0 };
+        assert_eq!(running(&c.k, "worker").len(), left, "{command}");
+    }
+}
+
+#[test]
+fn a_cook_whose_login_changes_while_it_comes_back_stays_as_it_was_saved() {
+    let mut pids = Vec::new();
+    let c = while_the_cook_comes_back(|c| {
+        pids = running(&c.k, "worker");
+        let login = c.k.home.path().join(".claude");
+        fs::create_dir_all(&login).unwrap();
+        fs::write(login.join("signed-in-as"), "someone@else.example").unwrap();
+    });
+    let after =
+        c.k.wait_up_to(30, |s| told(s, "could not bring back cook worker"));
+    wait_until_gone(&pids);
+    for key in ["session", "execution"] {
+        let before = &agent(&c.before, "worker")[key];
+        assert_eq!(&agent(&after, "worker")[key], before, "{key}");
+    }
+}
+
+#[test]
+fn a_hold_keeps_cooks_from_coming_back_until_it_is_lifted() {
+    let c = Crashed::new();
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    c.k.call(&["hold", "a-stop"]);
+    kill_hard(hosted(agent(&c.before, "worker")));
+    assert_eq!(resume_only(&c.k, &[])["code"], "stopped");
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(running(&c.k, "worker"), Vec::<i32>::new());
+    c.k.call(&["lift-hold", "a-stop"]);
+    assert_eq!(resume_only(&c.k, &[])["code"], "already_running");
+    c.assert_back("once lifted");
+}
+
+#[test]
+fn a_scheduled_run_that_fell_due_waits_for_the_cook_that_is_coming_back() {
+    let c = Crashed::new();
+    kill_hard(hosted(agent(&c.before, "worker")));
+    let file = c.k.instance().join("state.json");
+    let mut state: Value = serde_json::from_slice(&c.state).unwrap();
+    state["schedules"] = json!([{
+        "name": "daily", "to": "worker", "when": {"every": 86400}, "text": "Daily job.",
+        "next_run": 1000, "last_ticket": null, "last_skip": null, "failures": 0,
+        "counted": null, "paused": null
+    }]);
+    fs::write(&file, state.to_string()).unwrap();
+    let held = c.k.home.path().join("first-run-worker");
+    fs::write(&held, "").unwrap();
+    let answer = resume_only(&c.k, &[]);
+    c.k.call(&["start-delivery", answer["attempt"].as_str().unwrap()]);
+    thread::sleep(Duration::from_secs(1));
+    let schedules = c.k.call(&["schedule", "ls"]);
+    assert!(
+        schedules["schedules"][0]["last_skip"].is_null(),
+        "{schedules}"
+    );
+    fs::remove_file(held).unwrap();
+    c.assert_back("with a run due");
+    c.k.wait(|s| {
+        let mut tickets = s["tickets"].as_array().unwrap().iter();
+        tickets.any(|t| t["text"].as_str().unwrap().contains("Daily job."))
+    });
+}
+
+#[test]
+fn a_cook_that_exits_while_another_comes_back_is_noticed_as_soon_as_ever() {
+    let k = Kitchen::new();
+    k.open();
+    for name in ["busy", "lost"] {
+        k.call(&["hire", name]);
+        k.wait(|s| agent(s, name)["ready"] == true);
+    }
+    k.call(&["ticket", "busy", "sleep=100 work"]);
+    let before = k.wait(|s| agent(s, "busy")["ticket_prompt"].is_string());
+    fs::write(k.home.path().join("first-run-lost"), "").unwrap();
+    kill_hard(hosted(agent(&before, "lost")));
+    assert_eq!(resume_only(&k, &[])["cooks"], json!(["lost"]));
+    kill_hard(hosted(agent(&before, "busy")));
+    k.wait_up_to(30, |s| s["tickets"][0]["status"] != "delivered");
+    assert!(k.instance().join("attempt.json").exists(), "lost gave up");
+}
+
+#[test]
+fn a_sous_whose_restart_was_cut_off_is_resumed_once() {
+    let c = Crashed::new();
+    let mut state: Value = serde_json::from_slice(&c.state).unwrap();
+    state["agents"]["sous"]["restarting"] = json!(true);
+    fs::write(c.k.instance().join("state.json"), state.to_string()).unwrap();
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    let after = c.assert_back("cut-off restart");
+    assert!(agent(&after, "sous")["restarting"] != true, "{after}");
+}
+
+#[test]
+fn a_ticket_nobody_took_still_waits_after_a_resume_that_was_cut_off() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["ticket", "sous", "sleep=60 in progress"]);
+    k.wait(|s| agent(s, "sous")["prompt"].is_string());
+    k.call(&["release", "sous"]);
+    k.call(&["ticket", "sous", "never taken"]);
+    let before = k.wait(|s| s["tickets"][1]["status"] == "delivering");
+    kill_hard(before["supervisor_pid"].as_i64().unwrap());
+    kill_hard(hosted(agent(&before, "sous")));
+    let state = fs::read(k.instance().join("state.json")).unwrap();
+    let c = Crashed { k, state, before };
+    c.cut_off("sous saving");
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    let after = c.k.call(&["status", "--full"]);
+    assert_eq!(after["tickets"][1]["standing"], "waiting", "{after}");
+}
+
+#[test]
+fn a_cook_whose_ticket_was_taken_back_before_a_crash_goes_on_working() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+    k.call(&["ticket", "worker", "sleep=5 in progress"]);
+    k.wait(|s| agent(s, "worker")["ticket_prompt"].is_string());
+    k.call(&["release", "worker"]);
+    k.call(&["ticket", "worker", "never taken"]);
+    let before = k.wait(|s| s["tickets"][1]["status"] == "delivering");
+    kill_hard(before["supervisor_pid"].as_i64().unwrap());
+    let id = before["tickets"][1]["full_id"].as_str().unwrap();
+    let execution = agent(&before, "worker")["execution"].as_str().unwrap();
+    let post = k.instance().join("agents").join(execution);
+    let post = post.join("mailbox").join(format!("{id}.json"));
+    fs::rename(&post, post.with_extension("withdrawn")).unwrap();
+    k.call(&["open", "--resume", "--detach"]);
+    k.wait_up_to(30, |s| s["tickets"][1]["status"] == "completed");
+    assert_eq!(times_given(&k, "never taken"), 1);
+}
+
+#[test]
+fn a_cook_in_a_restart_of_its_own_is_not_started_twice() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    let first = k.wait(|s| agent(s, "worker")["ready"] == true);
+    // Under a second supervisor the cook isn't its child, and takes a stop as a request.
+    kill_hard(first["supervisor_pid"].as_i64().unwrap());
+    k.call(&["open", "--resume", "--detach"]);
+    let s = k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "worker")["ready"] == true);
+    let slow = k.instance().join("slow-exit");
+    fs::write(&slow, "until removed").unwrap();
+    let execution = agent(&s, "worker")["execution"].as_str().unwrap();
+    // As a session from before the delivery mod is, it has no mailbox, so kitchen restarts it.
+    fs::remove_dir_all(k.instance().join("agents").join(execution).join("mailbox")).unwrap();
+    k.wait(|s| agent(s, "worker")["restarting"] == true);
+    let before = started(&k);
+    kill_hard(hosted(agent(&s, "sous")));
+    let held = k.home.path().join("first-run-sous");
+    fs::write(&held, "").unwrap();
+    let resuming = start_resume(&k, &[]);
+    let start = Instant::now();
+    while running(&k, "sous").is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(20), "no sous");
+        thread::sleep(Duration::from_millis(30));
+    }
+    fs::remove_file(slow).unwrap();
+    wait_until_gone(&[hosted(agent(&s, "worker")) as i32]);
+    fs::remove_file(held).unwrap();
+    assert_eq!(resume_answer(resuming)["code"], "resumed");
+    let after = k.wait_up_to(30, |s| agent(s, "worker")["ready"] == true);
+    let session = &agent(&s, "worker")["session"];
+    assert_eq!(&agent(&after, "worker")["session"], session);
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(started(&k), before + 2, "one of the sous, one of the cook");
+    assert_eq!(running(&k, "worker").len(), 1);
+}
+
+/// A crashed kitchen with a Codex cook, stopped too.
+fn crashed_codex() -> (Crashed, codex_mock::Server) {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    k.open();
+    k.call(&["hire", "sol", "--backend", "codex"]);
+    let before = k.wait(|s| agent(s, "sol")["ready"] == true);
+    kill_hard(before["supervisor_pid"].as_i64().unwrap());
+    kill_hosted_agents(&before, &["sous", "sol"]);
+    let state = fs::read(k.instance().join("state.json")).unwrap();
+    (Crashed { k, state, before }, mock)
+}
+
+#[test]
+fn a_codex_cook_whose_thread_cannot_reopen_is_kept_and_never_started_afresh() {
+    let (c, mock) = crashed_codex();
+    mock.reject(&["thread/resume"]);
+    let asked = mock.requests().len();
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    let after =
+        c.k.wait_up_to(30, |s| told(s, "could not bring back cook sol"));
+    for key in ["session", "execution"] {
+        assert_eq!(agent(&after, "sol")[key], agent(&c.before, "sol")[key]);
+    }
+    let asked = mock.requests().split_off(asked);
+    assert!(asked.iter().all(|r| r["method"] != "thread/start"));
+}
+
+#[test]
+fn a_codex_cook_whose_return_is_cut_off_never_has_two_processes() {
+    let (c, _mock) = crashed_codex();
+    c.cut_off("sol started");
+    let start = Instant::now();
+    while running(&c.k, "sol").is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(20), "no process");
+        thread::sleep(Duration::from_millis(30));
+    }
+    let first = running(&c.k, "sol");
+    assert_eq!(resume_only(&c.k, &[])["cooks"], json!(["sol"]));
+    c.k.wait_up_to(30, |s| agent(s, "sol")["ready"] == true);
+    let now = running(&c.k, "sol");
+    assert!(now.len() == 1 && now != first, "{first:?}, then {now:?}");
+}
+
+#[test]
+fn a_close_or_a_stopped_supervisor_ends_the_sous_that_was_starting() {
+    let c = Crashed::new();
+    c.cut_off("sous recorded");
+    c.wait_for_running_sous();
+    let pids = running(&c.k, "sous");
+    c.k.call(&["close"]);
+    wait_until_gone(&pids);
+
+    let c = Crashed::new();
+    fs::write(c.k.home.path().join("first-run"), "").unwrap();
+    let resuming = start_resume(&c.k, &[]);
+    c.wait_for_running_sous();
+    let supervisor = c.k.call(&["status", "--full"])["supervisor_pid"].clone();
+    unsafe { libc::kill(supervisor.as_i64().unwrap() as i32, libc::SIGTERM) };
+    let out = resuming.wait_with_output().unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("was stopped before the sous checked in"),
+        "{error}"
+    );
+    c.k.wait_for_supervisor_exit();
+    c.assert_still_saved("a stopped supervisor");
+}
+
+#[test]
+fn a_resume_whose_supervisor_is_killed_late_still_brings_the_sous_back() {
+    let c = Crashed::new();
+    let held = c.k.home.path().join("first-run");
+    fs::write(&held, "").unwrap();
+    let resuming = start_resume(&c.k, &[]);
+    c.wait_for_running_sous();
+    let supervisor = c.k.call(&["status", "--full"])["supervisor_pid"].clone();
+    // Longer than a caller waits for one that gives no answer at all.
+    thread::sleep(Duration::from_secs(21));
+    // The caller started it, so it stays a zombie until that ends.
+    unsafe { libc::kill(supervisor.as_i64().unwrap() as i32, libc::SIGKILL) };
+    fs::remove_file(held).unwrap();
+    let answer = resume_answer(resuming);
+    assert_eq!(answer["code"], "resumed", "{answer}");
+    c.assert_back("killed late");
+}
+
+fn start_over(k: &Kitchen, vars: &[(&str, &str)]) -> Value {
+    resume_answer(start_recovery(k, "start-over", vars))
+}
+impl Crashed {
+    /// The kitchen has one sous, on a conversation that isn't the saved one.
+    fn assert_started_over(&self, when: &str) -> Value {
+        let after = self.k.wait_up_to(60, |s| agent(s, "sous")["ready"] == true);
+        assert_eq!(self.sous_running(), 1, "{when}");
+        assert!(!self.k.home.path().join("two-sous").exists(), "{when}");
+        assert!(!self.k.instance().join("attempt.json").exists(), "{when}");
+        let sous = agent(&after, "sous");
+        assert_ne!(sous["session"], agent(&self.before, "sous")["session"]);
+        assert_eq!(sous["session"], sous["execution"], "{when}");
+        after
+    }
+    fn lose_the_conversation(&self) {
+        let sous = agent(&self.before, "sous");
+        fs::remove_file(sous["transcript"].as_str().unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn starting_over_keeps_the_old_record_and_the_waiting_work() {
+    let c = Crashed::new();
+    c.lose_the_conversation();
+    let path = c.k.instance().join("state.json");
+    let mut saved: Value = serde_json::from_slice(&c.state).unwrap();
+    saved["agents"]["sous"]["last_observed_turn"] = json!("old-turn");
+    fs::write(&path, saved.to_string()).unwrap();
+    assert_eq!(resume_only(&c.k, &[])["code"], "conversation_missing");
+    let answer = start_over(&c.k, &[]);
+    assert_eq!(answer["code"], "started_over", "{answer}");
+    let after = c.assert_started_over("started over");
+    let old = agent(&c.before, "sous");
+    let new = agent(&after, "sous");
+    assert_eq!(answer["replaced"]["session"], old["session"]);
+    assert_eq!(answer["replaced"]["transcript"], old["transcript"]);
+    assert!(new["transcript"].is_string() && new["transcript"] != old["transcript"]);
+    let archive = fs::read_to_string(c.k.instance().join("archive.jsonl")).unwrap();
+    let archived: Value = serde_json::from_str(archive.trim()).unwrap();
+    for field in ["name", "execution", "session", "transcript"] {
+        assert_eq!(archived["agent"][field], old[field], "{field}");
+    }
+    // Nothing the old conversation said about itself is said of the new one.
+    assert_eq!(new["last_observed_turn"], Value::Null);
+    // The cook goes on, and the ticket the old sous was on is for a person to decide about.
+    let (worker, was) = (agent(&after, "worker"), agent(&c.before, "worker"));
+    assert_eq!(worker["execution"], was["execution"]);
+    let ticket = |s: &Value, text: &str| {
+        let mut tickets = s["tickets"].as_array().unwrap().iter();
+        tickets.find(|t| t["text"] == text).unwrap().clone()
+    };
+    let cut_off = ticket(&after, "sleep=60 in progress");
+    assert_eq!(cut_off["standing"], "uncertain");
+    let listed = json!([{"ticket": cut_off["id"], "full_id": cut_off["full_id"], "cook": "sous"}]);
+    assert_eq!(answer["uncertain"], listed);
+    assert_eq!(ticket(&after, "still queued")["standing"], "waiting");
+    // A second press changes nothing.
+    let state = || fs::read(c.k.instance().join("state.json")).unwrap();
+    let saved = state();
+    assert_eq!(start_over(&c.k, &[])["code"], "already_running");
+    assert!(state() == saved);
+    assert_eq!(times_given(&c.k, "still queued"), 0);
+    c.k.call(&["start-delivery", answer["attempt"].as_str().unwrap()]);
+    c.k.wait(|s| ticket(s, "still queued")["standing"] == "finished");
+    assert_eq!(times_given(&c.k, "still queued"), 1);
+    assert_eq!(times_given(&c.k, "in progress"), 1);
+    // From here on the new conversation is the one that comes back.
+    let before = c.k.call(&["status", "--full"]);
+    c.k.call(&["suspend"]);
+    c.k.wait_for_supervisor_exit();
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    let back = c.k.wait(|s| agent(s, "sous")["ready"] == true);
+    let session = &agent(&before, "sous")["session"];
+    assert_eq!(&agent(&back, "sous")["session"], session);
+}
+
+/// The sous of each of these can't be resumed, and `start-over` is what every refusal names.
+#[test]
+fn a_lost_conversation_can_always_be_started_over() {
+    let failed = json!({"account": "work", "model": "opus", "changes_model": true,
+        "phase": "failed", "interrupted": false});
+    type Edit = fn(&mut Value, &Value);
+    let edits: [(&str, Edit); 5] = [
+        ("no identity", |a, _| a["binding"]["who"] = Value::Null),
+        ("no login", |a, _| {
+            a.as_object_mut().unwrap().remove("binding");
+        }),
+        ("unfinished cutover", |a, plan| a["cutover"] = plan.clone()),
+        ("unfinished move", |a, _| {
+            (a["account"], a["moving"], a["carry"]) = (json!("work"), json!(true), json!(true));
+            a["moving_from"] = json!({"account": null});
+        }),
+        // As a build that didn't record where the session ran left it.
+        ("failed move", |a, _| {
+            (a["account"], a["carry"]) = (json!("work"), json!(true));
+        }),
+    ];
+    for (case, edit) in edits {
+        let mut c = Crashed::new();
+        c.lose_the_conversation();
+        let path = c.k.instance().join("state.json");
+        let mut saved: Value = serde_json::from_slice(&c.state).unwrap();
+        edit(&mut saved["agents"]["sous"], &failed);
+        c.state = saved.to_string().into_bytes();
+        fs::write(&path, &c.state).unwrap();
+        // One that fails leaves an unfinished change as it was, too.
+        let exit_start = c.k.home.path().join("exit-start");
+        fs::write(&exit_start, "").unwrap();
+        assert_eq!(start_over(&c.k, &[])["code"], "start_timed_out", "{case}");
+        c.assert_still_saved(case);
+        fs::remove_file(exit_start).unwrap();
+        let answer = start_over(&c.k, &[]);
+        assert_eq!(answer["code"], "started_over", "{case}: {answer}");
+        let after = c.assert_started_over(case);
+        let sous = agent(&after, "sous");
+        assert!(
+            sous.get("cutover").is_none() && sous.get("carry").is_none(),
+            "{sous}"
+        );
+        assert!(sous.get("account").is_none(), "{case}: {sous}");
+        assert_eq!(sous["model"], agent(&c.before, "sous")["model"], "{case}");
+    }
+}
+
+/// Kitchen doesn't save an API address, so it comes from the shell of whoever starts over.
+#[test]
+fn starting_over_takes_an_api_address_from_the_shell() {
+    let mut c = Crashed::new();
+    c.lose_the_conversation();
+    let path = c.k.instance().join("state.json");
+    let mut saved: Value = serde_json::from_slice(&c.state).unwrap();
+    saved["agents"]["sous"]["binding"]["endpoint"] = json!(true);
+    saved["own_login"]["endpoint"] = json!(true);
+    c.state = saved.to_string().into_bytes();
+    fs::write(&path, &c.state).unwrap();
+    let answer = start_over(&c.k, &[]);
+    assert_eq!(answer["code"], "binding_unknown", "{answer}");
+    let text = answer["text"].as_str().unwrap();
+    assert!(text.contains("Run kitchen start-over where"), "{text}");
+    c.assert_still_saved("no address");
+    let address = "https://gateway.example.com";
+    let answer = start_over(&c.k, &[("ANTHROPIC_BASE_URL", address)]);
+    assert_eq!(answer["code"], "started_over", "{answer}");
+    let after = c.assert_started_over("with the address");
+    let execution = agent(&after, "sous")["execution"].as_str().unwrap();
+    let launched = c.k.instance().join("agents").join(execution);
+    let env = fs::read(launched.join("launch-env.json")).unwrap();
+    let env: Value = serde_json::from_slice(&env).unwrap();
+    assert_eq!(env["ANTHROPIC_BASE_URL"], address);
+}
+
+/// Between turns, only the last turn it saved tells a lost conversation from none.
+#[test]
+fn an_idle_sous_whose_conversation_is_lost_is_not_replaced() {
+    let k = Kitchen::new();
+    k.open();
+    let ticket = k.call(&["ticket", "sous", "one turn"])["ticket"].clone();
+    let before = k.wait(|s| {
+        let mut tickets = s["tickets"].as_array().unwrap().iter();
+        let done = tickets.any(|t| t["id"] == ticket && t["standing"] == "finished");
+        done && agent(s, "sous")["busy"] == false
+    });
+    let sous = agent(&before, "sous");
+    assert!(sous["prompt"].is_null(), "{sous}");
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    fs::remove_file(sous["transcript"].as_str().unwrap()).unwrap();
+    let count = started(&k);
+    for open in [&["open", "--detach"][..], &["open", "--resume", "--detach"]] {
+        let out = k.command().args(open).output().unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && error.contains("start-over"),
+            "{error}"
+        );
+    }
+    assert_eq!(started(&k), count);
+    let after = k.call(&["status", "--full"]);
+    assert_eq!(agent(&after, "sous")["session"], sous["session"]);
+}
+
+#[test]
+fn a_start_over_that_cannot_keep_a_record_starts_nothing() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    let before = k.wait(|s| agent(s, "worker")["ready"] == true);
+    kill_hosted_agents(&before, &["sous", "worker"]);
+    k.wait(|s| agent(s, "sous")["ready"] == false && agent(s, "worker")["ready"] == false);
+    let archive = k.instance().join("archive.jsonl");
+    fs::create_dir(&archive).unwrap();
+    let mut command = k.command();
+    let out = command.arg("start-over").output().unwrap();
+    assert!(!out.status.success());
+    let count = started(&k);
+    thread::sleep(Duration::from_secs(1));
+    let after = k.call(&["status", "--full"]);
+    assert_eq!(started(&k), count, "a cook was started");
+    for name in ["sous", "worker"] {
+        assert_eq!(
+            agent(&after, name)["execution"],
+            agent(&before, name)["execution"]
+        );
+    }
+    fs::remove_dir(archive).unwrap();
+    assert_eq!(start_over(&k, &[])["code"], "started_over");
+    k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "worker")["ready"] == true);
+}
+
+#[test]
+fn a_start_over_that_fails_changes_nothing() {
+    let c = Crashed::new();
+    let started = c.started();
+    let refused = |code: &str| {
+        let answer = start_over(&c.k, &[]);
+        assert_eq!(answer["code"], code, "{answer}");
+        c.assert_still_saved(code);
+        assert_eq!(c.started(), started, "{code}: a sous was started");
+    };
+    let login = c.k.home.path().join(".claude");
+    fs::create_dir_all(&login).unwrap();
+    fs::write(login.join("signed-out"), "").unwrap();
+    refused("not_signed_in");
+    fs::remove_file(login.join("signed-out")).unwrap();
+    fs::write(login.join("signed-in-as"), "someone@else.example").unwrap();
+    refused("binding_mismatch");
+    fs::remove_file(login.join("signed-in-as")).unwrap();
+    c.k.call(&["hold", "a-stop"]);
+    refused("stopped");
+    c.k.call(&["lift-hold", "a-stop"]);
+    let aside = c.k.home.path().join("aside");
+    fs::rename(&c.k.cwd, &aside).unwrap();
+    refused("folder_missing");
+    fs::rename(&aside, &c.k.cwd).unwrap();
+    for (file, vars) in [
+        ("exit-start", &[][..]),
+        ("first-run", &[("KITCHEN_TEST_RESUME_WAIT", "4")]),
+    ] {
+        let file = c.k.home.path().join(file);
+        fs::write(&file, "").unwrap();
+        let answer = start_over(&c.k, vars);
+        assert_eq!(answer["code"], "start_timed_out", "{answer}");
+        c.assert_still_saved(&file.display().to_string());
+        fs::remove_file(file).unwrap();
+    }
+    assert!(!c.k.instance().join("archive.jsonl").exists());
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    c.assert_back("after every failed start-over");
+}
+
+/// Whichever command follows a start-over that was cut off gets the conversation it asks for.
+#[test]
+fn a_start_over_cut_off_at_any_point_is_never_finished_by_a_resume() {
+    for point in ["written", "started", "recorded", "saving", "saved"] {
+        for next in [
+            &["resume-only"][..],
+            &["open", "--resume", "--detach"],
+            &["start-over"],
+        ] {
+            let when = format!("{point}, then {next:?}");
+            let c = Crashed::new();
+            c.cut_off_in("start-over", &format!("sous {point}"));
+            let state = fs::read(c.k.instance().join("state.json")).unwrap();
+            assert_eq!(state == c.state, point != "saved", "{when}");
+            let answer = c.k.call(next);
+            let started_over = next == ["start-over"] || point == "saved";
+            if next == ["start-over"] && point == "saved" {
+                // The new sous is up already, so this left the kitchen as it was: with nothing to
+                // serve it.
+                c.k.wait_for_supervisor_exit();
+                c.k.call(&["open", "--resume", "--detach"]);
+            }
+            if started_over {
+                c.assert_started_over(&when);
+            } else {
+                c.assert_back(&when);
+            }
+            let code = match next[0] {
+                "open" => continue,
+                _ if point == "saved" => "already_running",
+                "start-over" => "started_over",
+                _ => "resumed",
+            };
+            assert_eq!(answer["code"], code, "{when}: {answer}");
+        }
+    }
+    // Nor does a start-over finish a resume.
+    let c = Crashed::new();
+    c.cut_off("sous recorded");
+    assert_eq!(start_over(&c.k, &[])["code"], "started_over");
+    c.assert_started_over("after a resume");
+}
+
+#[test]
+fn a_start_over_and_a_resume_at_once_do_not_answer_for_each_other() {
+    let c = Crashed::new();
+    let held = c.k.home.path().join("first-run");
+    fs::write(&held, "").unwrap();
+    let starting = start_recovery(&c.k, "start-over", &[]);
+    c.wait_for_running_sous();
+    assert_eq!(resume_only(&c.k, &[])["code"], "busy");
+    assert_eq!(start_over(&c.k, &[])["code"], "starting");
+    fs::remove_file(held).unwrap();
+    assert_eq!(resume_answer(starting)["code"], "started_over");
+    c.assert_started_over("both at once");
+}
+
+#[test]
+fn a_start_over_leaves_a_running_sous_alone() {
+    let k = Kitchen::new();
+    k.open();
+    let before = k.call(&["status", "--full"]);
+    let path = k.instance().join("state.json");
+    kill_hard(before["supervisor_pid"].as_i64().unwrap());
+    let state = fs::read(&path).unwrap();
+    let answer = start_over(&k, &[]);
+    assert_eq!(answer["code"], "already_running", "{answer}");
+    k.wait_for_supervisor_exit();
+    assert!(fs::read(&path).unwrap() == state);
+    assert_eq!(resume_only(&k, &[])["code"], "already_running");
+    let after = k.call(&["status", "--full"]);
+    for field in ["execution", "session"] {
+        assert_eq!(agent(&after, "sous")[field], agent(&before, "sous")[field]);
+    }
+}
+
+#[test]
+fn an_open_never_replaces_a_saved_conversation() {
+    let c = Crashed::new();
+    let started = c.started();
+    let error = c.refused(&["open", "--detach"]);
+    for command in ["kitchen open --resume", "kitchen start-over"] {
+        assert!(error.contains(command), "{error}");
+    }
+    c.assert_still_saved("a plain open");
+    assert_eq!(c.started(), started);
+    // One that can't be resumed is kept too, and its stopped cook isn't started without it.
+    kill_hard(hosted(agent(&c.before, "worker")));
+    c.lose_the_conversation();
+    let error = c.refused(&["open", "--resume", "--detach"]);
+    assert!(error.contains("kitchen start-over"), "{error}");
+    assert_eq!(c.started(), started);
+    let after = c.k.call(&["status", "--full"]);
+    let session = &agent(&c.before, "sous")["session"];
+    assert_eq!(&agent(&after, "sous")["session"], session);
+}
+
+/// Before its first turn an agent has no conversation to lose.
+#[test]
+fn an_agent_that_never_had_a_turn_begins_one_when_it_is_opened_again() {
+    for reopen in [&["open", "--detach"][..], &["open", "--resume", "--detach"]] {
+        let k = Kitchen::new();
+        k.open();
+        k.call(&["hire", "worker"]);
+        let before = k.wait(|s| agent(s, "worker")["ready"] == true);
+        kill_hard(before["supervisor_pid"].as_i64().unwrap());
+        kill_hosted_agents(&before, &["sous", "worker"]);
+        let path = k.instance().join("state.json");
+        let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for name in ["sous", "worker"] {
+            forget_turns(&mut saved["agents"][name]);
+        }
+        fs::write(&path, saved.to_string()).unwrap();
+        k.call(reopen);
+        let resumes = reopen.contains(&"--resume");
+        let after = k.wait(|s| {
+            agent(s, "sous")["ready"] == true && (!resumes || agent(s, "worker")["ready"] == true)
+        });
+        let sous = agent(&after, "sous");
+        assert_ne!(sous["execution"], agent(&before, "sous")["execution"]);
+        assert_eq!(sous["session"], sous["execution"]);
+    }
+}
+
+/// Runs `kitchen resume-only` while its sous is held before the check-in, does `meanwhile`, and
+/// returns the answer.
+fn resume_only_while(c: &Crashed, meanwhile: impl FnOnce()) -> Value {
+    let held = c.k.home.path().join("first-run");
+    fs::write(&held, "").unwrap();
+    let resuming = start_resume(&c.k, &[]);
+    c.wait_for_running_sous();
+    meanwhile();
+    let _ = fs::remove_file(&held);
+    resume_answer(resuming)
+}
+
+#[test]
+fn a_stop_or_another_login_while_the_sous_starts_undoes_the_resume() {
+    let c = Crashed::new();
+    let hold = || drop(c.k.call(&["hold", "a-stop"]));
+    let answer = resume_only_while(&c, hold);
+    assert_eq!(answer["code"], "stopped", "{answer}");
+    c.assert_still_saved("held");
+    c.k.call(&["lift-hold", "a-stop"]);
+    let login = c.k.home.path().join(".claude");
+    fs::create_dir_all(&login).unwrap();
+    let signed_in = login.join("signed-in-as");
+    let answer = resume_only_while(&c, || {
+        fs::write(&signed_in, "someone@else.example").unwrap()
+    });
+    assert_eq!(answer["code"], "binding_mismatch", "{answer}");
+    c.assert_still_saved("another login");
+    fs::remove_file(signed_in).unwrap();
+    // Meanwhile it can be followed, and nothing that would be lost is taken on.
+    let answer = resume_only_while(&c, || {
+        let following = resume_only(&c.k, &[]);
+        assert_eq!(following["code"], "starting", "{following}");
+        assert!(following["attempt"].is_string(), "{following}");
+        let error = c.refused(&["ticket", "worker", "new"]);
+        assert!(error.contains("being brought back"), "{error}");
+        c.k.call(&["suspend"]);
+    });
+    assert_eq!(answer["code"], "suspended", "{answer}");
+    c.k.wait_for_supervisor_exit();
+    assert_eq!(c.sous_running(), 0);
+    // A stopped kitchen comes back the same way.
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    c.assert_back("after a suspend");
+}
+
+#[test]
+fn nothing_starts_until_the_last_attempt_has_exited() {
+    let c = Crashed::new();
+    c.cut_off("sous recorded");
+    c.wait_for_sous_that_is_up();
+    c.k.call(&["hold", "a-stop"]);
+    let slow = c.k.instance().join("slow-exit");
+    fs::write(&slow, "until removed").unwrap();
+    fs::write(c.k.instance().join("unkillable"), "").unwrap();
+    let answer = resume_only(&c.k, &[]);
+    assert_eq!(answer["code"], "still_exiting", "{answer}");
+    c.k.call(&["lift-hold", "a-stop"]);
+    let error = c.refused(&["open", "--detach"]);
+    assert!(error.contains("supervisor"), "{error}");
+    assert_eq!(resume_only(&c.k, &[])["code"], "still_exiting");
+    assert_eq!(c.sous_running(), 1);
+    fs::remove_file(slow).unwrap();
+    let start = Instant::now();
+    while c.sous_running() > 0 {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(resume_only(&c.k, &[])["code"], "resumed");
+    c.assert_back("once it had exited");
+}
+
+#[test]
+fn resume_only_takes_back_a_sous_that_outlived_its_supervisor() {
+    let k = Kitchen::new();
+    k.open();
+    let before = k.call(&["status", "--full"]);
+    k.call(&["hold", "keep"]);
+    k.call(&["ticket", "sous", "waits for the release"]);
+    k.call(&["lift-hold", "keep"]);
+    k.wait(|s| s["tickets"][0]["standing"] == "finished");
+    kill_hard(before["supervisor_pid"].as_i64().unwrap());
+    let answer = resume_only(&k, &[]);
+    assert_eq!(answer["code"], "already_running", "{answer}");
+    let after = k.call(&["status", "--full"]);
+    assert_ne!(after["supervisor_pid"], before["supervisor_pid"]);
+    let execution = &agent(&before, "sous")["execution"];
+    assert_eq!(&agent(&after, "sous")["execution"], execution);
+    let attempt = answer["attempt"].as_str().unwrap();
+    assert_eq!(after["delivery"]["awaiting_release"], attempt);
+}
+
+#[test]
+fn ten_resumes_at_once_start_one_sous() {
+    let c = Crashed::new();
+    let started = c.started();
+    // Threads would each get a socket folder of their own, so these are only processes.
+    let all: Vec<_> = (0..10).map(|_| start_resume(&c.k, &[])).collect();
+    let answers: Vec<_> = all.into_iter().map(resume_answer).collect();
+    for answer in &answers {
+        let code = answer["code"].as_str().unwrap();
+        let known = ["resumed", "starting", "already_running"].contains(&code);
+        assert!(known, "{answer}");
+    }
+    assert!(
+        answers.iter().any(|a| a["code"] == "resumed"),
+        "{answers:?}"
+    );
+    c.assert_back("ten at once");
+    assert_eq!(c.started(), started + 1);
+}
+
+#[test]
+fn a_resumed_kitchen_whose_supervisor_dies_before_the_release_delivers_once_after_the_next() {
+    let c = Crashed::new();
+    let first = resume_only(&c.k, &[]);
+    let status = c.assert_back("resumed");
+    kill_hard(status["supervisor_pid"].as_i64().unwrap());
+    let second = resume_only(&c.k, &[]);
+    assert_eq!(second["code"], "already_running", "{second}");
+    let late =
+        c.k.call(&["start-delivery", first["attempt"].as_str().unwrap()]);
+    assert_eq!(late["code"], "unknown_attempt");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(times_given(&c.k, "still queued"), 0);
+    for _ in 0..2 {
+        c.k.call(&["start-delivery", second["attempt"].as_str().unwrap()]);
+    }
+    let start = Instant::now();
+    while times_given(&c.k, "still queued") == 0 {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        thread::sleep(Duration::from_millis(50));
+    }
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(times_given(&c.k, "still queued"), 1);
+}
+
+#[test]
+fn what_a_running_cook_finishes_during_a_failed_resume_is_reported_after_the_next_start() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+    k.call(&["ticket", "worker", "sleep=6 long work"]);
+    let before = k.wait(|s| agent(s, "worker")["ticket_prompt"].is_string());
+    kill_hard(before["supervisor_pid"].as_i64().unwrap());
+    kill_hard(hosted(agent(&before, "sous")));
+    let state = fs::read(k.instance().join("state.json")).unwrap();
+    let held = k.home.path().join("first-run");
+    fs::write(&held, "").unwrap();
+    let answer = resume_only(&k, &[("KITCHEN_TEST_RESUME_WAIT", "9")]);
+    assert_eq!(answer["code"], "start_timed_out", "{answer}");
+    assert!(fs::read(k.instance().join("state.json")).unwrap() == state);
+    fs::remove_file(held).unwrap();
+    assert_eq!(resume_only(&k, &[])["code"], "resumed");
+    let after = k.wait(|s| !s["reports"].as_array().unwrap().is_empty());
+    assert_eq!(after["reports"][0]["outcome"], "completed", "{after}");
+    assert_eq!(after["tickets"][0]["standing"], "finished", "{after}");
+}
+
+#[test]
+fn stopped_cooks_follow_the_sous_and_one_that_cannot_keeps_its_record_and_tickets() {
+    let k = Kitchen::new();
+    let _mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    k.open();
+    for (name, backend) in [("eng", "claude"), ("lost", "claude"), ("sol", "codex")] {
+        k.call(&["hire", name, "--backend", backend]);
+        k.wait(|s| agent(s, name)["ready"] == true);
+    }
+    k.call(&["hold", "keep"]);
+    k.call(&["ticket", "lost", "still waiting"]);
+    let before = k.call(&["status", "--full"]);
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    k.call(&["lift-hold", "keep"]);
+    fs::remove_file(agent(&before, "lost")["transcript"].as_str().unwrap()).unwrap();
+    let answer = resume_only(&k, &[]);
+    assert_eq!(answer["code"], "resumed", "{answer}");
+    assert_eq!(answer["cooks"], json!(["eng", "lost", "sol"]));
+    // Three starts, one after another.
+    let after = k.wait_up_to(60, |s| {
+        let told = |r: &Value| {
+            r["text"]
+                .as_str()
+                .unwrap()
+                .contains("could not bring back cook lost")
+        };
+        agent(s, "eng")["ready"] == true
+            && agent(s, "sol")["ready"] == true
+            && s["reports"].as_array().unwrap().iter().any(told)
+    });
+    for name in ["eng", "sol"] {
+        assert_eq!(
+            agent(&after, name)["session"],
+            agent(&before, name)["session"]
+        );
+        assert_ne!(
+            agent(&after, name)["execution"],
+            agent(&before, name)["execution"]
+        );
+    }
+    for key in ["session", "execution", "transcript"] {
+        assert_eq!(
+            agent(&after, "lost")[key],
+            agent(&before, "lost")[key],
+            "{key}"
+        );
+    }
+    assert_eq!(after["tickets"][0]["standing"], "waiting", "{after}");
+    assert_eq!(after["tickets"][0]["status"], "queued", "{after}");
+    assert!(!k.instance().join("attempt.json").exists());
+}
+
+#[test]
+fn a_resume_only_from_an_agents_shell_uses_the_saved_login_and_none_of_that_shells() {
+    let c = Crashed::new();
+    let other = c.k.home.path().join("other-login");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("signed-in-as"), "someone@else.example").unwrap();
+    let answer = resume_only(
+        &c.k,
+        &[
+            ("CLAUDE_CONFIG_DIR", other.to_str().unwrap()),
+            ("ANTHROPIC_API_KEY", "a-key"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "a-token"),
+            ("PROFILE_SENTINEL", "from-the-shell"),
+        ],
+    );
+    assert_eq!(answer["code"], "resumed", "{answer}");
+    let after = c.assert_back("another shell");
+    let execution = agent(&after, "sous")["execution"].as_str().unwrap();
+    let env =
+        c.k.instance()
+            .join("agents")
+            .join(execution)
+            .join("launch-env.json");
+    let env: Value = serde_json::from_slice(&fs::read(env).unwrap()).unwrap();
+    for name in [
+        "CLAUDE_CONFIG_DIR",
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "PROFILE_SENTINEL",
+    ] {
+        assert_eq!(env[name], Value::Null, "{name}");
+    }
 }
 
 #[test]
@@ -1834,6 +5857,11 @@ fn peer_acceptance_completes_without_report_and_reply_is_a_ticket() {
     });
     assert_eq!(state["reports"], json!([]));
     assert_eq!(state["tickets"][0]["reply_to"], id);
+    // The kitchen that answered knows its answer arrived.
+    let answered = k.call(&["status", "--full", "--kitchen", "peer"]);
+    let answered = &answered["tickets"][0];
+    assert_eq!(answered["attempts"][0]["reply"], "taken", "{answered}");
+    assert_eq!(answered["standing"], "finished");
     let received = fs::read_to_string(
         Path::new(state["notes"].as_str().unwrap())
             .parent()
@@ -2425,7 +6453,7 @@ fn codex_recovery_cases() {
             );
         }
         let output = k.command().args(["open", "--detach"]).output().unwrap();
-        assert!(String::from_utf8_lossy(&output.stderr).contains("attach sous"));
+        assert_revived(&output);
         let state = k.wait(|s| {
             s["reports"]
                 .as_array()
@@ -2467,6 +6495,163 @@ fn codex_recovery_cases() {
 }
 
 #[test]
+fn idle_only_clock_out_returns_a_refusal_from_the_cli() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+
+    let queued = k.call(&["ticket", "worker", "sleep=30 review"]);
+    let refusal = k
+        .command()
+        .args(["clock-out", "--idle-only", "--", "worker"])
+        .output()
+        .unwrap();
+    assert_eq!(refusal.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refusal.stderr).starts_with("ERR_KITCHEN not_idle: "));
+    let status = k.call(&["status", "--full"]);
+    assert_eq!(agent(&status, "worker")["name"], "worker");
+    let review = status["tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == queued["ticket"])
+        .unwrap();
+    assert!(matches!(
+        review["status"].as_str(),
+        Some("queued" | "delivering" | "delivered")
+    ));
+}
+
+#[test]
+fn a_hermes_cook_takes_tickets_reports_and_ends_its_process_on_clock_out() {
+    let k = Kitchen::new();
+    // A copy of the fake ACP agent under this kitchen, so its processes can be told apart.
+    let fake = k.home.path().join("hermes_fake.py");
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/acp_agent.py"),
+        &fake,
+    )
+    .unwrap();
+    let log = k.home.path().join("acp.log");
+    let mut open = k.command();
+    open.env("KITCHEN_TEST_HERMES", &fake)
+        .env("FAKE_ACP_PROVIDER", "1")
+        .env("FAKE_ACP_LOG", &log)
+        // The sous's own session, which Hermes is no part of.
+        .env("CLAUDE_CODE_SESSION_ACCESS_TOKEN", "secret")
+        .args(["open", "--detach"]);
+    assert!(open.output().unwrap().status.success());
+    k.wait(|s| agent(s, "sous")["ready"] == true);
+    let running = || {
+        Command::new("pgrep")
+            .args(["-f", fake.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+
+    k.call(&["hire", "worker", "--backend", "hermes"]);
+    let s = k.wait(|s| agent(s, "worker")["ready"] == true);
+    assert_eq!(agent(&s, "worker")["session"], "sess-1");
+    assert!(running());
+
+    let id = k.call(&["ticket", "worker", "hello"])["ticket"].clone();
+    let s = k.wait(|s| {
+        s["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["ticket"] == id)
+    });
+    let report = s["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["ticket"] == id)
+        .unwrap();
+    assert_eq!(report["outcome"], "completed");
+    assert_eq!(report["text"], "echo: hello");
+    let sent = fs::read_to_string(&log).unwrap();
+    assert!(
+        sent.contains(&format!("Kitchen ticket {}", id.as_str().unwrap())),
+        "{sent}"
+    );
+
+    let id = k.call(&["ticket", "worker", "env"])["ticket"].clone();
+    let s = k.wait(|s| {
+        let mut reports = s["reports"].as_array().unwrap().iter();
+        reports.any(|r| r["ticket"] == id)
+    });
+    let mut reports = s["reports"].as_array().unwrap().iter();
+    let seen = reports.find(|r| r["ticket"] == id).unwrap()["text"].to_string();
+    assert!(seen.contains("KITCHEN_"), "{seen}");
+    assert!(!seen.contains("CLAUDE_CODE_SESSION"), "{seen}");
+
+    k.call(&["ticket", "worker", "slow"]);
+    k.wait(|s| agent(s, "worker")["ticket_prompt"].is_string());
+    k.call(&["clock-out", "worker"]);
+    assert!(fs::read_to_string(&log).unwrap().contains("session/cancel"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while running() {
+        assert!(Instant::now() < deadline, "hermes acp outlived clock-out");
+        thread::sleep(Duration::from_millis(30));
+    }
+    let s = k.call(&["status", "--full"]);
+    let agents = s["agents"].as_array().unwrap();
+    assert!(
+        !agents.iter().any(|a| a["agent"]["name"] == "worker"),
+        "{s}"
+    );
+}
+
+#[test]
+fn a_hermes_cook_works_through_its_queue_once_hermes_is_back_and_each_outage_is_reported() {
+    let k = Kitchen::new();
+    let down = k.home.path().join("hermes-down");
+    let fake = k.home.path().join("hermes_fake.py");
+    let agent_py = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/acp_agent.py");
+    // The fake agent, which won't start while `down` exists.
+    let script = format!(
+        "import os, sys\nif os.path.exists({down:?}): sys.exit(1)\n{}",
+        fs::read_to_string(agent_py).unwrap()
+    );
+    fs::write(&fake, script).unwrap();
+    let mut open = k.command();
+    open.env("KITCHEN_TEST_HERMES", &fake)
+        .env("FAKE_ACP_PROVIDER", "1")
+        .args(["open", "--detach"]);
+    assert!(open.output().unwrap().status.success());
+    k.wait(|s| agent(s, "sous")["ready"] == true);
+    k.call(&["hire", "worker", "--backend", "hermes"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+
+    let outages = |s: &Value| {
+        let reports = s["reports"].as_array().unwrap().iter();
+        reports
+            .filter(|r| r["text"].as_str().unwrap().contains("can't be reached"))
+            .map(|r| r["outcome"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    for (told, text) in [(1, "first"), (2, "second")] {
+        fs::write(&down, "").unwrap();
+        k.call(&["ticket", "worker", "exit"]);
+        k.wait(|s| outages(s).len() == told);
+        let id = k.call(&["ticket", "worker", text])["ticket"].clone();
+        fs::remove_file(&down).unwrap();
+        let s = k.wait(|s| {
+            let mut reports = s["reports"].as_array().unwrap().iter();
+            reports.any(|r| r["ticket"] == id)
+        });
+        let mut reports = s["reports"].as_array().unwrap().iter();
+        let report = reports.find(|r| r["ticket"] == id).unwrap();
+        assert_eq!(report["text"], format!("echo: {text}"));
+        assert_eq!(outages(&s), vec!["warning"; told]);
+    }
+}
+
+#[test]
 fn codex_rehire_refuses_a_live_turn_after_ui_exit() {
     let k = Kitchen::new();
     let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
@@ -2501,6 +6686,40 @@ fn codex_rehire_refuses_a_live_turn_after_ui_exit() {
             .any(|r| r["method"] == "thread/archive" && r["params"]["threadId"] == a["session"])
     );
     drop(k);
+}
+
+/// Codex tells of a turn kitchen interrupted just as of one someone did.
+#[test]
+fn a_codex_turn_says_who_cut_it_off() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    mock.end_on_interrupt();
+    k.open();
+    for name in ["basil", "sage"] {
+        k.call(&["hire", name, "--backend", "codex"]);
+        k.wait(|s| agent(s, name)["ready"] == true);
+    }
+    let send = |name, text| {
+        let id = k.call(&["ticket", name, text])["ticket"].clone();
+        id.as_str().unwrap().to_owned()
+    };
+    let ended_by = |s: &Value, id: &str| ticket(s, id)["attempts"][0]["ended_by"].clone();
+    let esc = send("basil", "PRESSED_ESC");
+    let s = k.wait(|s| ticket(s, &esc)["status"] == "interrupted");
+    assert_eq!(ended_by(&s, &esc), "interrupt");
+
+    let long = ["basil", "sage"].map(|name| send(name, "LONG sleep=5"));
+    k.wait(|s| long.iter().all(|id| ticket(s, id)["status"] == "delivered"));
+    k.call(&["clock-out", "basil"]);
+    let s = k.call(&["status", "--full"]);
+    assert_eq!(ended_by(&s, &long[0]), "clock_out");
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    let saved = fs::read(k.instance().join("state.json")).unwrap();
+    let saved: Value = serde_json::from_slice(&saved).unwrap();
+    let mut tickets = saved["tickets"].as_array().unwrap().iter();
+    let cut_off = tickets.find(|t| t["id"] == long[1]).unwrap();
+    assert_eq!(cut_off["attempts"][0]["ended_by"], "restart");
 }
 
 #[test]
@@ -2727,14 +6946,15 @@ fn codex_model_tiers_follow_the_newest_listed_version_across_resumes() {
 fn codex_cook_on_another_provider_keeps_it_across_resumes() {
     let k = Kitchen::new();
     let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
-    // A provider defined for the kitchen is inert until a cook picks it.
-    let provider = json!({"name": "Other", "base_url": "http://example.com/v1",
-        "auth": {"command": "echo", "args": ["x"]}});
+    // A provider in the user's Codex config is inert until a cook picks it.
+    let user = k.home.path().join(".codex");
+    fs::create_dir_all(&user).unwrap();
     fs::write(
-        k.cwd.join(".kitchen.json"),
-        json!({"cooks": {"codex": {"config": {"model_providers": {"or": provider}}}}}).to_string(),
+        user.join("config.toml"),
+        "[model_providers.or]\nname = 'Other'\nbase_url = 'http://example.com/v1'\n",
     )
     .unwrap();
+    let folder = k.cwd.join(".kitchen.json");
     k.open();
     let refused = |args: &[&str], message: &str| {
         let out = k.command().args(args).output().unwrap();
@@ -2768,6 +6988,43 @@ fn codex_cook_on_another_provider_keeps_it_across_resumes() {
         ],
         "--provider needs the provider's model ID",
     );
+    // The cook's window reads only Codex's own config, so it would close at once.
+    for config in [
+        json!({"model_providers": {"here": {"name": "Here"}}}),
+        json!({"model_providers.here": {"name": "Here"}}),
+        json!({"model_providers.here.name": "Here"}),
+    ] {
+        fs::write(
+            &folder,
+            json!({"cooks": {"codex": {"config": config}}}).to_string(),
+        )
+        .unwrap();
+        refused(
+            &[
+                "hire",
+                "c",
+                "--backend",
+                "codex",
+                "--provider",
+                "here",
+                "--model",
+                "m",
+            ],
+            "define the model provider here in",
+        );
+    }
+    assert!(
+        mock.requests()
+            .iter()
+            .all(|r| r["method"] != "thread/start")
+    );
+    // What the folder adds to a provider Codex has goes with the cook.
+    let added = json!({"or": {"query_params": {"v": "1"}}});
+    fs::write(
+        &folder,
+        json!({"cooks": {"codex": {"config": {"model_providers": added}}}}).to_string(),
+    )
+    .unwrap();
     k.call(&[
         "hire",
         "grok",
@@ -2798,7 +7055,7 @@ fn codex_cook_on_another_provider_keeps_it_across_resumes() {
     assert_eq!(grok["config"]["model_provider"], "or");
     assert!(plain["config"].get("model_provider").is_none());
     for start in [grok, plain] {
-        assert_eq!(start["config"]["model_providers"]["or"], provider);
+        assert_eq!(start["config"]["model_providers"], added);
     }
     let rows = k.call(&["status"])["agents"].clone();
     let row = |name: &str| {
@@ -3101,7 +7358,7 @@ fn silent_reports_do_not_count_as_unread() {
 }
 
 #[test]
-fn a_permission_prompt_is_reported_once_and_clears_when_the_turn_ends() {
+fn each_permission_prompt_is_reported_once_and_clears_when_the_turn_ends() {
     let k = Kitchen::new();
     k.open();
     k.call(&["hire", "worker"]);
@@ -3124,7 +7381,7 @@ fn a_permission_prompt_is_reported_once_and_clears_when_the_turn_ends() {
         .iter()
         .filter(|r| r["outcome"] == "blocked")
         .collect();
-    assert_eq!(blocked.len(), 1, "{after}");
+    assert_eq!(blocked.len(), 2, "{after}");
     assert!(
         blocked[0]["text"]
             .as_str()
@@ -3241,14 +7498,14 @@ fn resume_restores_dead_agents_and_leaves_live_cooks_untouched() {
         k.call(&["open", "--resume", "--detach"]);
         let after = k.call(&["status", "--full"]);
         for name in ["sous", "claude", "codex"] {
-            assert_eq!(
-                agent(&after, name)["execution"],
-                agent(&current, name)["execution"]
-            );
-            assert_eq!(
-                agent(&after, name)["handle"],
-                agent(&current, name)["handle"]
-            );
+            let (now, then) = (agent(&after, name), agent(&current, name));
+            // Only an agent whose process is gone is started again, so say which one that was.
+            for field in ["execution", "handle"] {
+                assert_eq!(
+                    now[field], then[field],
+                    "{name} was started again (sous_alive: {sous_alive}).\nbefore: {then}\nafter: {now}"
+                );
+            }
         }
         assert_eq!(
             mock.requests()
@@ -3262,43 +7519,7 @@ fn resume_restores_dead_agents_and_leaves_live_cooks_untouched() {
 }
 
 #[test]
-fn failed_claude_resume_starts_fresh_and_reports_the_loss() {
-    let k = Kitchen::new();
-    k.open();
-    let state = k.call(&["status", "--full"]);
-    unsafe {
-        libc::kill(
-            state["supervisor_pid"].as_i64().unwrap() as i32,
-            libc::SIGKILL,
-        );
-        libc::kill(
-            agent(&state, "sous")["handle"]["Hosted"]
-                .as_str()
-                .unwrap()
-                .parse()
-                .unwrap(),
-            libc::SIGKILL,
-        );
-    }
-    thread::sleep(Duration::from_millis(100));
-    let path = k.instance().join("state.json");
-    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    fs::remove_file(saved["agents"]["sous"]["transcript"].as_str().unwrap()).unwrap();
-    saved["agents"]["sous"]["session"] = json!("missing-session");
-    fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
-    k.call(&["open", "--resume", "--detach"]);
-    let after = k.wait(|s| agent(s, "sous")["ready"] == true);
-    assert_ne!(agent(&after, "sous")["session"], "missing-session");
-    assert!(after["reports"].as_array().unwrap().iter().any(|r| {
-        r["text"]
-            .as_str()
-            .unwrap()
-            .contains("Could not resume sous conversation missing-session")
-    }));
-}
-
-#[test]
-fn rejected_codex_resume_starts_fresh_and_reports_the_loss() {
+fn a_codex_cook_whose_resume_is_refused_is_kept_with_its_tickets() {
     let k = Kitchen::new();
     let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
     let foo = |v: &str| format!(r#"{{"cooks":{{"codex":{{"env":{{"FOO":"{v}"}}}}}}}}"#);
@@ -3330,25 +7551,13 @@ fn rejected_codex_resume_starts_fresh_and_reports_the_loss() {
     .unwrap();
     let resumed = mock.requests().len();
     k.call(&["open", "--resume", "--detach"]);
-    let after =
-        k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "worker")["ready"] == true);
-    // The fresh conversation also takes the permissions in effect now.
-    assert_eq!(agent(&after, "worker")["permissions"], "yolo");
-    let fresh = mock.requests().split_off(resumed);
-    let thread = fresh
-        .iter()
-        .find(|r| r["method"] == "thread/start")
-        .unwrap();
-    assert_eq!(thread["params"]["approvalPolicy"], "never");
-    // It keeps the hire's .kitchen.json settings, as a resume would.
-    assert_eq!(
-        thread["params"]["config"]["shell_environment_policy.set"]["FOO"],
-        "1"
-    );
-    assert_ne!(
-        agent(&after, "worker")["session"],
-        agent(&before, "worker")["session"]
-    );
+    let after = k.wait(|s| agent(s, "sous")["ready"] == true);
+    let mut asked = mock.requests().split_off(resumed).into_iter();
+    assert!(!asked.any(|r| r["method"] == "thread/start"));
+    for field in ["session", "execution"] {
+        let was = &agent(&before, "worker")[field];
+        assert_eq!(&agent(&after, "worker")[field], was);
+    }
     assert_eq!(agent(&after, "worker")["backend"], "codex");
     assert!(after["reports"].as_array().unwrap().iter().any(|r| {
         r["text"]
@@ -3356,13 +7565,16 @@ fn rejected_codex_resume_starts_fresh_and_reports_the_loss() {
             .unwrap()
             .contains("\"message\":\"request refused\"")
     }));
-    assert!(
-        after["reports"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["ticket"] == ticket && r["outcome"] == "completed")
-    );
+    // Once it can be resumed, it goes on in the same conversation and its turn is reported.
+    mock.reject(&[]);
+    k.call(&["open", "--resume", "--detach"]);
+    let back = k.wait(|s| {
+        let mut reports = s["reports"].as_array().unwrap().iter();
+        agent(s, "worker")["ready"] == true
+            && reports.any(|r| r["ticket"] == ticket && r["outcome"] == "completed")
+    });
+    let session = &agent(&before, "worker")["session"];
+    assert_eq!(&agent(&back, "worker")["session"], session);
     k.call(&["close"]);
 }
 
@@ -3919,6 +8131,54 @@ fn statusline_context_is_used_for_status_and_report_snapshots() {
             .unwrap()["context"]["percent"],
         42.5
     );
+}
+
+#[test]
+fn statusline_rate_limits_show_in_status_once_claude_reports_them() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    let ready = k.wait(|s| agent(s, "worker")["ready"] == true);
+    let execution = agent(&ready, "worker")["execution"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let statusline = |payload: Value| {
+        let mut child = k
+            .command()
+            .arg("statusline")
+            .env("KITCHEN_INSTANCE", k.instance())
+            .env("KITCHEN_AGENT", "worker")
+            .env("KITCHEN_EXECUTION", &execution)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{payload}").unwrap();
+        assert!(child.wait_with_output().unwrap().status.success());
+    };
+    let row = |status: &Value| {
+        status["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "worker")
+            .unwrap()
+            .clone()
+    };
+    // Before its first reply a session reports no rate_limits, and status shows none.
+    statusline(json!({"context_window":{"used_percentage":1.0}}));
+    k.wait(|s| agent(s, "worker")["context"]["percent"] == 1.0);
+    assert!(row(&k.call(&["status"])).get("rate_limits").is_none());
+    let limits = json!({
+        "five_hour":{"used_percentage":23.5,"resets_at":1738425600},
+        "seven_day":{"used_percentage":41.2,"resets_at":1738857600}
+    });
+    statusline(json!({"context_window":{"used_percentage":2.0},"rate_limits":limits}));
+    k.wait(|s| agent(s, "worker")["context"]["percent"] == 2.0);
+    let status = k.call(&["status"]);
+    assert_eq!(row(&status)["rate_limits"], limits);
+    assert_eq!(row(&status)["ctx_percent"], 2.0);
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -4675,6 +8935,8 @@ fn update_tells_how_to_resume_a_kitchen_whose_new_supervisor_cannot_start() {
     );
     let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(answer["restarted"], json!([]), "{answer}");
+    assert_eq!(answer["finished"], false, "{answer}");
+    assert_eq!(answer["not_restarted"], json!(["plain folder"]), "{answer}");
     let warning = answer["warnings"][0].as_str().unwrap();
     let (_, open) = warning
         .split_once("If a kitchen stayed stopped, run ")
@@ -4826,6 +9088,57 @@ fn a_relaunch_that_fails_after_the_stop_says_how_to_recover() {
 }
 
 #[test]
+fn restart_resumes_one_held_cook_and_leaves_the_rest_running() {
+    let k = Kitchen::new();
+    k.open();
+    for name in ["worker", "other"] {
+        k.call(&["hire", name]);
+        k.wait(|s| agent(s, name)["ready"] == true);
+    }
+    // Held as a cook from before the delivery mod is, once its released turn was never seen to end.
+    let before = kill_supervisor(&k);
+    let old = agent(&before, "worker").clone();
+    let execution = old["execution"].as_str().unwrap();
+    fs::remove_dir_all(k.instance().join("agents").join(execution).join("mailbox")).unwrap();
+    let path = k.instance().join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let worker = &mut state["agents"]["worker"];
+    worker["ready"] = json!(false);
+    worker["released"] = json!("p0");
+    worker["blocked"] =
+        json!({"id": "startup", "kind": "startup", "reason": "held", "since": 1, "reported": true});
+    fs::write(&path, state.to_string()).unwrap();
+    k.command().args(["open", "--detach"]).output().unwrap();
+    thread::sleep(Duration::from_millis(1500));
+    let held = k.call(&["status", "--full"]);
+    assert_eq!(agent(&held, "worker")["execution"], execution);
+    assert!(agent(&held, "worker")["blocked"].is_object());
+
+    assert_eq!(k.call(&["restart", "worker"])["restarting"], "worker");
+    let after = k.wait(|s| agent(s, "worker")["ready"] == true);
+    let new = agent(&after, "worker");
+    assert_ne!(new["execution"], execution);
+    assert_eq!(new["session"], old["session"]);
+    assert!(new["blocked"].is_null(), "{new}");
+    for name in ["sous", "other"] {
+        let kept = |s: &Value| agent(s, name)["execution"].clone();
+        assert_eq!(kept(&after), kept(&before), "{name}");
+    }
+    let id = k.call(&["ticket", "worker", "after the restart"])["ticket"].clone();
+    k.wait(|s| {
+        let mut reports = s["reports"].as_array().unwrap().iter();
+        reports.any(|r| r["ticket"] == id)
+    });
+    // It isn't held any more.
+    let again = k.command().args(["restart", "worker"]).output().unwrap();
+    let error = String::from_utf8_lossy(&again.stderr);
+    assert!(
+        !again.status.success() && error.contains("isn't held"),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_live_claude_from_before_the_mod_is_resumed_on_it_once() {
     let k = Kitchen::new();
     k.open();
@@ -4967,7 +9280,7 @@ fn update_restarts_running_supervisors_and_keeps_agents() {
     let name = before["kitchen"]["name"].clone();
     assert_eq!(
         answer,
-        json!({"updated": true, "from": format!("v{}-41", env!("CARGO_PKG_VERSION")), "to": tag, "restarted": [name]})
+        json!({"updated": true, "from": format!("v{}-41", env!("CARGO_PKG_VERSION")), "to": tag, "restarted": [name], "finished": true})
     );
     let installed = fs::metadata(&exe).unwrap();
     assert_ne!(
@@ -5006,19 +9319,45 @@ fn update_restarts_running_supervisors_and_keeps_agents() {
     });
     assert_eq!(state["reports"][0]["outcome"], "completed");
 
-    let out = update(&k, &exe, &releases, Some(42));
+    // The installed kitchen is current, but the supervisor still says it is build 41.
+    let again = || -> Value {
+        let out = update(&k, &exe, &releases, Some(42));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let answer = again();
+    assert_eq!(answer["updated"], false);
+    assert_eq!(answer["restarted"], json!([]));
+    assert_eq!(answer["finished"], false, "{answer}");
+    assert_eq!(answer["not_restarted"], json!(["plain folder"]), "{answer}");
+    assert_eq!(
+        k.call(&["status", "--full"])["supervisor_pid"],
+        new_supervisor
+    );
+
+    // The command it prints restarts the kitchen on build 42, and the next update leaves it alone.
+    let warning = answer["warnings"][0].as_str().unwrap();
+    let (_, restart) = warning.split_once("; run ").unwrap();
+    let (restart, _) = restart.split_once(" to restart every").unwrap();
+    let restart = format!("export KITCHEN_TEST_BUILD=42; {restart}");
+    let out = run_printed(&k, &k.cwd, &restart);
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(answer["updated"], false);
+    let current = k.call(&["status", "--full"])["supervisor_pid"].clone();
+    assert_ne!(current, new_supervisor);
+    let answer = again();
+    assert_eq!(answer["finished"], true, "{answer}");
     assert_eq!(answer["restarted"], json!([]));
-    assert_eq!(
-        k.call(&["status", "--full"])["supervisor_pid"],
-        new_supervisor
-    );
+    assert!(answer.get("not_restarted").is_none(), "{answer}");
+    assert!(answer.get("warnings").is_none(), "{answer}");
+    assert_eq!(k.call(&["status", "--full"])["supervisor_pid"], current);
 }
 
 #[test]
@@ -5277,6 +9616,21 @@ fn foreground_open_passes_signals_to_its_sous_and_ends_as_it_did() {
         assert_eq!((status.code(), status.signal()), (code, died_of));
         assert_ne!(unsafe { libc::kill(sous, 0) }, 0, "its sous is gone");
     }
+}
+
+#[test]
+fn the_test_agent_exits_on_a_stop_that_lands_in_a_destructor() {
+    let k = Kitchen::new();
+    let mut open = k
+        .command()
+        .arg("open")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let state = k.wait_for_sous();
+    k.send(agent(&state, "sous"), "STOP_IN_DESTRUCTOR");
+    assert_eq!(wait_to_exit(&mut open).code(), Some(0));
 }
 
 #[test]
@@ -5806,6 +10160,158 @@ fn ls_gives_a_running_kitchen_the_command_that_attaches_it_and_a_stopped_one_non
     assert_eq!(listed()["attach_command"], Value::Null);
 }
 
+/// Every file and folder under `dir`, with each file's content and modification time.
+fn tree(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>, std::time::SystemTime)> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let modified = fs::symlink_metadata(&path).unwrap().modified().unwrap();
+        if path.is_dir() {
+            found.push((path.clone(), None, modified));
+            found.extend(tree(&path));
+        } else {
+            found.push((path.clone(), fs::read(&path).ok(), modified));
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn ls_tells_a_crashed_kitchen_from_a_suspended_one() {
+    let k = Kitchen::new();
+    k.open();
+    let listed = || k.call(&["ls"])["kitchens"][0].clone();
+    let running = listed();
+    assert_eq!(running["lifecycle"], "running");
+    assert_eq!(running["resumable"], true);
+    let supervisor = &running["supervisor"];
+    let pid = k.call(&["status", "--full"])["supervisor_pid"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(supervisor["pid"], pid);
+    assert_eq!(supervisor["alive"], true);
+    assert!(supervisor["started"].as_u64().unwrap() > 0);
+    assert!(!supervisor["boot"].as_str().unwrap().is_empty());
+    let version = k.command().arg("--version").output().unwrap().stdout;
+    let version = String::from_utf8(version).unwrap();
+    assert_eq!(
+        version.trim(),
+        format!("kitchen {}", supervisor["build"].as_str().unwrap())
+    );
+    assert_eq!(supervisor["formats"], json!({"request": 8, "state": 20}));
+    assert_eq!(running["state_format"], 20);
+
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    wait_for_exit(pid);
+    let before = tree(k.home.path());
+    let crashed = listed();
+    assert_eq!(tree(k.home.path()), before, "ls changed something");
+    assert_eq!(crashed["running"], false);
+    assert_eq!(crashed["lifecycle"], "running");
+    assert_eq!(crashed["resumable"], true);
+    assert_eq!(crashed["supervisor"]["id"], supervisor["id"]);
+    assert_eq!(crashed["supervisor"]["alive"], false);
+
+    // The next supervisor is another one, and a suspend is not a crash.
+    k.call(&["open", "--resume", "--detach"]);
+    let resumed = listed();
+    assert_eq!(resumed["lifecycle"], "running");
+    assert_ne!(resumed["supervisor"]["id"], supervisor["id"]);
+    assert_eq!(resumed["supervisor"]["alive"], true);
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    let suspended = listed();
+    assert_eq!(suspended["lifecycle"], "suspended");
+    assert_eq!(suspended["resumable"], true);
+}
+
+#[test]
+fn ls_does_not_take_another_process_or_boot_for_the_supervisor() {
+    let k = Kitchen::new();
+    k.open();
+    let pid = k.call(&["status", "--full"])["supervisor_pid"]
+        .as_i64()
+        .unwrap();
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    wait_for_exit(pid);
+    let path = k.instance().join("state.json");
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    // A supervisor of another kitchen, whose identity is of a process that still runs.
+    let other = Kitchen::new();
+    other.open();
+    let live = other.call(&["ls"])["kitchens"][0]["supervisor"].clone();
+    let alive = |identity: &Value| {
+        let mut state = saved.clone();
+        state["supervisor"] = identity.clone();
+        fs::write(&path, state.to_string()).unwrap();
+        k.call(&["ls"])["kitchens"][0]["supervisor"]["alive"].clone()
+    };
+    assert_eq!(alive(&live), true);
+    let mut reused = live.clone();
+    reused["started"] = json!(live["started"].as_u64().unwrap() - 1);
+    assert_eq!(alive(&reused), false);
+    let mut rebooted = live.clone();
+    rebooted["boot"] = json!("an-earlier-boot");
+    assert_eq!(alive(&rebooted), false);
+}
+
+#[test]
+fn ls_says_unknown_for_state_that_does_not_say_and_state_it_cannot_read() {
+    let k = Kitchen::new();
+    let home = k.home.path().join("kitchens/saved");
+    fs::create_dir_all(&home).unwrap();
+    let project = json!({"name": "plain folder", "cwd": fs::canonicalize(&k.cwd).unwrap()});
+    fs::write(home.join("project.json"), project.to_string()).unwrap();
+    let shown = || {
+        let listed = k.call(&["ls"])["kitchens"][0].clone();
+        assert_eq!(listed["running"], false);
+        assert_eq!(listed["supervisor"], Value::Null);
+        ["lifecycle", "resumable", "state_format"].map(|key| listed[key].clone())
+    };
+    assert_eq!(shown(), [json!("unknown"), json!(false), Value::Null]);
+    let state = home.join("state.json");
+    let old = include_str!("fixtures/v0/state.json");
+    fs::write(&state, old).unwrap();
+    assert_eq!(shown(), [json!("unknown"), json!(false), json!(0)]);
+    // The newest state from before the lifecycle was recorded.
+    let mut value: Value = serde_json::from_str(old).unwrap();
+    value["version"] = json!(12);
+    fs::write(&state, value.to_string()).unwrap();
+    assert_eq!(shown(), [json!("unknown"), json!(false), json!(12)]);
+    // A newer build may mean something else by the same names.
+    let newer =
+        json!({"version": 99, "run_state": "running", "agents": {}, "tickets": [], "reports": []});
+    fs::write(&state, newer.to_string()).unwrap();
+    assert_eq!(shown(), [json!("unknown"), Value::Null, json!(99)]);
+    fs::write(&state, "{ cut off").unwrap();
+    assert_eq!(shown(), [json!("unknown"), Value::Null, Value::Null]);
+}
+
+#[test]
+fn ls_lists_this_builds_formats_and_commands_even_without_a_kitchen() {
+    let k = Kitchen::new();
+    let listed = k.call(&["ls"]);
+    assert_eq!(listed["kitchens"], json!([]));
+    assert_eq!(listed["formats"], json!({"request": 8, "state": 20}));
+    let operations = listed["operations"].as_array().unwrap();
+    for name in [
+        "open",
+        "suspend",
+        "clock-out",
+        "ls",
+        "hold",
+        "lift-hold",
+        "start-delivery",
+        "resume-only",
+    ] {
+        assert!(operations.contains(&json!(name)), "{name}: {operations:?}");
+    }
+    for name in ["hook", "supervisor"] {
+        assert!(!operations.contains(&json!(name)), "{name}: {operations:?}");
+    }
+}
+
 #[test]
 fn ls_quotes_a_kitchen_id_the_shell_would_split() {
     let k = Kitchen::new();
@@ -5971,6 +10477,101 @@ fn update_finds_a_supervisor_started_under_another_spelling_of_its_home() {
     assert!(out.status.success());
     let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(answer["restarted"], json!(["plain folder"]), "{answer}");
+    assert_eq!(answer["finished"], true, "{answer}");
+    assert!(answer.get("not_restarted").is_none(), "{answer}");
+}
+
+/// ps escapes the emoji in every locale, and the letter where there is no UTF-8 one.
+#[test]
+fn update_finds_the_supervisor_of_a_kitchen_whose_folder_ps_escapes() {
+    let base = tempfile::tempdir().unwrap();
+    let folder = base.path().join("Zoë 🧑‍🍳");
+    fs::create_dir(&folder).unwrap();
+    let (k, exe) = installed_kitchen(Kitchen::new_in(&folder));
+    let run = |args: &[&str]| k.command_with(&exe).args(args).output().unwrap();
+    let out = run(&["open", "--detach"]);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{error}");
+    let before = k.wait(|s| agent(s, "sous")["ready"] == true);
+    // Another kitchen's supervisor under the same folder is not this one's.
+    let other = Kitchen::new_in(&folder);
+    other.open();
+    let others = other.call(&["status", "--full"])["supervisor_pid"].clone();
+
+    let releases = release::Releases::new();
+    releases.release(42, &fs::read(&exe).unwrap());
+    let out = update(&k, &exe, &releases, Some(41));
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{error}");
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["restarted"], json!(["plain folder"]), "{answer}");
+    assert!(answer.get("warnings").is_none(), "{answer}");
+    let after = k.call(&["status", "--full"]);
+    assert_ne!(after["supervisor_pid"], before["supervisor_pid"]);
+    let still = other.call(&["status", "--full"])["supervisor_pid"].clone();
+    assert_eq!(
+        still, others,
+        "the other kitchen's supervisor was restarted"
+    );
+}
+
+#[test]
+fn state_from_version_10_resumes_its_claude_accounts_and_codex_cooks() {
+    older_state_resumes_its_claude_accounts_and_codex_cooks(10);
+}
+
+#[test]
+fn state_from_version_11_resumes_its_claude_accounts_and_codex_cooks() {
+    older_state_resumes_its_claude_accounts_and_codex_cooks(11);
+}
+
+/// Neither version kept roster history, so resuming its cooks must not invent any.
+fn older_state_resumes_its_claude_accounts_and_codex_cooks(version: u64) {
+    let k = Kitchen::new_in(Path::new("/tmp"));
+    let _codex = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"launcher": ["/usr/bin/env", "PROFILE_SENTINEL=work"]}}})
+            .to_string(),
+    );
+    k.open();
+    k.call(&["hire", "worker", "--account", "work"]);
+    k.call(&["hire", "coder", "--backend", "codex"]);
+    let before = k.wait(|s| {
+        ["worker", "coder"]
+            .iter()
+            .all(|n| agent(s, n)["ready"] == true)
+    });
+    fs::write(
+        agent(&before, "worker")["transcript"].as_str().unwrap(),
+        "{}\n",
+    )
+    .unwrap();
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    let path = k.instance().join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["version"] = json!(version);
+    state.as_object_mut().unwrap().remove("lifecycle").unwrap();
+    fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    k.call(&["open", "--resume", "--detach"]);
+    let resumed = k.wait(|s| {
+        ["worker", "coder"].iter().all(|n| {
+            agent(s, n)["ready"] == true
+                && agent(s, n)["execution"] != agent(&before, n)["execution"]
+        })
+    });
+    for name in ["worker", "coder"] {
+        assert_eq!(
+            agent(&resumed, name)["session"],
+            agent(&before, name)["session"]
+        );
+    }
+    assert_eq!(agent(&resumed, "worker")["account"], "work");
+    assert!(agent(&resumed, "coder")["account"].is_null());
+    assert_eq!(resumed["lifecycle"], json!([]));
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["version"], 20);
 }
 
 #[test]
@@ -6023,7 +10624,7 @@ fn release_state_from_version_1_resumes_its_agents_as_auto() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 8);
+    assert_eq!(saved["version"], 20);
 }
 
 fn wait_for_exit(pid: i64) {
@@ -6178,7 +10779,7 @@ fn release_state_from_version_2_resumes_its_agents() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 8);
+    assert_eq!(saved["version"], 20);
 }
 
 #[test]
@@ -7043,4 +11644,1169 @@ fn schedule_commands_add_list_and_remove_through_the_cli() {
     );
     k.call(&["schedule", "rm", "standup"]);
     assert_eq!(k.call(&["schedule", "ls"]).as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn codex_accounts_keep_daemons_events_and_ui_logins_separate() {
+    let k = Kitchen::new_in(Path::new("/tmp"));
+    let default = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let work = k.home.path().join("work");
+    let control = work.join("app-server-control");
+    fs::create_dir_all(&control).unwrap();
+    let work_server = codex_mock::Server::start(&control.join("app-server-control.sock"));
+    let alias = k.home.path().join("work-alias");
+    std::os::unix::fs::symlink(&work, &alias).unwrap();
+    write_global(
+        &k,
+        json!({"accounts": {
+            "work": {"codex_home": work},
+            "same-work": {"codex_home": alias}
+        }})
+        .to_string(),
+    );
+    let open = k
+        .command()
+        .env("OPENAI_API_KEY", "openai-sentinel")
+        .env("CODEX_API_KEY", "codex-sentinel")
+        .args(["open", "--detach"])
+        .output()
+        .unwrap();
+    assert!(open.status.success());
+    k.wait(|s| agent(s, "sous")["ready"] == true);
+    k.call(&["hire", "personal", "--backend", "codex"]);
+    k.call(&["hire", "work", "--backend", "codex", "--account", "work"]);
+    let ready = k.wait(|s| {
+        ["personal", "work"].iter().all(|name| {
+            let a = agent(s, name);
+            a["ready"] == true
+                && a["execution"].as_str().is_some_and(|e| {
+                    k.instance()
+                        .join("agents")
+                        .join(e)
+                        .join("launch-env.json")
+                        .exists()
+                })
+        })
+    });
+    // Independent daemons may use the same thread IDs: the connection identifies the account.
+    assert_eq!(
+        agent(&ready, "personal")["session"],
+        agent(&ready, "work")["session"]
+    );
+    for name in ["personal", "work"] {
+        let a = agent(&ready, name);
+        let env: Value = serde_json::from_slice(
+            &fs::read(
+                k.instance()
+                    .join("agents")
+                    .join(a["execution"].as_str().unwrap())
+                    .join("launch-env.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        if name == "work" {
+            assert_eq!(env["CODEX_HOME"], json!(fs::canonicalize(&work).unwrap()));
+            assert!(env["OPENAI_API_KEY"].is_null() && env["CODEX_API_KEY"].is_null());
+            assert_eq!(
+                env["KITCHEN_DEFAULT_CODEX_HOME"],
+                json!(k.home.path().join(".codex"))
+            );
+        } else {
+            assert_eq!(env["CODEX_HOME"], json!(k.home.path().join(".codex")));
+            assert_eq!(env["OPENAI_API_KEY"], "openai-sentinel");
+            assert_eq!(env["CODEX_API_KEY"], "codex-sentinel");
+        }
+    }
+    let excluded = |server: &codex_mock::Server| {
+        let requests = server.requests();
+        let start = requests.iter().find(|r| r["method"] == "thread/start");
+        start.unwrap()["params"]["config"]["shell_environment_policy.exclude"].clone()
+    };
+    for name in ["OPENAI_*", "CODEX_*"] {
+        assert!(
+            excluded(&work_server)
+                .as_array()
+                .unwrap()
+                .contains(&json!(name))
+        );
+        assert!(
+            !excluded(&default)
+                .as_array()
+                .unwrap()
+                .contains(&json!(name))
+        );
+    }
+    let personal = k.call(&["ticket", "personal", "PERSONAL_ONLY"])["ticket"].clone();
+    let business = k.call(&["ticket", "work", "WORK_ONLY sleep=0.6"])["ticket"].clone();
+    let done = k.wait(|s| s["reports"].as_array().unwrap().len() == 2);
+    for (id, name, text) in [
+        (personal, "personal", "PERSONAL_ONLY"),
+        (business, "work", "WORK_ONLY"),
+    ] {
+        let row = done["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["ticket"] == id)
+            .unwrap();
+        assert_eq!(row["cook"], name);
+        assert!(row["text"].as_str().unwrap().contains(text));
+    }
+    k.call(&[
+        "hire",
+        "colleague",
+        "--backend",
+        "codex",
+        "--account",
+        "same-work",
+    ]);
+    k.wait(|s| agent(s, "colleague")["ready"] == true);
+    assert_eq!(
+        default
+            .requests()
+            .iter()
+            .filter(|r| r["method"] == "thread/start")
+            .count(),
+        1
+    );
+    assert_eq!(
+        work_server
+            .requests()
+            .iter()
+            .filter(|r| r["method"] == "thread/start")
+            .count(),
+        2
+    );
+    assert_eq!(
+        work_server
+            .requests()
+            .iter()
+            .filter(|r| r["method"] == "initialize")
+            .count(),
+        1
+    );
+    k.call(&["suspend"]);
+    k.call(&["open", "--resume", "--detach"]);
+    let resumed = k.wait(|s| {
+        agent(s, "personal")["ready"] == true
+            && agent(s, "work")["ready"] == true
+            && agent(s, "colleague")["ready"] == true
+    });
+    assert_eq!(agent(&resumed, "work")["account"], "work");
+    assert_eq!(agent(&resumed, "colleague")["account"], "same-work");
+    assert!(
+        work_server
+            .requests()
+            .iter()
+            .any(|r| r["method"] == "thread/resume")
+    );
+    drop(work_server);
+    let ticket = k.call(&["ticket", "personal", "STILL_PERSONAL"])["ticket"].clone();
+    let healthy = k.wait(|s| {
+        s["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["ticket"] == ticket)
+    });
+    assert_eq!(agent(&healthy, "personal")["ready"], true);
+    assert!(
+        healthy["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["ticket"] == ticket
+                && r["cook"] == "personal"
+                && r["text"].as_str().unwrap().contains("STILL_PERSONAL"))
+    );
+}
+
+#[test]
+fn a_kitchen_opened_by_a_named_codex_cook_keeps_the_default_login() {
+    let k = Kitchen::new_in(Path::new("/tmp"));
+    let _default = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let work = k.home.path().join("work");
+    let default_home = k.home.path().join(".codex");
+    fs::create_dir_all(&work).unwrap();
+    // As a named account's cook runs it.
+    let out = k
+        .command()
+        .env("CODEX_HOME", &work)
+        .env("KITCHEN_DEFAULT_CODEX_HOME", &default_home)
+        .args(["open", "--detach"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    k.wait(|s| agent(s, "sous")["ready"] == true);
+    k.call(&["hire", "coder", "--backend", "codex"]);
+    let env = |s: &Value| -> Option<Value> {
+        let execution = agent(s, "coder")["execution"].as_str()?;
+        let path = k
+            .instance()
+            .join(format!("agents/{execution}/launch-env.json"));
+        serde_json::from_slice(&fs::read(path).ok()?).ok()
+    };
+    let ready = k.wait(|s| agent(s, "coder")["ready"] == true && env(s).is_some());
+    let env = env(&ready).unwrap();
+    assert_eq!(env["CODEX_HOME"], json!(default_home));
+    assert!(env["KITCHEN_DEFAULT_CODEX_HOME"].is_null());
+}
+
+#[test]
+fn a_codex_cook_waits_out_its_missing_account_folder() {
+    use std::os::unix::fs::MetadataExt;
+    let k = Kitchen::new_in(Path::new("/tmp"));
+    let work = k.home.path().join("work");
+    let alias = k.home.path().join("work-alias");
+    let control = work.join("app-server-control");
+    fs::create_dir_all(&control).unwrap();
+    let server = codex_mock::Server::start(&control.join("app-server-control.sock"));
+    // The default login's socket, so the login check passes without a codex program.
+    let _default = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    std::os::unix::fs::symlink(&work, &alias).unwrap();
+    write_global(
+        &k,
+        json!({"accounts": {"work": {"codex_home": work}, "alias": {"codex_home": alias}}})
+            .to_string(),
+    );
+    k.open();
+    k.call(&["hire", "peer", "--backend", "codex", "--account", "work"]);
+    k.call(&["hire", "coder", "--backend", "codex", "--account", "alias"]);
+    k.wait(|s| agent(s, "peer")["ready"] == true && agent(s, "coder")["ready"] == true);
+    // The supervisor restarts under a running cook while the folder is away.
+    let stop = || {
+        let pid = k.call(&["status", "--full"])["supervisor_pid"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
+        wait_for_exit(pid);
+    };
+    stop();
+    fs::remove_file(&alias).unwrap();
+    k.call(&["open", "--resume", "--detach"]);
+    let unavailable = |s: &Value| {
+        let reports = s["reports"].as_array().unwrap().iter();
+        let texts = reports.map(|r| r["text"].as_str().unwrap());
+        texts
+            .filter(|t| t.contains("Codex account unavailable"))
+            .count()
+    };
+    k.wait(|s| {
+        unavailable(s) == 1
+            && agent(s, "coder")["ready"] == false
+            && agent(s, "peer")["ready"] == true
+    });
+    // Every save replaces the file, so an unchanged inode means nothing was saved.
+    let path = k.instance().join("state.json");
+    let start = Instant::now();
+    loop {
+        let before = fs::metadata(&path).unwrap().ino();
+        thread::sleep(Duration::from_millis(1500));
+        if fs::metadata(&path).unwrap().ino() == before {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(12),
+            "state.json is still being rewritten"
+        );
+    }
+    let connects = || {
+        let requests = server.requests().into_iter();
+        requests.filter(|r| r["method"] == "initialize").count()
+    };
+    let before = connects();
+    let ticket = k.call(&["ticket", "coder", "AFTER_RETURN"])["ticket"].clone();
+    // The other cook on this login already holds the connection when the folder returns.
+    std::os::unix::fs::symlink(&work, &alias).unwrap();
+    let back = k.wait(|s| {
+        let mut reports = s["reports"].as_array().unwrap().iter();
+        reports.any(|r| r["ticket"] == ticket && r["outcome"] == "completed")
+    });
+    assert_eq!(unavailable(&back), 1);
+    assert_eq!(connects(), before);
+    assert!(agent(&back, "coder")["paused"].is_null());
+
+    // A second outage is told too, though the first report is still there.
+    stop();
+    fs::remove_file(&alias).unwrap();
+    k.call(&["open", "--resume", "--detach"]);
+    k.wait(|s| unavailable(s) == 2);
+
+    // With its window closed too, it comes back on the next resume with its conversation.
+    let session = agent(&back, "coder")["session"].clone();
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    k.command()
+        .args(["open", "--resume", "--detach"])
+        .output()
+        .unwrap();
+    k.wait(|s| agent(s, "peer")["ready"] == true && agent(s, "coder")["ready"] == false);
+    std::os::unix::fs::symlink(&work, &alias).unwrap();
+    k.call(&["open", "--resume", "--detach"]);
+    let reopened = k.wait(|s| agent(s, "coder")["ready"] == true);
+    assert_eq!(agent(&reopened, "coder")["session"], session);
+    let ticket = k.call(&["ticket", "coder", "REOPENED"])["ticket"].clone();
+    k.wait(|s| {
+        let mut reports = s["reports"].as_array().unwrap().iter();
+        reports.any(|r| r["ticket"] == ticket && r["outcome"] == "completed")
+    });
+}
+
+#[test]
+fn a_codex_account_checks_login_and_starts_its_daemon_with_its_own_home() {
+    use std::os::unix::fs::PermissionsExt;
+    let k = Kitchen::new_in(Path::new("/tmp"));
+    let work = k.home.path().join("work");
+    fs::create_dir_all(work.join("app-server-control")).unwrap();
+    let cli = k.home.path().join("codex-fake.py");
+    fs::write(&cli,r#"#!/usr/bin/env python3
+import json,os,sys,time
+from pathlib import Path
+home=Path(os.environ['CODEX_HOME'])
+with (home/'commands.jsonl').open('a') as f:
+    f.write(json.dumps({'home':str(home),'args':sys.argv[1:],'has_openai_key':'OPENAI_API_KEY' in os.environ,'has_codex_key':'CODEX_API_KEY' in os.environ})+'\n')
+if sys.argv[1:]==['login','status']:
+    sys.exit(0)
+assert sys.argv[1:]==['app-server','daemon','start']
+(home/'start-request').touch()
+deadline=time.monotonic()+8
+while not (home/'started').exists():
+    assert time.monotonic()<deadline
+    time.sleep(.01)
+"#).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+    write_global(
+        &k,
+        json!({"accounts":{"work":{"codex_home":work}}}).to_string(),
+    );
+    let out = k
+        .command()
+        .env("KITCHEN_TEST_CODEX_BIN", &cli)
+        .env("OPENAI_API_KEY", "default-key-sentinel")
+        .env("CODEX_API_KEY", "default-code-key-sentinel")
+        .args(["open", "--detach"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    k.wait(|s| agent(s, "sous")["ready"] == true);
+    let directory = work.clone();
+    let starter = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !directory.join("start-request").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "fake Codex was never asked to start"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let server = codex_mock::Server::start(
+            &directory.join("app-server-control/app-server-control.sock"),
+        );
+        fs::write(directory.join("started"), "").unwrap();
+        server
+    });
+    k.call(&["hire", "worker", "--backend", "codex", "--account", "work"]);
+    let _server = starter.join().unwrap();
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+    let commands: Vec<Value> = fs::read_to_string(work.join("commands.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0]["args"], json!(["login", "status"]));
+    assert_eq!(
+        commands[1]["args"],
+        json!(["app-server", "daemon", "start"])
+    );
+    for command in commands {
+        assert_eq!(command["home"], json!(fs::canonicalize(&work).unwrap()));
+        assert_eq!(command["has_openai_key"], false);
+        assert_eq!(command["has_codex_key"], false);
+    }
+    k.call(&["close"]);
+}
+
+#[test]
+fn a_codex_account_reads_its_own_config_and_refuses_missing_profiles() {
+    let k = Kitchen::new_in(Path::new("/tmp"));
+    let _default = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let work = k.home.path().join("work");
+    fs::create_dir_all(work.join("app-server-control")).unwrap();
+    let _work_server =
+        codex_mock::Server::start(&work.join("app-server-control/app-server-control.sock"));
+    fs::write(
+        work.join("config.toml"),
+        "[mcp_servers.private]\ncommand = 'true'\n",
+    )
+    .unwrap();
+    let default_home = k.home.path().join(".codex");
+    fs::create_dir_all(&default_home).unwrap();
+    let not_directory = k.home.path().join("not-directory");
+    fs::write(&not_directory, "not a profile").unwrap();
+    write_global(
+        &k,
+        json!({"accounts":{
+        "work":{"codex_home":"work"},
+        "default-alias":{"codex_home":default_home},
+        "missing":{"codex_home":"missing"},
+        "file":{"codex_home":not_directory},
+        "tilde":{"codex_home":"~/work"},
+        "claude-only":{"launcher":["env"]}
+    },"cooks":{"codex":{"mcpServers":{"private":{"command":"true"}}}}})
+        .to_string(),
+    );
+    k.open();
+    for (account, expected) in [
+        ("work", "is also a server in your Codex config"),
+        ("claude-only", "has no codex_home"),
+        ("absent", "no account absent"),
+        ("default-alias", "uses the default CODEX_HOME"),
+        ("missing", "must be an existing folder"),
+        ("file", "must be an existing folder"),
+        ("tilde", "must be an existing folder"),
+    ] {
+        let out = k
+            .command()
+            .args(["hire", "worker", "--backend", "codex", "--account", account])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(expected),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let out = k
+        .command()
+        .args(["hire", "worker", "--account", "work"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("has no launcher command"));
+    assert_eq!(k.call(&["status"])["agents"].as_array().unwrap().len(), 1);
+}
+/// The whole command, from a hired cook's saved file to its turns; `src/transcript.rs` tests what
+/// counts as one.
+#[test]
+fn transcript_prints_what_was_said_since_its_cursor() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker", "--role", "eng"]);
+    let ready = k.wait(|s| agent(s, "worker")["ready"] == true);
+    let saved = PathBuf::from(agent(&ready, "worker")["transcript"].as_str().unwrap());
+    let first = k.call(&["transcript", "worker"]);
+    assert_eq!(first["turns"], json!([]), "{first}");
+    let time = chrono::Utc::now().to_rfc3339();
+    let said = json!({"type":"assistant","timestamp":time,"message":{"content":[{"type":"text","text":"Done."}]}});
+    fs::write(&saved, format!("{said}\n")).unwrap();
+    let cursor = first["cursor"].as_str().unwrap();
+    let next = k.call(&["transcript", "worker", "--since", cursor]);
+    assert_eq!(
+        next["turns"],
+        json!([{"role":"assistant","text":"Done.","time":time}])
+    );
+    assert_ne!(next["cursor"], first["cursor"]);
+}
+
+/// What an agent's Claude or Codex was started with.
+fn launch_env(k: &Kitchen, agent: &Value) -> Value {
+    let execution = agent["execution"].as_str().unwrap();
+    let path = k
+        .instance()
+        .join(format!("agents/{execution}/launch-env.json"));
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+/// Runs kitchen from the shell of an agent on someone else's account.
+fn from_another_accounts_shell(k: &Kitchen, args: &[&str]) -> Output {
+    let other = k.home.path().join("other");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("signed-in-as"), "other@example.com").unwrap();
+    k.command()
+        .env("CLAUDE_CONFIG_DIR", &other)
+        .env("CLAUDE_CODE_OAUTH_TOKEN", "other-token")
+        .env("ANTHROPIC_BASE_URL", "https://other.example.com")
+        .env("CODEX_HOME", &other)
+        .env("CLAUDE_CODE_PARENT_SESSION_ID", "other-session")
+        .args(args)
+        .output()
+        .unwrap()
+}
+fn suspend(k: &Kitchen) {
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+}
+/// The kitchen's saved state, with no supervisor running.
+fn saved_state(k: &Kitchen) -> Value {
+    serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap()
+}
+/// The executions that were ever launched. Each launch makes its folder first, so one stopped before
+/// its process wrote anything counts too.
+fn launches(k: &Kitchen) -> Vec<PathBuf> {
+    let mut launched: Vec<_> = fs::read_dir(k.instance().join("agents"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    launched.sort();
+    launched
+}
+fn refusal(out: &Output) -> String {
+    assert!(!out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn agents_keep_their_own_login_when_another_accounts_shell_starts_them() {
+    // With CLAUDE_CONFIG_DIR unset, as for most people, and with a folder of the person's own.
+    for own in [None, Some("mine")] {
+        let k = Kitchen::new_in(Path::new("/tmp"));
+        let _codex = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+        let own = own.map(|name| k.home.path().join(name));
+        // Opening either file would wait for good: only the runtime may read a login.
+        for folder in [
+            own.clone().unwrap_or(k.home.path().join(".claude")),
+            k.home.path().join("other"),
+        ] {
+            fs::create_dir_all(&folder).unwrap();
+            let file = folder.join(".credentials.json");
+            let file = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(file.as_ptr(), 0o600) }, 0);
+        }
+        let mut open = k.command();
+        if let Some(own) = &own {
+            open.env("CLAUDE_CONFIG_DIR", own);
+        }
+        let out = open.args(["open", "--detach"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        k.call(&["hire", "eng"]);
+        k.call(&["hire", "coder", "--backend", "codex"]);
+        let names = ["sous", "eng", "coder"];
+        let ready = |s: &Value| names.iter().all(|name| agent(s, name)["ready"] == true);
+        let first = k.wait(ready);
+        assert!(!first.to_string().contains("you@example.com"));
+        suspend(&k);
+        assert!(!saved_state(&k).to_string().contains("you@example.com"));
+
+        let out = from_another_accounts_shell(&k, &["open", "--detach", "--resume"]);
+        assert!(out.status.success(), "{out:?}");
+        // One hired later belongs to the same person.
+        k.call(&["hire", "late"]);
+        let after = k.wait(|s| ready(s) && agent(s, "late")["ready"] == true);
+        for name in ["sous", "eng", "late"] {
+            let env = launch_env(&k, agent(&after, name));
+            assert_eq!(env["CLAUDE_CONFIG_DIR"], json!(own), "{name}: {env}");
+            assert!(env["CLAUDE_CODE_OAUTH_TOKEN"].is_null(), "{name}: {env}");
+            assert!(env["ANTHROPIC_BASE_URL"].is_null(), "{name}: {env}");
+        }
+        for name in ["sous", "eng"] {
+            let (was, is) = (agent(&first, name), agent(&after, name));
+            assert_eq!(was["session"], is["session"], "{name}");
+        }
+        let env = launch_env(&k, agent(&after, "coder"));
+        let codex = PathBuf::from(env["CODEX_HOME"].as_str().unwrap());
+        assert_eq!(codex.file_name().unwrap(), ".codex", "{env}");
+    }
+}
+
+#[test]
+fn a_start_that_is_stopped_at_once_counts_as_a_launch() {
+    let k = Kitchen::new();
+    k.open();
+    suspend(&k);
+    let launched = launches(&k);
+    // Its sous exits before it writes anything.
+    fs::write(k.instance().join("exit-resume"), "").unwrap();
+    let mut open = k.command();
+    open.args(["open", "--detach", "--resume"])
+        .output()
+        .unwrap();
+    assert!(launches(&k).len() > launched.len());
+}
+
+#[test]
+fn another_login_in_the_same_folder_stops_the_agent_before_anything_starts() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "eng"]);
+    k.wait(|s| agent(s, "eng")["ready"] == true);
+    suspend(&k);
+    let folder = k.home.path().join(".claude");
+    fs::create_dir_all(&folder).unwrap();
+    let (before, launched) = (saved_state(&k), launches(&k));
+    let resume = || {
+        k.command()
+            .args(["open", "--detach", "--resume"])
+            .output()
+            .unwrap()
+    };
+    fs::write(folder.join("signed-out"), "").unwrap();
+    let error = refusal(&resume());
+    assert!(error.contains("not_signed_in"), "{error}");
+    fs::remove_file(folder.join("signed-out")).unwrap();
+    fs::write(folder.join("signed-in-as"), "other@example.com").unwrap();
+    let error = refusal(&resume());
+    assert!(error.contains("binding_mismatch"), "{error}");
+    assert!(!error.contains("example.com"), "{error}");
+    let status = k.call(&["status", "--full"]);
+    assert_eq!(launches(&k), launched, "nothing was started");
+    for name in ["sous", "eng"] {
+        let (was, is) = (&before["agents"][name], agent(&status, name));
+        for kept in ["execution", "session", "transcript"] {
+            assert_eq!(was[kept], is[kept], "{name} {kept}");
+        }
+        let told = status["reports"].as_array().unwrap().iter();
+        let fresh = told.filter(|r| r["text"].as_str().unwrap().contains("fresh conversation"));
+        assert_eq!(fresh.count(), 0, "{name}");
+    }
+
+    // The right person signs in again, or the new one is confirmed.
+    for name in ["sous", "eng"] {
+        k.call(&["confirm-account", name]);
+    }
+    assert!(resume().status.success());
+    let after = k.wait(|s| ["sous", "eng"].iter().all(|n| agent(s, n)["ready"] == true));
+    assert_eq!(
+        agent(&after, "sous")["session"],
+        before["agents"]["sous"]["session"]
+    );
+    suspend(&k);
+    fs::remove_file(folder.join("signed-in-as")).unwrap();
+    let error = refusal(&resume());
+    assert!(error.contains("binding_mismatch"), "{error}");
+}
+
+#[test]
+fn an_agent_saved_without_a_login_is_unconfirmed_until_someone_confirms_it() {
+    let k = Kitchen::new();
+    k.open();
+    suspend(&k);
+    let mut state = saved_state(&k);
+    state["version"] = json!(12);
+    state["agents"]["sous"]
+        .as_object_mut()
+        .unwrap()
+        .remove("binding")
+        .unwrap();
+    state.as_object_mut().unwrap().remove("own_login").unwrap();
+    fs::write(k.instance().join("state.json"), state.to_string()).unwrap();
+    let confirmed = |s: &Value| s["agents"][0]["login_confirmed"].clone();
+
+    k.call(&["open", "--detach", "--resume"]);
+    let resumed = k.wait(|s| agent(s, "sous")["ready"] == true);
+    assert_eq!(confirmed(&resumed), false, "resuming it guesses nothing");
+    k.call(&["confirm-account", "sous"]);
+    assert_eq!(confirmed(&k.call(&["status", "--full"])), true);
+    suspend(&k);
+    let out = from_another_accounts_shell(&k, &["open", "--detach", "--resume"]);
+    assert!(out.status.success(), "{out:?}");
+    let after = k.wait(|s| agent(s, "sous")["ready"] == true);
+    let env = launch_env(&k, agent(&after, "sous"));
+    assert!(env["CLAUDE_CONFIG_DIR"].is_null(), "{env}");
+}
+
+#[test]
+fn a_named_accounts_agent_stops_when_its_launcher_or_identity_changes() {
+    let k = Kitchen::new();
+    let account = |launcher: Value, identity: &str| {
+        let work = json!({"launcher": launcher, "identity": identity});
+        write_global(&k, json!({"accounts": {"work": work}}).to_string());
+    };
+    // Claude can't name who a token signs in.
+    let token = json!(["/usr/bin/env", "CLAUDE_CODE_OAUTH_TOKEN=secret-token"]);
+    account(token.clone(), "sam 1");
+    k.open();
+    k.call(&["hire", "eng", "--account", "work"]);
+    let hired = k.wait(|s| agent(s, "eng")["ready"] == true);
+    let execution = agent(&hired, "eng")["execution"].clone();
+    suspend(&k);
+    assert!(!saved_state(&k).to_string().contains("secret-token"));
+
+    let other = json!(["/usr/bin/env", "CLAUDE_CODE_OAUTH_TOKEN=other"]);
+    for (launcher, identity, code) in [
+        (other, "sam 1", "binding_mismatch"),
+        (token.clone(), "sam 2", "binding_unknown"),
+    ] {
+        account(launcher, identity);
+        let opened = k.call(&["open", "--detach", "--resume"]);
+        let warning = opened["warnings"][0].as_str().unwrap();
+        assert!(warning.contains(code), "{warning}");
+        let status = k.call(&["status", "--full"]);
+        assert_eq!(agent(&status, "eng")["execution"], execution, "{code}");
+        suspend(&k);
+    }
+    account(token, "sam 1");
+    k.call(&["open", "--detach", "--resume"]);
+    let back = k.wait(|s| agent(s, "eng")["ready"] == true);
+    assert_ne!(agent(&back, "eng")["execution"], execution);
+}
+
+#[test]
+fn a_moved_agent_belongs_to_the_login_it_moved_to() {
+    let k = Kitchen::new();
+    let work = fs::canonicalize(k.home.path()).unwrap().join("work");
+    fs::create_dir(&work).unwrap();
+    fs::write(work.join("signed-in-as"), "work@example.com").unwrap();
+    let account = json!({"launcher": ["/usr/bin/env"], "config_dir": work});
+    write_global(&k, json!({"accounts": {"work": account}}).to_string());
+    k.open();
+    k.call(&["hire", "eng"]);
+    let first = k.wait(|s| agent(s, "eng")["ready"] == true);
+    for name in ["eng", "sous"] {
+        fs::write(agent(&first, name)["transcript"].as_str().unwrap(), "{}\n").unwrap();
+    }
+    k.call(&["move", "eng", "--account", "work"]);
+    k.call(&["move", "--cutover", "--account", "work", "--", "sous"]);
+    k.wait(|s| {
+        ["eng", "sous"].iter().all(|name| {
+            let a = agent(s, name);
+            a["account"] == "work" && a["ready"] == true
+        })
+    });
+    suspend(&k);
+    let resume = || {
+        k.command()
+            .args(["open", "--detach", "--resume"])
+            .output()
+            .unwrap()
+    };
+    let launched = launches(&k);
+    fs::write(work.join("signed-in-as"), "other@example.com").unwrap();
+    let error = refusal(&resume());
+    assert!(error.contains("binding_mismatch"), "{error}");
+    assert_eq!(launches(&k), launched, "nothing was started");
+    // The sous goes on with that login; its cook still belongs to the first one.
+    k.call(&["confirm-account", "sous"]);
+    let opened = k.call(&["open", "--detach", "--resume"]);
+    let warning = opened["warnings"][0].as_str().unwrap();
+    assert!(
+        warning.contains("eng") && warning.contains("binding_mismatch"),
+        "{warning}"
+    );
+    fs::write(work.join("signed-in-as"), "work@example.com").unwrap();
+    assert!(resume().status.success());
+    k.wait(|s| ["eng", "sous"].iter().all(|n| agent(s, n)["ready"] == true));
+}
+
+#[test]
+fn a_refused_sous_leaves_its_cooks_stopped() {
+    let k = Kitchen::new();
+    let work = k.home.path().join("work");
+    fs::create_dir(&work).unwrap();
+    let account = json!({"launcher": ["/usr/bin/env"], "config_dir": work});
+    write_global(&k, json!({"accounts": {"work": account}}).to_string());
+    k.open();
+    k.call(&["hire", "eng", "--account", "work"]);
+    k.wait(|s| agent(s, "eng")["ready"] == true);
+    suspend(&k);
+    let (before, launched) = (saved_state(&k), launches(&k));
+    let own = k.home.path().join(".claude");
+    fs::create_dir_all(&own).unwrap();
+    fs::write(own.join("signed-in-as"), "other@example.com").unwrap();
+    let mut open = k.command();
+    let error = refusal(
+        &open
+            .args(["open", "--detach", "--resume"])
+            .output()
+            .unwrap(),
+    );
+    assert!(error.contains("binding_mismatch"), "{error}");
+    let status = k.call(&["status", "--full"]);
+    assert_eq!(launches(&k), launched);
+    let eng = agent(&status, "eng");
+    assert_eq!(eng["execution"], before["agents"]["eng"]["execution"]);
+    let rows = status["agents"].as_array().unwrap();
+    assert!(rows.iter().all(|row| row["alive"] == false), "{status}");
+}
+
+#[test]
+fn an_endpoint_of_your_own_is_kept_and_does_not_hide_who_is_signed_in() {
+    let k = Kitchen::new();
+    let open = |resume: &[&str]| {
+        let mut open = k.command();
+        open.env("ANTHROPIC_BASE_URL", "https://gateway.example.com");
+        let out = open.args(["open", "--detach"]).args(resume).output();
+        assert!(out.as_ref().unwrap().status.success(), "{out:?}");
+        let status = k.wait(|s| agent(s, "sous")["ready"] == true);
+        assert_eq!(status["agents"][0]["login_confirmed"], true);
+        let env = launch_env(&k, agent(&status, "sous"));
+        assert_eq!(env["ANTHROPIC_BASE_URL"], "https://gateway.example.com");
+    };
+    open(&[]);
+    suspend(&k);
+    open(&["--resume"]);
+    suspend(&k);
+    let folder = k.home.path().join(".claude");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("signed-in-as"), "other@example.com").unwrap();
+    let mut plain = k.command();
+    let error = refusal(
+        &plain
+            .args(["open", "--detach", "--resume"])
+            .output()
+            .unwrap(),
+    );
+    assert!(error.contains("binding_mismatch"), "{error}");
+}
+
+/// Every ticket prompt the kitchen's agents were given, by any of their sessions.
+fn prompts(k: &Kitchen) -> Vec<String> {
+    let agents = fs::read_dir(k.instance().join("agents")).unwrap().flatten();
+    let received = agents.map(|a| fs::read_to_string(a.path().join("received.jsonl")));
+    let received = received.map(Result::unwrap_or_default).collect::<String>();
+    let frames = received
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap());
+    let texts = frames.map(|f| f["text"].as_str().unwrap().to_owned());
+    texts.filter(|t| t.starts_with("Kitchen ticket ")).collect()
+}
+fn ticket<'a>(s: &'a Value, id: &str) -> &'a Value {
+    let mut tickets = s["tickets"].as_array().unwrap().iter();
+    tickets.find(|t| t["full_id"] == id).unwrap()
+}
+
+#[test]
+fn a_ticket_cut_off_by_a_crash_runs_again_only_when_asked_and_then_once() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    let state = k.wait(|s| agent(s, "worker")["ready"] == true);
+    let id = k.call(&["ticket", "worker", "sleep=60 DEPLOY"])["ticket"].clone();
+    let id = id.as_str().unwrap();
+    let waiting = k.call(&["ticket", "worker", "AFTERWARDS"])["ticket"].clone();
+    k.wait(|s| ticket(s, id)["status"] == "delivered");
+    let pid: i32 = agent(&state, "worker")["handle"]["Hosted"]
+        .as_str()
+        .unwrap()
+        .split(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    kill_supervisor(&k);
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    wait_for_exit(pid.into());
+
+    k.call(&["open", "--resume", "--detach"]);
+    let state = k.wait(|s| ticket(s, waiting.as_str().unwrap())["status"] == "completed");
+    assert_eq!(ticket(&state, id)["standing"], "uncertain", "{state}");
+    assert_eq!(ticket(&state, id)["attempts"][0]["ended_by"], "restart");
+    let runs = || prompts(&k).iter().filter(|p| p.contains("DEPLOY")).count();
+    assert_eq!(runs(), 1);
+
+    // Its instructions would hold the test up again, so shorten them as only a test can.
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    let path = k.instance().join("state.json");
+    let saved = fs::read_to_string(&path).unwrap();
+    fs::write(&path, saved.replace("sleep=60 DEPLOY", "DEPLOY")).unwrap();
+    k.call(&["open", "--resume", "--detach"]);
+    let first = k.call(&["resend", id, "--after", "1"]);
+    assert_eq!(
+        (&first["ticket"], &first["attempt"]),
+        (&json!(id), &json!(2))
+    );
+    let state = k.wait(|s| ticket(s, id)["standing"] == "finished");
+    assert_eq!(runs(), 2);
+    let reports = state["reports"].as_array().unwrap().iter();
+    let about: Vec<_> = reports
+        .filter(|r| r["ticket"] == id)
+        .map(|r| (r["attempt"].clone(), r["outcome"].clone()))
+        .collect();
+    assert_eq!(
+        about,
+        [
+            (json!(1), json!("interrupted")),
+            (json!(2), json!("completed"))
+        ]
+    );
+    let late = k.call(&["resend", id, "--after", "1"]);
+    assert_eq!(
+        (&late["status"], &late["attempt"]),
+        (&json!("completed"), &json!(2))
+    );
+    let again = k.command().args(["resend", id]).output().unwrap();
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("has finished"));
+    assert_eq!(runs(), 2);
+}
+
+#[test]
+fn a_ticket_withdrawn_from_the_queue_never_reaches_its_cook_even_after_a_restart() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+    let send = |text| k.call(&["ticket", "worker", text])["ticket"].clone();
+    let running = send("sleep=60 RUNNING");
+    let running = running.as_str().unwrap();
+    k.wait(|s| ticket(s, running)["status"] == "delivered");
+    let reminder = send("REMINDER");
+    let reminder = reminder.as_str().unwrap();
+    let withdrawn = k.call(&["withdraw", reminder]);
+    assert_eq!(withdrawn["withdrawn"], reminder);
+    let refused = k.command().args(["withdraw", running]).output().unwrap();
+    assert!(!refused.status.success());
+    let why = String::from_utf8_lossy(&refused.stderr);
+    assert!(why.contains("already gone to worker"), "{why}");
+
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    k.call(&["open", "--resume", "--detach"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+    let after = send("AFTERWARDS");
+    let state = k.wait(|s| ticket(s, after.as_str().unwrap())["standing"] == "finished");
+    let sent = ticket(&state, reminder);
+    assert_eq!(sent["standing"], "failed", "{state}");
+    assert_eq!(sent["attempts"][0]["outcome"], "withdrawn", "{state}");
+    let reports = state["reports"].as_array().unwrap();
+    assert!(!reports.iter().any(|r| r["ticket"] == reminder), "{state}");
+    assert!(!prompts(&k).iter().any(|p| p.contains("REMINDER")));
+}
+
+#[test]
+fn state_from_version_12_sends_only_the_ticket_that_never_went_out() {
+    let k = Kitchen::new();
+    k.open();
+    close_keeping_record(&k);
+    let old = include_str!("fixtures/v12/state.json");
+    let mut state: Value = serde_json::from_str(old).unwrap();
+    assert_eq!(state["version"], 12);
+    let mut exited = Command::new("true").spawn().unwrap();
+    exited.wait().unwrap();
+    for (_, a) in state["agents"].as_object_mut().unwrap() {
+        a["cwd"] = json!(k.cwd);
+        a["handle"] = json!({"Hosted": exited.id().to_string()});
+        let session = a["session"].as_str().unwrap();
+        let transcript = k.home.path().join(format!("{session}.jsonl"));
+        fs::write(&transcript, "").unwrap();
+        a["transcript"] = json!(transcript);
+    }
+    let path = k.instance().join("state.json");
+    fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    k.call(&["open", "--resume", "--detach"]);
+    let state = k.wait(|s| ticket(s, "7363ef91")["standing"] == "finished");
+    assert_eq!(ticket(&state, "81fe0790")["standing"], "finished");
+    assert_eq!(ticket(&state, "51d40821")["standing"], "uncertain");
+    let sent = prompts(&k);
+    let sent = |text| sent.iter().filter(|p| p.contains(text)).count();
+    assert_eq!(
+        [sent("first task"), sent("second task"), sent("third task")],
+        [0, 0, 1]
+    );
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["version"], 20);
+}
+
+/// What the agent's delivery mod was handed, over its whole life.
+fn received(k: &Kitchen, state: &Value, name: &str) -> String {
+    let execution = agent(state, name)["execution"].as_str().unwrap();
+    let file = k.instance().join("agents").join(execution);
+    fs::read_to_string(file.join("received.jsonl")).unwrap_or_default()
+}
+fn ticket_status(state: &Value, id: &Value) -> Value {
+    let tickets = state["tickets"].as_array().unwrap();
+    tickets.iter().find(|t| t["id"] == *id).unwrap()["status"].clone()
+}
+/// Kills the supervisor and marks its state as a recovery that `attempt` committed, with nothing
+/// released yet.
+fn commit_recovery(k: &Kitchen, attempt: &str) {
+    kill_supervisor(k);
+    let path = k.instance().join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["recovery"] = json!({"attempt": attempt});
+    fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+}
+/// Long enough for many supervisor ticks, each of which delivers whatever it may.
+const MANY_TICKS: Duration = Duration::from_millis(1500);
+
+#[test]
+fn a_hold_before_the_delivery_keeps_it_from_happening_until_that_hold_is_lifted() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+
+    let held = k.call(&["hold", "stop-1"]);
+    assert_eq!(held["held"], "stop-1");
+    assert_eq!(held["handed_over"], json!([]));
+    let ticket = k.call(&["ticket", "worker", "after the stop"])["ticket"].clone();
+    thread::sleep(MANY_TICKS);
+    let state = k.call(&["status", "--full"]);
+    assert_eq!(ticket_status(&state, &ticket), "queued");
+    assert!(!received(&k, &state, "worker").contains("after the stop"));
+    assert_eq!(k.call(&["status"])["delivery"]["delivering"], false);
+
+    // A second stop's hold outlives the first one's, and an unknown one lifts nothing.
+    k.call(&["hold", "stop-2"]);
+    assert_eq!(k.call(&["lift-hold", "stop-1"])["lifted"], true);
+    assert_eq!(k.call(&["lift-hold", "nobody"])["lifted"], false);
+    thread::sleep(MANY_TICKS);
+    let state = k.call(&["status", "--full"]);
+    assert_eq!(ticket_status(&state, &ticket), "queued");
+
+    k.call(&["lift-hold", "stop-2"]);
+    k.wait(|s| ticket_status(s, &ticket) == "completed");
+}
+
+#[test]
+fn a_hold_after_the_delivery_names_the_ticket_that_was_handed_over() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+    let first = k.call(&["ticket", "worker", "sleep=5 already going"])["ticket"].clone();
+    k.wait(|s| ticket_status(s, &first) == "delivered");
+    let second = k.call(&["ticket", "worker", "still waiting"])["ticket"].clone();
+
+    let named = |answer: Value| {
+        let tickets = answer["handed_over"].as_array().unwrap().iter();
+        tickets.map(|t| t["ticket"].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        named(k.call(&["hold", "stop"])),
+        std::slice::from_ref(&first)
+    );
+    // The answer was lost, so the same stop asks again.
+    assert_eq!(
+        named(k.call(&["hold", "stop"])),
+        std::slice::from_ref(&first)
+    );
+    let state = k.wait(|s| ticket_status(s, &first) == "completed");
+    assert_eq!(ticket_status(&state, &second), "queued");
+    thread::sleep(MANY_TICKS);
+    let state = k.call(&["status", "--full"]);
+    assert_eq!(ticket_status(&state, &second), "queued");
+    let listed = k.call(&["ls"])["kitchens"][0]["delivery"].clone();
+    assert_eq!(listed["delivering"], false);
+    assert_eq!(listed["holds"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["holds"][0]["id"], "stop");
+}
+
+#[test]
+fn a_hold_racing_deliveries_names_exactly_the_tickets_that_go_out() {
+    let k = Kitchen::new();
+    k.open();
+    let cooks = ["a1", "a2", "a3", "a4", "a5", "a6"];
+    for cook in cooks {
+        k.call(&["hire", cook]);
+    }
+    k.wait(|s| cooks.iter().all(|c| agent(s, c)["ready"] == true));
+    let held = thread::scope(|scope| {
+        let mut held = None;
+        for (i, cook) in cooks.into_iter().enumerate() {
+            // Made on this thread, which owns the test's runtime folder.
+            let mut ticket = k.command();
+            ticket.args(["ticket", cook, "sleep=8 raced"]);
+            scope.spawn(move || assert!(ticket.output().unwrap().status.success()));
+            if i == 3 {
+                let mut hold = k.command();
+                hold.args(["hold", "stop"]);
+                held = Some(scope.spawn(move || hold.output().unwrap().stdout));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        serde_json::from_slice::<Value>(&held.unwrap().join().unwrap()).unwrap()
+    });
+    thread::sleep(MANY_TICKS);
+    let state = k.call(&["status", "--full"]);
+    let went_out: Vec<_> = cooks
+        .into_iter()
+        .filter(|c| received(&k, &state, c).contains("raced"))
+        .collect();
+    let mut named: Vec<_> = held["handed_over"].as_array().unwrap().iter().collect();
+    named.sort_by_key(|t| t["cook"].as_str().unwrap().to_owned());
+    let named: Vec<_> = named.iter().map(|t| t["cook"].as_str().unwrap()).collect();
+    assert_eq!(went_out, named);
+}
+
+#[test]
+fn a_hold_without_a_supervisor_is_saved_and_outlives_the_next_start() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+    let going = k.call(&["ticket", "worker", "sleep=5 already going"])["ticket"].clone();
+    k.wait(|s| ticket_status(s, &going) == "delivered");
+    let waiting = k.call(&["ticket", "worker", "still waiting"])["ticket"].clone();
+    kill_supervisor(&k);
+    let saved = fs::read(k.instance().join("state.json")).unwrap();
+
+    let held = k.call(&["hold", "stop"]);
+    assert_eq!(held["handed_over"].as_array().unwrap().len(), 1, "{held}");
+    assert_eq!(held["handed_over"][0]["ticket"], going);
+    assert_eq!(
+        fs::read(k.instance().join("state.json")).unwrap(),
+        saved,
+        "a hold changes no saved agent or ticket"
+    );
+
+    k.call(&["open", "--resume", "--detach"]);
+    k.wait(|s| ticket_status(s, &going) != "delivered");
+    thread::sleep(MANY_TICKS);
+    let state = k.call(&["status", "--full"]);
+    assert_eq!(ticket_status(&state, &waiting), "queued");
+
+    // Lifting works without a supervisor too.
+    kill_supervisor(&k);
+    assert_eq!(k.call(&["lift-hold", "stop"])["lifted"], true);
+    k.call(&["open", "--resume", "--detach"]);
+    k.wait(|s| ticket_status(s, &waiting) == "completed");
+}
+
+#[test]
+fn a_recovered_kitchen_delivers_only_after_its_own_release_and_a_late_one_does_nothing() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "worker"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+
+    commit_recovery(&k, "attempt-1");
+    k.call(&["open", "--resume", "--detach"]);
+    let ticket = k.call(&["ticket", "worker", "needs the release"])["ticket"].clone();
+    thread::sleep(MANY_TICKS);
+    let state = k.wait(|s| agent(s, "worker")["ready"] == true);
+    assert_eq!(ticket_status(&state, &ticket), "queued");
+    let delivery = &k.call(&["ls"])["kitchens"][0]["delivery"];
+    assert_eq!(delivery["awaiting_release"], "attempt-1");
+
+    // The stop wins over a release that arrives after it, and stays.
+    k.call(&["hold", "stop"]);
+    let late = k.call(&["start-delivery", "attempt-1"]);
+    assert_eq!(late["released"], false);
+    assert_eq!(late["code"], "stopped");
+    thread::sleep(MANY_TICKS);
+    let state = k.call(&["status", "--full"]);
+    assert_eq!(ticket_status(&state, &ticket), "queued");
+    assert_eq!(state["delivery"]["holds"][0]["id"], "stop");
+
+    // The refused release was not kept for later.
+    k.call(&["lift-hold", "stop"]);
+    thread::sleep(MANY_TICKS);
+    let state = k.call(&["status", "--full"]);
+    assert_eq!(ticket_status(&state, &ticket), "queued");
+    // Neither is another attempt's.
+    let other = k.call(&["start-delivery", "attempt-0"]);
+    assert_eq!(other["code"], "unknown_attempt");
+    assert_eq!(k.call(&["start-delivery", "attempt-1"])["released"], true);
+    k.wait(|s| ticket_status(s, &ticket) == "completed");
+    // Sent again because its answer was lost.
+    assert_eq!(k.call(&["start-delivery", "attempt-1"])["released"], true);
+
+    // The next recovery needs a release of its own.
+    commit_recovery(&k, "attempt-2");
+    k.call(&["open", "--resume", "--detach"]);
+    assert_eq!(
+        k.call(&["start-delivery", "attempt-1"])["code"],
+        "unknown_attempt"
+    );
 }

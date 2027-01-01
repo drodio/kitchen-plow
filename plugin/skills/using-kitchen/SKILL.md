@@ -10,21 +10,27 @@ Use the kitchen binary on PATH and this session’s KITCHEN_HOME. Never substitu
 a different binary or home. Status and reports return JSON. `open` uses the user’s
 terminal unless detached; `attach` takes over the terminal without printing JSON.
 
-- `kitchen open`: start the sous. If it is already running in the background, kitchen open from a terminal attaches to it. If it is running in another terminal, switch to that terminal.
+- `kitchen open`: start the sous. If it is already running in the background, kitchen open from a terminal attaches to it. If it is running in another terminal, switch to that terminal. If the kitchen's sous already had a conversation, it refuses: use `kitchen open --resume`. If it fails, the saved kitchen is as it was before; until the new sous checks in, commands that would change the kitchen are refused.
 - `kitchen open --detach --no-wait`: start the sous in the background and return without waiting for it to take tickets, for when someone must first click through Claude's first-run screens. Its output has no kitchen ID: take the `id` whose `cwd` is that folder from `kitchen ls`, then `kitchen attach sous --kitchen-id ID` lets them do it and `kitchen status --kitchen-id ID` shows when it is ready (without the ID, both name your own kitchen).
-- `kitchen open --resume`: restore saved conversations and restart stopped agents. Check warnings for fresh replacements and interrupted tickets; retry this command if a resumed process exits.
+- `kitchen open --resume`: restore saved conversations and restart stopped agents. Check warnings for cooks that couldn't be resumed, which keep their record and tickets, and for interrupted tickets; retry this command if a resumed process exits.
+- `kitchen start-over`: start a stopped kitchen's sous on a new conversation. The old one can't be gone back to, so never run it unless the head chef asked for exactly that; if a conversation can't be resumed, say so and wait.
 - `kitchen suspend`: stop agents and keep conversations, queued tickets, reports, and notes for `kitchen open --resume`. Check warnings for processes or remote turns still running.
+- `kitchen hold ID` / `kitchen lift-hold ID`: stop and restart handing out tickets, reports and scheduled runs, without stopping agents. If `kitchen status` shows a `delivery` block, tickets queue because of it; a hold belongs to whoever placed it, so don't lift one you didn't place.
+- `kitchen lead-model opus` / `kitchen lead-model --backend codex`: only when the head chef asks, run the sous on another model, or replace it with one on Codex or Claude that starts from a handoff kitchen writes.
 - `kitchen close`: stop the kitchen and delete it (agents, conversations, notes, tickets, reports); the wiki is kept. Read and acknowledge reports first, since close deletes unread ones; use `kitchen suspend` to come back later.
 - `kitchen hire eng`: start a cook. Use `kitchen hire --help` for options.
 - A cook gets the plugins, MCP servers and connectors its CLI gives its folder; `.kitchen.json` in the kitchen folder, laid over `kitchen.json` in the kitchen root for every kitchen, changes that per role: Claude agents take `settings`, `pluginDirs` and `mcpServers`; Codex cooks take `config`, `mcpServers` and `env`, but no plugin folders (see the kitchen README).
 - `kitchen ticket eng "Implement the assigned change and report the result."`: queue a ticket, even before the cook is ready.
 - For agy cooks, the `cooks.agy` block of `.kitchen.json` adds agy settings, plugin folders and MCP servers at each launch.
 - `kitchen roles`: list roles; the default is `_default`.
-- `kitchen ls`: list known kitchens and running supervisors; a kitchen's `attach_command` attaches it from any folder, and is null while it is stopped or before any agent runs in the background.
+- `kitchen ls`: list known kitchens and running supervisors; a kitchen's `attach_command` attaches it from any folder, and is null while it is stopped or before any agent runs in the background. `lifecycle` says whether it was last opened (`running`), `suspended` or `closed`, or is `unknown`; `running` with no supervisor running means it crashed.
 - `kitchen status`: agent state, active tickets and how long they have been open, unread reports, and context use. `kitchen status --full` includes history.
-- `kitchen release eng`: free a paused, blocked or stuck cook; its open ticket is reported interrupted and queued work moves on. A Claude cook stopped with Esc takes nothing until someone types at it: follow its blocked report's `kitchen type`/`kitchen press` steps.
+- `kitchen release eng`: free a paused, blocked or stuck cook; its open ticket is reported interrupted and queued work moves on. If `kitchen status` shows its `blocked.kind` as `unclaimed`, that ticket goes back to the head of its queue instead. A Claude cook stopped with Esc takes nothing until someone types at it: follow its blocked report's `kitchen type`/`kitchen press` steps. One held by a Claude dialog takes nothing until the dialog closes: read it with `kitchen peek eng` before pressing any key.
+- `kitchen resend a1b2c3d4`: send a ticket that was cut off or failed to the same cook once more; its text, sender and place in the queue stay the same. Kitchen never does this by itself for a ticket that may have run, so read the cook's conversation (`kitchen transcript`, `kitchen peek`) first. `standing` in `kitchen status --full` says where each ticket stands: `waiting`, `running`, `finished`, `failed` or `uncertain`.
+- `kitchen withdraw a1b2c3d4`: take back a ticket that is still `waiting`, so its agent never gets it; no report comes. Once the ticket has gone to its agent it is refused and nothing changes.
 - `kitchen attach eng`: view a hosted agent in the user’s terminal, or, in a kitchen hosted by Rex, select its tab in the Rex app. `kitchen attach` with no name shows the kitchen's hosted session.
 - `kitchen peek eng`: agent state and screen lines as JSON; `kitchen peek eng --full` includes scrollback.
+- `kitchen transcript eng --since CURSOR`: what was said to and by a Claude or Codex cook since that cursor, as JSON turns, without tool calls or their output. Without `--since` it prints only the cursor for now.
 - `kitchen reports`: list unacknowledged reports. Acknowledge a report after reading it with `kitchen reports --ack a1b2c3d4`, using its unique displayed ID prefix.
 - `kitchen clock-out eng`: stop a cook and mark outstanding tickets interrupted.
 
@@ -67,6 +73,11 @@ Tickets can queue while its role is bootstrapping.
 Use `kitchen hire gem --backend agy` for a Google
 Antigravity (Gemini) cook. It needs `agy` installed and signed in; `agy models`
 lists the models `--model` takes.
+
+Use `kitchen hire hal --backend hermes` for a Hermes cook. It needs `hermes`
+installed and a model provider set up (`hermes setup`), and takes no `--model`.
+It has no interactive UI: its pane is a transcript, and `kitchen press`/`type`
+do nothing useful there.
 
 To give a cook its own checkout, add a worktree with
 `git worktree add ../eng-work -b eng-work`, then hire the cook there with

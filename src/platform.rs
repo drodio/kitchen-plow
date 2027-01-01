@@ -223,8 +223,30 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::rename(tmp, path)?;
     Ok(())
 }
+/// Whether `child` has exited, leaving it unreaped so the group it leads keeps its id.
+pub fn exited(child: &std::process::Child) -> bool {
+    // SAFETY: waitid only fills `info`; WNOWAIT leaves the child to be reaped by `kill_group`.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        libc::waitid(libc::P_PID, child.id(), &mut info, flags) != 0 || info.si_pid() != 0
+    }
+}
+/// Kills the process group `child` leads, then reaps it. Call it once: after that the group's id
+/// may belong to another process.
+pub fn kill_group(child: &mut std::process::Child) -> std::io::Result<std::process::ExitStatus> {
+    // SAFETY: kill only sends a signal. The child is not reaped yet, so the group id is still the
+    // one made at spawn.
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    child.wait()
+}
 pub fn request(home: &Path, request: &Request) -> Result<Value> {
     request_timeout(home, request, Duration::from_secs(20))
+}
+/// The supervisor's answer, or None when none was there to give one, or it went away first.
+pub fn answer(home: &Path, request: &Request, timeout: Duration) -> Option<Result<Value>> {
+    let line = exchange(home, request, timeout).ok()?;
+    (!line.is_empty()).then(|| crate::protocol::decode_response(&line))
 }
 pub fn request_timeout(home: &Path, request: &Request, timeout: Duration) -> Result<Value> {
     crate::protocol::decode_response(&exchange(home, request, timeout)?)
@@ -233,6 +255,12 @@ pub fn request_timeout(home: &Path, request: &Request, timeout: Duration) -> Res
 /// newer than this binary answers with a line this binary refuses to read, but it is running.
 pub fn answers(home: &Path) -> bool {
     exchange(home, &Request::Wake, Duration::from_secs(5)).is_ok_and(|line| !line.is_empty())
+}
+/// The build that `home`'s supervisor says it runs; None if it gives no answer, or predates saying.
+pub fn supervisor_build(home: &Path) -> Option<String> {
+    let line = exchange(home, &Request::Wake, Duration::from_secs(5)).ok()?;
+    let answer: Value = serde_json::from_str(&line).ok()?;
+    answer["build"].as_str().map(str::to_owned)
 }
 fn exchange(home: &Path, request: &Request, timeout: Duration) -> Result<String> {
     let mut stream = match UnixStream::connect(crate::runtime::socket_path(home, "control.sock")?) {
@@ -411,31 +439,27 @@ pub fn supervisor_pids(home: &Path) -> Vec<u32> {
     let Ok(home) = fs::canonicalize(home) else {
         return Vec::new();
     };
-    processes()
+    // ps escapes the letters its locale doesn't have, so its list only narrows the search: the
+    // command and the folder are read as they were given.
+    command_lines(false)
+        .unwrap_or_default()
         .into_iter()
-        .filter(|(pid, argv, env)| {
+        .filter(|(pid, line)| {
             *pid != std::process::id()
-                && is_supervisor_command(argv)
-                && instances(env).any(|instance| instance == home)
+                && line.trim_end().ends_with(" supervisor")
+                && process_args(*pid).is_some_and(|argv| is_supervisor_command(&argv))
+                && process_env(*pid).is_some_and(|env| names_instance(&env, &home))
         })
-        .map(|(pid, _, _)| pid)
+        .map(|(pid, _)| pid)
         .collect()
 }
-/// The canonical KITCHEN_INSTANCE folders in `env`, whose variables are separated by
-/// ENV_SEPARATOR. Where that is a space a value may contain it too, so the value is the longest
-/// text up to a separator that names an existing folder.
-fn instances(env: &str) -> impl Iterator<Item = PathBuf> + '_ {
-    const NAME: &str = "KITCHEN_INSTANCE=";
-    env.match_indices(NAME)
-        .filter(move |(at, _)| *at == 0 || env[..*at].ends_with(ENV_SEPARATOR))
-        .filter_map(move |(at, _)| {
-            let rest = &env[at + NAME.len()..];
-            let ends = rest.match_indices(ENV_SEPARATOR).map(|(end, _)| end);
-            ends.chain(std::iter::once(rest.len()))
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .find_map(|end| fs::canonicalize(&rest[..end]).ok())
+/// Whether a KITCHEN_INSTANCE in `env` names the canonical folder `home`.
+fn names_instance(env: &[std::ffi::OsString], home: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    env.iter()
+        .filter_map(|variable| variable.as_bytes().strip_prefix(b"KITCHEN_INSTANCE="))
+        .any(|value| {
+            fs::canonicalize(std::ffi::OsStr::from_bytes(value)).is_ok_and(|path| path == home)
         })
 }
 /// Names a kitchen binary runs under: installed, or as downloaded from a release (release.yml).
@@ -446,66 +470,91 @@ const PROGRAM_NAMES: &[&str] = &[
     "kitchen-linux-x86_64",
     "kitchen-linux-aarch64",
 ];
-fn is_supervisor_command(argv: &[String]) -> bool {
+fn is_supervisor_command(argv: &[std::ffi::OsString]) -> bool {
     matches!(argv, [program, command] if command == "supervisor"
         && Path::new(program).file_name().is_some_and(|name| PROGRAM_NAMES.iter().any(|n| name == *n)))
 }
+/// Every visible process as its pid and its command line, joined with spaces, and then, with
+/// `environment`, the variables it was started with.
 #[cfg(target_os = "linux")]
-const ENV_SEPARATOR: char = '\0';
-#[cfg(not(target_os = "linux"))]
-const ENV_SEPARATOR: char = ' ';
-/// Every visible process as its pid, argv and environment text.
-#[cfg(target_os = "linux")]
-fn processes() -> Vec<(u32, Vec<String>, String)> {
-    let split = |bytes: Vec<u8>| -> Vec<String> {
-        bytes
-            .split(|b| *b == 0)
-            .filter(|part| !part.is_empty())
-            .map(|part| String::from_utf8_lossy(part).into_owned())
-            .collect()
-    };
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let pid = entry.file_name().to_str()?.parse().ok()?;
-            let argv = split(fs::read(entry.path().join("cmdline")).ok()?);
-            let env = String::from_utf8_lossy(&fs::read(entry.path().join("environ")).ok()?)
-                .trim_end_matches('\0')
-                .to_owned();
-            Some((pid, argv, env))
-        })
-        .collect()
+fn command_lines(environment: bool) -> Result<Vec<(u32, String)>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir("/proc")?.flatten() {
+        // Other files, and processes that have just exited, have none.
+        if let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+            && let Ok(mut line) = fs::read(entry.path().join("cmdline"))
+        {
+            if environment {
+                line.extend(fs::read(entry.path().join("environ")).unwrap_or_default());
+            }
+            found.push((pid, String::from_utf8_lossy(&line).replace('\0', " ")));
+        }
+    }
+    Ok(found)
 }
-/// Every visible process as its pid, argv and environment text. ps joins argv with spaces, so
-/// only a command ending in ` supervisor` is split back out; its program path may hold spaces.
 #[cfg(not(target_os = "linux"))]
-fn processes() -> Vec<(u32, Vec<String>, String)> {
-    let ps = |args: &[&str]| {
-        Command::new("ps")
-            .args(args)
-            .output()
-            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-            .unwrap_or_default()
+fn command_lines(environment: bool) -> Result<Vec<(u32, String)>> {
+    let list = if environment { "-axwwE" } else { "-axww" };
+    let out = Command::new("ps")
+        .args([list, "-o", "pid=,args="])
+        .output()?;
+    if !out.status.success() {
+        bail!("kitchen can't list the running processes: ps failed");
+    }
+    let split = |line: &str| {
+        let (pid, args) = line.trim_start().split_once(' ')?;
+        Some((pid.parse().ok()?, args.to_owned()))
     };
-    ps(&["-axww", "-o", "pid=,args="])
-        .lines()
-        .filter_map(|line| {
-            let (pid, args) = line.trim_start().split_once(' ')?;
-            let pid: u32 = pid.parse().ok()?;
-            let program = args.trim_end().strip_suffix(" supervisor")?;
-            // With -E, ps appends the environment to the same args, separated by spaces.
-            let full = ps(&["-E", "-ww", "-o", "args=", "-p", &pid.to_string()]);
-            let env = full.trim_end().strip_prefix(args.trim_end())?.trim_start();
-            Some((
-                pid,
-                vec![program.to_owned(), "supervisor".to_owned()],
-                env.to_owned(),
-            ))
-        })
-        .collect()
+    let lines = String::from_utf8_lossy(&out.stdout);
+    Ok(lines.lines().filter_map(split).collect())
+}
+/// Every process whose command line or environment names `execution`, this one aside: what starts
+/// the agent, the agent, and what it has started.
+pub fn naming(execution: &str) -> Result<Vec<Process>> {
+    let named = command_lines(true)?
+        .into_iter()
+        .filter(|(pid, line)| *pid != std::process::id() && line.contains(execution));
+    // One that has exited since has no start time.
+    Ok(named
+        .filter_map(|(pid, _)| Process::capture(pid).ok())
+        .collect())
+}
+/// The running agents of kitchen `home` whose command line names their execution, by pid.
+pub fn agents_of(home: &Path) -> Result<Vec<(u32, String)>> {
+    const FILE: &str = "/settings.json";
+    let settings = format!("--settings {}/agents/", home.display());
+    let agent = |(pid, line): (u32, String)| {
+        if !line.contains(FILE) {
+            return None;
+        }
+        // ps escapes the letters its locale doesn't have, so the folder is compared as it was given.
+        let line = match process_args(pid) {
+            Some(args) => args.join(" ".as_ref()).to_string_lossy().into_owned(),
+            None => line,
+        };
+        // What starts an agent carries its whole launch script, and a host can outlive the agent.
+        if line.contains("KITCHEN_EXECUTION=") {
+            return None;
+        }
+        let (_, rest) = line.split_once(&settings)?;
+        let (execution, _) = rest.split_once(FILE)?;
+        Some((pid, execution.to_owned()))
+    };
+    Ok(command_lines(false)?
+        .into_iter()
+        .filter_map(agent)
+        .collect())
+}
+/// The processes agent `execution` of kitchen `home` runs as.
+pub fn running_as(home: &Path, execution: &str) -> Result<Vec<Process>> {
+    let agents = agents_of(home)?.into_iter();
+    let own = agents.filter(|(_, named)| named == execution);
+    Ok(own
+        .filter_map(|(pid, _)| Process::capture(pid).ok())
+        .collect())
 }
 impl Drop for Endpoint {
     fn drop(&mut self) {
@@ -513,6 +562,350 @@ impl Drop for Endpoint {
         // A concurrently spawning child can hold an inherited descriptor until exec.
         unlock(&self._lock);
     }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Process {
+    pub pid: u32,
+    pub started: u64,
+}
+impl Process {
+    pub fn capture(pid: u32) -> Result<Self> {
+        Ok(Self {
+            pid,
+            started: process_start(pid).context("process start time unavailable")?,
+        })
+    }
+    pub fn alive(&self) -> bool {
+        process_start(self.pid) == Some(self.started) && alive(self.pid)
+    }
+    pub fn stop(&self) {
+        if self.alive() {
+            stop(self.pid);
+        }
+    }
+}
+/// The id the system gave this boot. Unlike the boot time, it stays the same when the clock is set.
+#[cfg(target_os = "macos")]
+pub fn boot_id() -> Option<String> {
+    let mut id = [0u8; 64];
+    let mut size = id.len();
+    // SAFETY: the name is NUL-terminated, `id` provides `size` writable bytes, and nothing is set.
+    let read = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            id.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if read != 0 {
+        return None;
+    }
+    let id = std::ffi::CStr::from_bytes_until_nul(&id).ok()?;
+    Some(id.to_str().ok()?.to_owned())
+}
+/// The id the system gave this boot.
+#[cfg(target_os = "linux")]
+pub fn boot_id() -> Option<String> {
+    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(id.trim().to_owned())
+}
+#[cfg(target_os = "macos")]
+fn process_info(pid: u32) -> Option<libc::proc_bsdinfo> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    // SAFETY: `info` provides exactly `size` writable bytes, and the kernel writes at most `size`.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if read != size {
+        return None;
+    }
+    // SAFETY: the kernel reported writing all `size` bytes, and every bit pattern is valid for
+    // proc_bsdinfo's integer and byte-array fields.
+    Some(unsafe { info.assume_init() })
+}
+#[cfg(target_os = "macos")]
+fn process_start(pid: u32) -> Option<u64> {
+    let info = process_info(pid)?;
+    (info.pbi_status != libc::SZOMB)
+        .then_some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+#[cfg(target_os = "linux")]
+fn process_start(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    if stat.rsplit_once(')')?.1.split_whitespace().next() == Some("Z") {
+        return None;
+    }
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+static TERMINATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn request_termination(_: libc::c_int) {
+    TERMINATING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn watch_termination() -> Result<()> {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: the handler is an `extern "C" fn(c_int)` that only stores to an atomic, which
+        // is async-signal-safe.
+        if unsafe {
+            libc::signal(
+                signal,
+                request_termination as *const () as libc::sighandler_t,
+            )
+        } == libc::SIG_ERR
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
+pub fn termination_requested() -> bool {
+    TERMINATING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn parent_pid() -> u32 {
+    // SAFETY: getppid takes no arguments, touches no memory we own, and cannot fail.
+    unsafe { libc::getppid() as u32 }
+}
+
+/// The process that owns a foreground sous's hooks. kitchen open runs the sous's Claude as its
+/// child, so for a terminal process running kitchen, that is its child above `parent`.
+pub fn sous_process(parent: u32, terminal: u32) -> Option<u32> {
+    let running = |pid| process_path(pid).map(installed_path);
+    match running(terminal).is_some_and(|p| Some(p) == running(std::process::id())) {
+        true => child_toward(parent, terminal),
+        false => Some(terminal),
+    }
+}
+/// Where a running executable was installed. Once kitchen update renames a new build over it,
+/// Linux names the old one `PATH (deleted)`; macOS keeps naming it PATH.
+fn installed_path(path: PathBuf) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    match bytes.strip_suffix(b" (deleted)") {
+        Some(installed) => PathBuf::from(std::ffi::OsStr::from_bytes(installed)),
+        None => path,
+    }
+}
+/// Whether a hook whose parent is `parent` came from the agent process `owner` (see `hook_owned_by`).
+pub fn owned_hook(parent: u32, owner: u32) -> bool {
+    hook_owned_by(parent, owner, &LiveProcesses)
+}
+/// What `owned_hook` reads about a process, so its rule can be tested on a made-up process tree.
+trait Processes {
+    fn path(&self, pid: u32) -> Option<PathBuf>;
+    fn parent(&self, pid: u32) -> Option<u32>;
+    fn args(&self, pid: u32) -> Option<Vec<std::ffi::OsString>>;
+}
+struct LiveProcesses;
+impl Processes for LiveProcesses {
+    fn path(&self, pid: u32) -> Option<PathBuf> {
+        process_path(pid)
+    }
+    fn parent(&self, pid: u32) -> Option<u32> {
+        process_parent(pid)
+    }
+    fn args(&self, pid: u32) -> Option<Vec<std::ffi::OsString>> {
+        process_args(pid)
+    }
+}
+/// The closest ancestor of the hook running the owner's executable must be the owner, or a copy
+/// the owner started of itself with the same arguments (Claude does that on `--resume`, and only
+/// the copy runs hooks). A nested agent sits under a shell or was started with other arguments.
+fn hook_owned_by(mut parent: u32, owner: u32, procs: &impl Processes) -> bool {
+    let Some(executable) = procs.path(owner) else {
+        return false;
+    };
+    while parent > 1 {
+        if procs.path(parent).as_ref() == Some(&executable) {
+            return parent == owner || relaunched_by(parent, owner, procs);
+        }
+        let Some(next) = procs.parent(parent) else {
+            return false;
+        };
+        if next == parent {
+            return false;
+        }
+        parent = next;
+    }
+    false
+}
+fn relaunched_by(child: u32, owner: u32, procs: &impl Processes) -> bool {
+    // argv[0] is how each was named when started, not what it runs; the path check covers that.
+    let rest = |pid| {
+        procs
+            .args(pid)
+            .map(|a| a.into_iter().skip(1).collect::<Vec<_>>())
+    };
+    // No arguments to compare (a bare launch, or a title written over argv) proves nothing.
+    procs.parent(child) == Some(owner)
+        && rest(child).is_some_and(|a| !a.is_empty() && Some(a) == rest(owner))
+}
+/// The ancestor of `pid`, or `pid` itself, whose parent is `ancestor`.
+fn child_toward(mut pid: u32, ancestor: u32) -> Option<u32> {
+    while pid > 1 {
+        let next = process_parent(pid)?;
+        if next == ancestor {
+            return Some(pid);
+        }
+        if next == pid {
+            return None;
+        }
+        pid = next;
+    }
+    None
+}
+#[cfg(target_os = "macos")]
+fn process_path(pid: u32) -> Option<PathBuf> {
+    let mut bytes = vec![0u8; 4096];
+    // SAFETY: the pointer and length describe `bytes`, which outlives the call; the kernel writes
+    // at most that many bytes.
+    let n =
+        unsafe { libc::proc_pidpath(pid as i32, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
+    if n <= 0 {
+        return None;
+    }
+    bytes.truncate(bytes.iter().position(|b| *b == 0).unwrap_or(n as usize));
+    use std::os::unix::ffi::OsStringExt;
+    Some(std::ffi::OsString::from_vec(bytes).into())
+}
+#[cfg(target_os = "macos")]
+pub fn process_parent(pid: u32) -> Option<u32> {
+    Some(process_info(pid)?.pbi_ppid)
+}
+#[cfg(target_os = "macos")]
+fn process_args(pid: u32) -> Option<Vec<std::ffi::OsString>> {
+    Some(process_strings(pid)?.0)
+}
+#[cfg(target_os = "macos")]
+fn process_env(pid: u32) -> Option<Vec<std::ffi::OsString>> {
+    Some(process_strings(pid)?.1)
+}
+/// The arguments and the environment `pid` was started with. The system adds a few strings of its
+/// own after the environment, and leaves the environment out for its own programs.
+#[cfg(target_os = "macos")]
+fn process_strings(pid: u32) -> Option<(Vec<std::ffi::OsString>, Vec<std::ffi::OsString>)> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
+    let mut size: libc::size_t = 0;
+    // SAFETY: a null buffer asks only for the size, which the kernel writes to `size`.
+    let sized = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if sized != 0 || size < 4 {
+        return None;
+    }
+    let mut bytes = vec![0u8; size];
+    // SAFETY: `bytes` provides `size` writable bytes, and the kernel writes at most that many,
+    // updating `size` to the count written.
+    let read = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            bytes.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if read != 0 || size < 4 {
+        return None;
+    }
+    bytes.truncate(size);
+    // An argument count, the executable's path, NUL padding, then each argument and
+    // each variable NUL-terminated.
+    let argc = i32::from_ne_bytes(bytes[..4].try_into().ok()?);
+    let mut rest = bytes[4..].splitn(2, |b| *b == 0).nth(1)?;
+    while let [0, tail @ ..] = rest {
+        rest = tail;
+    }
+    let argc = usize::try_from(argc).ok()?;
+    let mut args: Vec<_> = rest
+        .split(|b| *b == 0)
+        .map(|a| std::ffi::OsString::from_vec(a.to_vec()))
+        .collect();
+    let env = (args.len() >= argc).then(|| args.split_off(argc))?;
+    Some((args, env))
+}
+#[cfg(target_os = "linux")]
+fn process_env(pid: u32) -> Option<Vec<std::ffi::OsString>> {
+    use std::os::unix::ffi::OsStringExt;
+    let bytes = fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let variables = bytes.split(|b| *b == 0);
+    Some(
+        variables
+            .map(|v| std::ffi::OsString::from_vec(v.to_vec()))
+            .collect(),
+    )
+}
+#[cfg(target_os = "linux")]
+fn process_args(pid: u32) -> Option<Vec<std::ffi::OsString>> {
+    use std::os::unix::ffi::OsStringExt;
+    let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    // Empty for a zombie or a kernel thread: no arguments to compare.
+    if bytes.is_empty() {
+        return None;
+    }
+    let bytes = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
+    Some(
+        bytes
+            .split(|b| *b == 0)
+            .map(|a| std::ffi::OsString::from_vec(a.to_vec()))
+            .collect(),
+    )
+}
+#[cfg(target_os = "linux")]
+fn process_path(pid: u32) -> Option<PathBuf> {
+    fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+#[cfg(target_os = "linux")]
+pub fn process_parent(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+pub type CodexSocket = tungstenite::WebSocket<UnixStream>;
+pub fn codex_socket(path: &Path) -> Result<CodexSocket> {
+    crate::runtime::validate(path)?;
+    let stream = UnixStream::connect(path)
+        .context("Codex control socket unavailable; check codex app-server daemon start")?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let (socket, _) =
+        tungstenite::client("ws://localhost/", stream).map_err(|error| match error {
+            tungstenite::HandshakeError::Failure(error) => anyhow::Error::new(error),
+            error => anyhow::Error::new(error),
+        })?;
+    Ok(socket)
 }
 
 #[cfg(test)]
@@ -546,16 +939,16 @@ mod tests {
         fs::create_dir(&short).unwrap();
         fs::create_dir(&spaced).unwrap();
         let canonical = |p: &Path| fs::canonicalize(p).unwrap();
-        let sep = ENV_SEPARATOR;
-        let env = format!("A=1{sep}KITCHEN_INSTANCE={}{sep}B=2", spaced.display());
-        assert_eq!(instances(&env).collect::<Vec<_>>(), [canonical(&spaced)]);
-        let env = format!("KITCHEN_INSTANCE={}", short.display());
-        assert_eq!(instances(&env).collect::<Vec<_>>(), [canonical(&short)]);
-        assert_eq!(instances("XKITCHEN_INSTANCE=/").count(), 0);
+        let env = |text: String| [std::ffi::OsString::from("A=1"), text.into()];
+        let named = env(format!("KITCHEN_INSTANCE={}", spaced.display()));
+        assert!(names_instance(&named, &canonical(&spaced)));
+        assert!(!names_instance(&named, &canonical(&short)));
+        let other = env(format!("XKITCHEN_INSTANCE={}", short.display()));
+        assert!(!names_instance(&other, &canonical(&short)));
     }
     #[test]
     fn only_a_kitchen_supervisor_command_counts() {
-        let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let argv = |words: &[&str]| words.iter().map(Into::into).collect::<Vec<_>>();
         assert!(is_supervisor_command(&argv(&[
             "/opt/my tools/kitchen",
             "supervisor"
@@ -656,6 +1049,114 @@ mod tests {
             .unwrap();
         assert!(status.success());
     }
+    /// A made-up process tree: pid -> (parent, executable, arguments).
+    struct Tree(std::collections::HashMap<u32, (u32, &'static str, &'static [&'static str])>);
+    impl Processes for Tree {
+        fn path(&self, pid: u32) -> Option<PathBuf> {
+            self.0.get(&pid).map(|p| PathBuf::from(p.1))
+        }
+        fn parent(&self, pid: u32) -> Option<u32> {
+            self.0.get(&pid).map(|p| p.0)
+        }
+        fn args(&self, pid: u32) -> Option<Vec<std::ffi::OsString>> {
+            self.0
+                .get(&pid)
+                .map(|p| p.2.iter().map(Into::into).collect())
+        }
+    }
+    #[test]
+    fn hook_under_claudes_own_relaunch_is_owned_and_a_nested_agent_is_not() {
+        const CLAUDE: &str = "/Users/x/.local/share/claude/versions/2.1.348";
+        const RESUME: &[&str] = &["claude", "--resume", "bbd60a67", "--remote-control=sous"];
+        let tree = Tree(
+            [
+                (10, (1, "/usr/bin/tmux", &[][..])),
+                // The pane process, and the copy of itself it started, which runs the hooks.
+                (100, (10, CLAUDE, RESUME)),
+                (
+                    101,
+                    (
+                        100,
+                        CLAUDE,
+                        &[
+                            "/Users/x/.local/bin/claude",
+                            "--resume",
+                            "bbd60a67",
+                            "--remote-control=sous",
+                        ][..],
+                    ),
+                ),
+                (102, (101, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
+                // A nested agent started from a tool shell inside the copy, and its hook.
+                (103, (101, "/bin/zsh", &["zsh", "-c", "claude -p hi"][..])),
+                (104, (103, CLAUDE, &["claude", "-p", "hi"][..])),
+                (105, (104, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
+                // One the pane process started itself, with other arguments, and its hook.
+                (106, (100, CLAUDE, &["claude", "mcp", "serve"][..])),
+                (107, (106, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
+                // A copy with the same arguments that the pane process didn't start.
+                (108, (103, CLAUDE, RESUME)),
+                (109, (108, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
+                // A hook straight under the pane process, as for every fresh cook.
+                (110, (100, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
+                // A same-argument copy of the copy: only one relaunch is accepted.
+                (111, (101, CLAUDE, RESUME)),
+                (112, (111, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
+                // A bare owner and a bare direct child: no arguments to tell them apart.
+                (200, (10, CLAUDE, &["claude"][..])),
+                (201, (200, CLAUDE, &["claude"][..])),
+                (202, (201, "/bin/sh", &["sh", "-c", "kitchen hook"][..])),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let owned = |hook| hook_owned_by(hook, 100, &tree);
+        assert!(owned(102), "the relaunched copy's hook");
+        assert!(owned(110), "the pane process's own hook");
+        assert!(!owned(105), "a nested agent under a shell");
+        assert!(!owned(107), "a direct child with other arguments");
+        assert!(!owned(109), "a same-argument copy under a shell");
+        assert!(!owned(112), "a copy of the copy");
+        assert!(
+            !hook_owned_by(202, 200, &tree),
+            "a bare child of a bare owner"
+        );
+        assert!(!hook_owned_by(102, 999, &tree), "an unknown owner");
+    }
+    #[test]
+    fn reads_a_live_process_arguments() {
+        let ours: Vec<_> = std::env::args_os().collect();
+        assert_eq!(process_args(std::process::id()), Some(ours));
+        // Both are valid lengths: Linux's sleep exits at once on anything else.
+        let mut sleeper = Command::new("sleep").args(["30", " 0"]).spawn().unwrap();
+        // On Linux they read as empty until the child's exec has finished.
+        let args = (0..500).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            process_args(sleeper.id())
+        });
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
+        assert_eq!(args, Some(vec!["sleep".into(), "30".into(), " 0".into()]));
+    }
+    #[test]
+    fn finds_an_agent_whose_kitchen_folder_ps_escapes() {
+        // ps escapes the emoji in every locale, and the letter where there is no UTF-8 one.
+        let home = Path::new("/no/such/Zoë 🧑‍🍳/kitchens/one");
+        let mut agent = Command::new("sh")
+            .args(["-c", "sleep 30; :", "claude", "--settings"])
+            .arg(home.join("agents/an-execution/settings.json"))
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        // It names its arguments once its exec has finished.
+        let found = (0..50).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            Some(agents_of(home).unwrap()).filter(|found| !found.is_empty())
+        });
+        let _ = kill_group(&mut agent);
+        assert_eq!(found, Some(vec![(agent.id(), "an-execution".to_owned())]));
+        assert_eq!(agents_of(Path::new("/no/such")).unwrap(), vec![]);
+    }
     #[test]
     fn pids_that_name_a_group_or_every_process_are_never_signalled() {
         // kill(0, _) targets our own group and kill(-1, _) every process we may signal, so both
@@ -679,198 +1180,4 @@ mod tests {
         wrong.stop();
         assert!(current.alive());
     }
-}
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct Process {
-    pub pid: u32,
-    pub started: u64,
-}
-impl Process {
-    pub fn capture(pid: u32) -> Result<Self> {
-        Ok(Self {
-            pid,
-            started: process_start(pid).context("process start time unavailable")?,
-        })
-    }
-    pub fn alive(&self) -> bool {
-        process_start(self.pid) == Some(self.started) && alive(self.pid)
-    }
-    pub fn stop(&self) {
-        if self.alive() {
-            stop(self.pid);
-        }
-    }
-}
-#[cfg(target_os = "macos")]
-fn process_info(pid: u32) -> Option<libc::proc_bsdinfo> {
-    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-    // SAFETY: `info` provides exactly `size` writable bytes, and the kernel writes at most `size`.
-    let read = unsafe {
-        libc::proc_pidinfo(
-            pid as i32,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            size,
-        )
-    };
-    if read != size {
-        return None;
-    }
-    // SAFETY: the kernel reported writing all `size` bytes, and every bit pattern is valid for
-    // proc_bsdinfo's integer and byte-array fields.
-    Some(unsafe { info.assume_init() })
-}
-#[cfg(target_os = "macos")]
-fn process_start(pid: u32) -> Option<u64> {
-    let info = process_info(pid)?;
-    (info.pbi_status != libc::SZOMB)
-        .then_some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
-}
-#[cfg(target_os = "linux")]
-fn process_start(pid: u32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    if stat.rsplit_once(')')?.1.split_whitespace().next() == Some("Z") {
-        return None;
-    }
-    stat.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
-}
-
-static TERMINATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-extern "C" fn request_termination(_: libc::c_int) {
-    TERMINATING.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn watch_termination() -> Result<()> {
-    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-        // SAFETY: the handler is an `extern "C" fn(c_int)` that only stores to an atomic, which
-        // is async-signal-safe.
-        if unsafe {
-            libc::signal(
-                signal,
-                request_termination as *const () as libc::sighandler_t,
-            )
-        } == libc::SIG_ERR
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
-    }
-    Ok(())
-}
-
-pub fn termination_requested() -> bool {
-    TERMINATING.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-pub fn parent_pid() -> u32 {
-    // SAFETY: getppid takes no arguments, touches no memory we own, and cannot fail.
-    unsafe { libc::getppid() as u32 }
-}
-
-/// The process that owns a foreground sous's hooks. kitchen open runs the sous's Claude as its
-/// child, so for a terminal process running kitchen, that is its child above `parent`.
-pub fn sous_process(parent: u32, terminal: u32) -> Option<u32> {
-    let running = |pid| process_path(pid).map(installed_path);
-    match running(terminal).is_some_and(|p| Some(p) == running(std::process::id())) {
-        true => child_toward(parent, terminal),
-        false => Some(terminal),
-    }
-}
-/// Where a running executable was installed. Once kitchen update renames a new build over it,
-/// Linux names the old one `PATH (deleted)`; macOS keeps naming it PATH.
-fn installed_path(path: PathBuf) -> PathBuf {
-    use std::os::unix::ffi::OsStrExt;
-    let bytes = path.as_os_str().as_bytes();
-    match bytes.strip_suffix(b" (deleted)") {
-        Some(installed) => PathBuf::from(std::ffi::OsStr::from_bytes(installed)),
-        None => path,
-    }
-}
-// A nested agent shares the launch environment but is the closest matching executable.
-pub fn owned_hook(mut parent: u32, owner: u32) -> bool {
-    let Some(executable) = process_path(owner) else {
-        return false;
-    };
-    while parent > 1 {
-        if process_path(parent).as_ref() == Some(&executable) {
-            return parent == owner;
-        }
-        let Some(next) = process_parent(parent) else {
-            return false;
-        };
-        if next == parent {
-            return false;
-        }
-        parent = next;
-    }
-    false
-}
-/// The ancestor of `pid`, or `pid` itself, whose parent is `ancestor`.
-fn child_toward(mut pid: u32, ancestor: u32) -> Option<u32> {
-    while pid > 1 {
-        let next = process_parent(pid)?;
-        if next == ancestor {
-            return Some(pid);
-        }
-        if next == pid {
-            return None;
-        }
-        pid = next;
-    }
-    None
-}
-#[cfg(target_os = "macos")]
-fn process_path(pid: u32) -> Option<PathBuf> {
-    let mut bytes = vec![0u8; 4096];
-    // SAFETY: the pointer and length describe `bytes`, which outlives the call; the kernel writes
-    // at most that many bytes.
-    let n =
-        unsafe { libc::proc_pidpath(pid as i32, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
-    if n <= 0 {
-        return None;
-    }
-    bytes.truncate(bytes.iter().position(|b| *b == 0).unwrap_or(n as usize));
-    use std::os::unix::ffi::OsStringExt;
-    Some(std::ffi::OsString::from_vec(bytes).into())
-}
-#[cfg(target_os = "macos")]
-pub fn process_parent(pid: u32) -> Option<u32> {
-    Some(process_info(pid)?.pbi_ppid)
-}
-#[cfg(target_os = "linux")]
-fn process_path(pid: u32) -> Option<PathBuf> {
-    fs::read_link(format!("/proc/{pid}/exe")).ok()
-}
-#[cfg(target_os = "linux")]
-pub fn process_parent(pid: u32) -> Option<u32> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()
-}
-
-pub type CodexSocket = tungstenite::WebSocket<UnixStream>;
-pub fn codex_socket(path: &Path) -> Result<CodexSocket> {
-    crate::runtime::validate(path)?;
-    let stream = UnixStream::connect(path)
-        .context("Codex control socket unavailable; check codex app-server daemon start")?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let (socket, _) =
-        tungstenite::client("ws://localhost/", stream).map_err(|error| match error {
-            tungstenite::HandshakeError::Failure(error) => anyhow::Error::new(error),
-            error => anyhow::Error::new(error),
-        })?;
-    Ok(socket)
 }

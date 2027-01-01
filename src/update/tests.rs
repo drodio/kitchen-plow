@@ -290,8 +290,12 @@ fn an_unresponsive_supervisor_is_reported_not_skipped() {
     let lock = fs::File::create(home.join("supervisor.lock")).unwrap();
     use std::os::unix::io::AsRawFd;
     assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
-    let (restarted, warnings) =
-        restart_supervisors(root.path(), Path::new("/nonexistent")).unwrap();
+    let Pass {
+        restarted,
+        not_restarted,
+        warnings,
+    } = restart_supervisors(root.path(), Path::new("/nonexistent")).unwrap();
+    assert_eq!(not_restarted, ["stuck"]);
     assert_eq!(restarted, Vec::<String>::new());
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].starts_with("stuck: "), "{warnings:?}");
@@ -347,8 +351,11 @@ fn the_installer_installs_the_latest_release() {
 fn an_unreadable_kitchens_folder_fails_the_restart() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
-    let restart = || restart_supervisors(root.path(), Path::new("/nonexistent"));
-    assert_eq!(restart().unwrap(), (vec![], vec![]));
+    let restart = || {
+        restart_supervisors(root.path(), Path::new("/nonexistent"))
+            .map(|pass| (pass.restarted, pass.not_restarted, pass.warnings))
+    };
+    assert_eq!(restart().unwrap(), (vec![], vec![], vec![]));
     let kitchens = root.path().join("kitchens");
     fs::write(&kitchens, "").unwrap();
     let error = format!("{:#}", restart().unwrap_err());
@@ -359,7 +366,7 @@ fn an_unreadable_kitchens_folder_fails_the_restart() {
     fs::remove_file(&kitchens).unwrap();
     fs::create_dir_all(kitchens.join("locked")).unwrap();
     fs::write(kitchens.join("notes.txt"), "").unwrap();
-    assert_eq!(restart().unwrap(), (vec![], vec![]));
+    assert_eq!(restart().unwrap(), (vec![], vec![], vec![]));
     fs::set_permissions(kitchens.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
     let error = restart().map(|_| ()).map_err(|err| format!("{err:#}"));
     fs::set_permissions(kitchens.join("locked"), fs::Permissions::from_mode(0o700)).unwrap();

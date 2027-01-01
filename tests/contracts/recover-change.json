@@ -1,0 +1,32 @@
+{
+  "operation": "recover-change",
+  "request": {
+    "op": "recover-change"
+  },
+  "success": {
+    "code": "resumed",
+    "attempt": "a1"
+  },
+  "refusal": {
+    "code": "still_exiting",
+    "text": "The previous lead process has not exited; nothing was changed."
+  },
+  "unsupported": {
+    "code": "version_unsupported"
+  },
+  "probe_request": {
+    "op": "check-change-recovery"
+  },
+  "supported": {
+    "code": "supported"
+  },
+  "model_request": {
+    "op": "recoverable-lead-model",
+    "model": "opus"
+  },
+  "account_request": {
+    "op": "recoverable-cutover",
+    "name": "sous",
+    "account": "work"
+  }
+}

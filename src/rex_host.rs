@@ -499,6 +499,7 @@ esac
                 program: "claude".into(),
                 args: vec![],
                 env: BTreeMap::from([("KITCHEN_AGENT".into(), name.into())]),
+                unset: Vec::new(),
                 cwd: self.dir.path().into(),
             }
         }

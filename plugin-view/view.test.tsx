@@ -52,6 +52,11 @@ const TICKETS = [
   ['Kitchen ticket 3c4d5e6f\nFrom: schedule:a\nScheduled run: a', 'kitchen · schedule:a · Scheduled run: a'],
   // Only a schedule's own ticket has a run line; from anyone else it is the text.
   ['Kitchen ticket 3c4d5e6f\nFrom: sous\nScheduled run: undefined\nPlan.', 'kitchen · sous · Scheduled run: undefined'],
+  // Sent again: the note for the agent is not the row, before a schedule's run line too.
+  ['Kitchen ticket 5e6f1a2b\nFrom: sous\nSent again (attempt 2): an earlier attempt may have run in full or in part. Check what was already done before repeating any of it.\nFix it.', 'kitchen · sous · Fix it.'],
+  ['Kitchen ticket 3c4d5e6f\nFrom: schedule:a\nSent again (attempt 3): an earlier attempt may have run in full or in part. It was first sent on 2026-12-23 05:26 UTC. Check what was already done before repeating any of it.\nScheduled run: a\nPlan.', 'kitchen · schedule:a · Plan.'],
+  // A note with nothing after it, or one that isn't kitchen's, is the body.
+  ['Kitchen ticket 5e6f1a2b\nFrom: sous\nSent again (attempt 2): see above.\nFix it.', 'kitchen · sous · Sent again (attempt 2): see above.'],
   // A schedule's pause notice to the sous.
   [`Kitchen ticket 4d5e6f7a\nFrom: schedule:a\n${INFO}\nschedule a can't fire: eng no longer exists; paused.`, "kitchen · schedule:a · schedule a can't fire: eng no longer exists; paused."],
 ] as const

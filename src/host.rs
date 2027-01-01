@@ -1,7 +1,7 @@
 //! The tmux backend owns all server, pane, and key details.
 use crate::{
     platform::quote,
-    session::{Host, Launch},
+    session::{Host, Launch, Living},
 };
 use anyhow::{Context, Result, bail};
 use std::{
@@ -33,14 +33,27 @@ const SETTINGS: &[&[&str]] = &[
     &["-g", "window-status-current-format", "#[bold,fg=cyan] #W "],
 ];
 
+/// What tells one running pane from another, even once tmux gives its id to a new one: a handle,
+/// then `:0` while its program runs.
+const PANE: &str = "#{pane_id}:#{pane_pid}:#{pane_dead}";
+
 pub struct Multiplexer {
+    /// `tmux`, or in tests a stand-in for it.
+    program: PathBuf,
     socket: PathBuf,
 }
 impl Multiplexer {
     pub fn new(home: &Path) -> Result<Self> {
         Ok(Self {
+            program: "tmux".into(),
             socket: crate::runtime::socket_path(home, "host.sock")?,
         })
+    }
+    #[cfg(test)]
+    pub fn with_program(home: &Path, program: PathBuf) -> Result<Self> {
+        let mut host = Self::new(home)?;
+        host.program = program;
+        Ok(host)
     }
     fn attach_args(&self, h: &str) -> Vec<String> {
         [
@@ -61,20 +74,13 @@ impl Multiplexer {
     }
     fn target(&self, handle: &str) -> Result<String> {
         let pane = handle.split(':').next().unwrap_or(handle);
-        if self.run(&[
-            "display-message",
-            "-p",
-            "-t",
-            pane,
-            "#{pane_id}:#{pane_pid}:#{pane_dead}",
-        ])? != format!("{handle}:0")
-        {
+        if self.run(&["display-message", "-p", "-t", pane, PANE])? != format!("{handle}:0") {
             bail!("stale session handle");
         }
         Ok(pane.to_owned())
     }
     fn run(&self, args: &[&str]) -> Result<String> {
-        let output = Command::new("tmux")
+        let output = Command::new(&self.program)
             .args(["-S"])
             .arg(&self.socket)
             .args(args)
@@ -186,6 +192,23 @@ impl Host for Multiplexer {
     fn alive(&mut self, h: &str) -> bool {
         self.target(h).is_ok()
     }
+    fn living(&mut self) -> Option<Living> {
+        match self.run(&["list-panes", "-a", "-F", PANE]) {
+            Ok(panes) => {
+                let running = panes.lines().filter_map(|p| p.strip_suffix(":0"));
+                Some(running.map(String::from).collect())
+            }
+            // tmux's words when its server isn't running, so no pane is. Any other failure says
+            // nothing about the panes.
+            Err(e) => {
+                let e = e.to_string();
+                let gone = e.contains("no server running on")
+                    || (e.contains("error connecting to")
+                        && e.ends_with("(No such file or directory)"));
+                gone.then(Living::new)
+            }
+        }
+    }
     fn owns_hook(&self, h: &str, parent: u32) -> bool {
         h.split_once(':')
             .and_then(|(_, pid)| pid.parse().ok())
@@ -205,6 +228,15 @@ impl Host for Multiplexer {
             .join(" ")
     }
     fn attach(&self, h: &str) -> Result<Vec<String>> {
+        if !self
+            .socket
+            .try_exists()
+            .context("cannot check the background-session socket")?
+        {
+            bail!(
+                "Kitchen cannot reach its background sessions. Resume this kitchen, then try attaching again."
+            );
+        }
         self.target(h)?;
         Ok(self.attach_args(h))
     }
@@ -251,7 +283,7 @@ impl Host for Multiplexer {
     fn type_text(&self, h: &str, text: &str) -> Result<()> {
         let target = self.target(h)?;
         // On stdin, so the text never shows in a process list.
-        let mut load = Command::new("tmux")
+        let mut load = Command::new(&self.program)
             .arg("-S")
             .arg(&self.socket)
             .args(["load-buffer", "-b", "kitchen-type", "-"])
@@ -294,6 +326,49 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     #[test]
+    fn attach_without_a_socket_says_to_resume_without_calling_the_host() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let program = home.path().join("host");
+        let called = home.path().join("called");
+        fs::write(
+            &program,
+            format!("#!/bin/sh\ntouch {}\necho 'error connecting: No such file or directory' >&2\nexit 1\n", quote(&called.to_string_lossy())),
+        ).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let host = Multiplexer::with_program(home.path(), program).unwrap();
+        assert!(!host.socket.exists());
+        let error = host.attach("%1:42").unwrap_err().to_string();
+        assert!(error.contains("Resume this kitchen"), "{error}");
+        assert!(error.contains("try attaching again"), "{error}");
+        assert!(!called.exists(), "a missing socket must not call the host");
+        let whole = host.attach_kitchen().unwrap_err().to_string();
+        assert!(
+            whole.contains("no agent in this kitchen is running in the background yet"),
+            "{whole}"
+        );
+    }
+
+    #[test]
+    fn attach_with_a_socket_keeps_the_existing_host_commands() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let program = home.path().join("host");
+        fs::write(
+            &program,
+            "#!/bin/sh\ncase \"$3\" in display-message) echo '%1:42:0' ;; esac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let host = Multiplexer::with_program(home.path(), program).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(&host.socket).unwrap();
+        let agent = host.attach("%1:42").unwrap();
+        assert_eq!(agent, host.attach_args("%1:42"));
+        let kitchen = host.attach_kitchen().unwrap();
+        assert!(kitchen.ends_with(&["attach-session".into(), "-t".into(), "=kitchen".into()]));
+    }
+
+    #[test]
     #[ignore = "live host check: requires the installed session host"]
     fn handles_windows_and_socket_cleanup() {
         let root = std::env::temp_dir();
@@ -314,6 +389,7 @@ mod tests {
                 ("KITCHEN_EXECUTION".into(), execution.into()),
                 ("KITCHEN_AGENT".into(), "cook-name".into()),
             ]),
+            unset: Vec::new(),
             cwd: home.path().into(),
         };
         let mut host = Multiplexer::new(home.path()).unwrap();
@@ -350,6 +426,8 @@ mod tests {
             .unwrap();
         let second = host.start(&launch).unwrap();
         assert_ne!(first, second);
+        let both = Living::from([first.clone(), second]);
+        assert_eq!(host.living(), Some(both));
         // A tmux.conf that hides the status line and styles it.
         host.run(&["set-option", "-g", "status", "off"]).unwrap();
         host.run(&["set-option", "-g", "window-status-format", " #W "])
@@ -379,9 +457,11 @@ mod tests {
         host.close().unwrap();
         assert!(!host.socket.exists());
         assert!(host.attach_kitchen().is_err());
+        assert_eq!(host.living(), Some(Living::new()), "no server");
         std::thread::sleep(std::time::Duration::from_millis(100));
         let next = host.start(&launch).unwrap();
         let old_alive = host.alive(&first);
+        assert_eq!(host.living(), Some(Living::from([next.clone()])));
         host.stop(&next).unwrap();
         host.close().unwrap();
         assert!(full_screen.contains("line-0\n"));
@@ -411,7 +491,7 @@ mod tests {
     #[ignore = "live screen regression: uses a disposable host"]
     fn current_screen_excludes_old_popup_scrollback() {
         let home = disposable_home("screen-test-");
-        let launch=Launch{program:"/bin/sh".into(),args:vec!["-c".into(),"echo OLD_POPUP; read answer; i=0; while [ $i -lt 60 ]; do echo cleared-$i; i=$((i+1)); done; read answer".into()],env:BTreeMap::from([("KITCHEN_EXECUTION".into(),"test".into())]),cwd:home.path().into()};
+        let launch=Launch{program:"/bin/sh".into(),args:vec!["-c".into(),"echo OLD_POPUP; read answer; i=0; while [ $i -lt 60 ]; do echo cleared-$i; i=$((i+1)); done; read answer".into()],env:BTreeMap::from([("KITCHEN_EXECUTION".into(),"test".into())]),unset:Vec::new(),cwd:home.path().into()};
         let mut host = Multiplexer::new(home.path()).unwrap();
         let h = host.start(&launch).unwrap();
         for _ in 0..100 {
@@ -445,6 +525,7 @@ mod tests {
             program: "/bin/sh".into(),
             args: vec!["-c".into(), "read line; echo got:$line; read line".into()],
             env: BTreeMap::new(),
+            unset: Vec::new(),
             cwd: home.path().into(),
         };
         let mut host = Multiplexer::new(home.path()).unwrap();
@@ -469,6 +550,7 @@ mod tests {
             program: "/bin/sh".into(),
             args: args.map(String::from).into(),
             env: BTreeMap::new(),
+            unset: Vec::new(),
             cwd: cwd.into(),
         }
     }
@@ -551,6 +633,7 @@ mod tests {
             program: "/bin/sleep".into(),
             args: vec!["60".into()],
             env: BTreeMap::new(),
+            unset: Vec::new(),
             cwd: dir.clone(),
         })
         .unwrap();
