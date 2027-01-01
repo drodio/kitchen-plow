@@ -104,6 +104,13 @@ enum Action {
     ///
     /// Never starts a new conversation. The answer's `code` says how it went. Work waits until `kitchen start-delivery` names the answer's `attempt`.
     ResumeOnly,
+    /// Undo an interrupted model/account change and resume the original conversation.
+    /// Work stays held until start-delivery names the committed attempt.
+    RecoverChange {
+        /// Ask the running supervisor whether it supports recovery; starts and changes nothing.
+        #[arg(long)]
+        check: bool,
+    },
     /// Start the sous of a stopped kitchen on a new conversation, for a person who asked for one.
     ///
     /// The old conversation can't be gone back to afterwards; its record is kept in archive.jsonl. Notes, cooks and waiting tickets stay. If the new sous doesn't start, nothing changes. A sous on Codex can't start over yet. Programs and agents never run this on their own. The answer is like that of `kitchen resume-only`.
@@ -152,6 +159,9 @@ enum Action {
         /// Resume the sous on the new account now, interrupting any active turn.
         #[arg(long)]
         cutover: bool,
+        /// Require a supervisor with transactional change recovery.
+        #[arg(long, requires = "cutover")]
+        recoverable: bool,
     },
     /// Run the sous on MODEL, keeping its conversation, account, waiting tickets and unread
     /// reports. A Claude sous restarts now, interrupting any active turn; a Codex sous takes the
@@ -171,6 +181,9 @@ enum Action {
         /// Reasoning effort on the new backend; omit it for what the sous last had there.
         #[arg(long, requires = "backend")]
         effort: Option<String>,
+        /// Require a supervisor with transactional change recovery.
+        #[arg(long, conflicts_with = "backend")]
+        recoverable: bool,
     },
     /// Save the Claude login an agent's account is signed in to now as the agent's own. Kitchen
     /// then refuses to start it on any other login.
@@ -271,6 +284,15 @@ enum Action {
         /// Text that must be present in the visible pane before pressing the key.
         #[arg(long)]
         expect: String,
+        /// Press only while the agent is still this session: its `execution` in `kitchen status --full`.
+        #[arg(long, value_name = "ID")]
+        execution: Option<String>,
+        /// Press only while Claude's dialog with this mark is still open: the text of
+        /// `agents/EXECUTION/mailbox/dialog` in the kitchen's folder. A dialog that opens
+        /// after another closes has a mark of its own. The file is updated about once a second, so
+        /// name a line only the right dialog has in `--expect` too.
+        #[arg(long, value_name = "MARK", requires = "execution")]
+        dialog: Option<String>,
     },
     /// Type text into an agent, without pressing Enter, when the expected text is present.
     Type {
@@ -539,6 +561,15 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
     if matches!(cli.command, Action::Config) {
         return output(&serde_json::to_value(settings::for_kitchen(&home)?)?);
     }
+    if let Action::RecoverChange { check } = &cli.command {
+        if *check {
+            let answer =
+                platform::answer(&home, &Request::CheckChangeRecovery, Duration::from_secs(5))
+                    .context("the supervisor is not available to confirm safe change recovery")??;
+            return output(&answer);
+        }
+        return output(&recover(&home, &Request::RecoverChange)?);
+    }
     if matches!(cli.command, Action::ResumeOnly) {
         return output(&recover(&home, &Request::ResumeOnly)?);
     }
@@ -686,8 +717,11 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             name,
             account,
             cutover,
+            recoverable,
         } => {
-            if cutover {
+            if recoverable {
+                Request::RecoverableCutover { name, account }
+            } else if cutover {
                 Request::Cutover { name, account }
             } else {
                 Request::Move { name, account }
@@ -697,14 +731,22 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             model,
             backend: Some(backend),
             effort,
+            ..
         } => Request::LeadBackend {
             backend,
             model,
             effort,
         },
-        Action::LeadModel { model, .. } => Request::LeadModel {
-            model: model.context("name a model")?,
-        },
+        Action::LeadModel {
+            model, recoverable, ..
+        } => {
+            let model = model.context("name a model")?;
+            if recoverable {
+                Request::RecoverableLeadModel { model }
+            } else {
+                Request::LeadModel { model }
+            }
+        }
         Action::ConfirmAccount { name } => Request::ConfirmAccount { name },
         Action::Ticket {
             name,
@@ -795,13 +837,29 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             transcript_since = since;
             Request::Transcript { name }
         }
-        Action::Press { name, key, expect } => Request::Press { name, key, expect },
+        Action::Press {
+            name,
+            key,
+            expect,
+            execution,
+            dialog,
+        } => match execution {
+            Some(execution) => Request::PressIn {
+                name,
+                key,
+                expect,
+                execution,
+                dialog,
+            },
+            None => Request::Press { name, key, expect },
+        },
         Action::Type { name, text, expect } => Request::Type { name, text, expect },
         Action::Hook
         | Action::Supervisor
         | Action::Roles { .. }
         | Action::Ls
         | Action::ResumeOnly
+        | Action::RecoverChange { .. }
         | Action::StartOver
         | Action::Update { .. }
         | Action::Config => {

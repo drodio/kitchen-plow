@@ -218,6 +218,14 @@ fn state_of(a: &Agent, alive: bool, returning: &VecDeque<String>) -> &'static st
     }
     a.state(alive)
 }
+/// The key of the one report that the Claude of `execution` exited.
+fn exit_key(execution: &str) -> String {
+    format!("{execution}:stalled")
+}
+/// The key a report has in the mailbox of the sous's conversation.
+fn report_key(id: &str, sous: &Agent) -> String {
+    format!("report-{id}-{}", sous.conversation())
+}
 /// Whether a move chose the account its next launch uses.
 fn moved(a: &Agent) -> bool {
     a.moving || a.carry || *target(a) != a.account
@@ -1211,6 +1219,10 @@ impl Supervisor {
         (told["from"], told["to"]) = (json!(from), json!(to));
         let interrupted = failed.is_some_and(|p| p.interrupted);
         let failed_replacement = failed.is_some_and(|p| p.failed_replacement);
+        let original_transcript = match &a.cutover {
+            Some(plan) => plan.original_transcript.clone(),
+            None => a.transcript.clone(),
+        };
         let previous = self
             .state
             .agents
@@ -1219,6 +1231,7 @@ impl Supervisor {
             .cutover
             .replace(LeadCutover {
                 account,
+                original_transcript,
                 changes_model: model.is_some(),
                 model,
                 phase: CutoverPhase::Requested,
@@ -1350,9 +1363,9 @@ impl Supervisor {
         plan.phase = CutoverPhase::Failed;
         lead.copy = None;
         reason.push_str(if plan.changes_model {
-            " After the old process exits, run kitchen open --resume to restore the previous model, or kitchen lead-model MODEL to choose another."
+            " After the old process exits, run kitchen recover-change to restore the previous model, or kitchen lead-model MODEL to choose another."
         } else {
-            " After the old process exits, run kitchen open --resume to restore the previous login. Run kitchen move --cutover --account NAME -- sous to choose a named login, or kitchen move --cutover -- sous to use your own login."
+            " After the old process exits, run kitchen recover-change to restore the previous login. Run kitchen move --cutover --account NAME -- sous to choose a named login, or kitchen move --cutover -- sous to use your own login."
         });
         lead.blocked = None;
         lead.ready = false;
@@ -2248,6 +2261,12 @@ impl Supervisor {
                 key: input,
                 expect,
             }
+            | Request::PressIn {
+                name,
+                key: input,
+                expect,
+                ..
+            }
             | Request::Type {
                 name,
                 text: input,
@@ -2274,19 +2293,41 @@ impl Supervisor {
                 let Handle::Hosted(h) = &a.handle else {
                     bail!("UNSUPPORTED: foreground keyboard");
                 };
-                if matches!(request, Request::Press { .. }) {
-                    self.host.press(h, input)?;
-                    Ok(json!({"pressed":input}))
-                } else {
+                if matches!(request, Request::Type { .. }) {
                     // The typed text may be a secret, so the reply does not repeat it.
                     self.host.type_text(h, input)?;
-                    Ok(json!({"typed":true}))
+                    return Ok(json!({"typed":true}));
                 }
+                // Last before the key: Claude can close or replace its dialog at any time. The session
+                // can't change here, and the mark is as fresh as the delivery mod's file.
+                if let Request::PressIn {
+                    execution, dialog, ..
+                } = request
+                {
+                    if a.execution != *execution {
+                        bail!(
+                            "STALE_SESSION: {name} is no longer the session {execution}; nothing was pressed"
+                        );
+                    }
+                    if let Some(mark) = dialog
+                        && claude::dialog_mark(&self.home, a).as_ref() != Some(mark)
+                    {
+                        bail!(
+                            "STALE_DIALOG: the dialog this key is for is no longer open on {name}; nothing was pressed"
+                        );
+                    }
+                }
+                self.host.press(h, input)?;
+                Ok(json!({"pressed":input}))
             }
             Request::Move { name, account } => self.move_agent(name, account.clone()),
-            Request::LeadModel { model } => self
-                .change_lead_model(model)
-                .context("lead model change refused"),
+            Request::LeadModel { model } | Request::RecoverableLeadModel { model } => {
+                if matches!(request, Request::RecoverableLeadModel { .. }) {
+                    self.can_change_safely()?;
+                }
+                self.change_lead_model(model)
+                    .context("lead model change refused")
+            }
             Request::LeadBackend {
                 backend,
                 model,
@@ -2295,9 +2336,13 @@ impl Supervisor {
                 .move_lead(*backend, model.as_deref(), effort.as_deref())
                 .context("lead backend change refused"),
             Request::ConfirmAccount { name } => self.confirm_account(name),
-            Request::Cutover { name, account } => self
-                .cutover_lead(name, account.clone())
-                .context("lead cutover refused"),
+            Request::Cutover { name, account } | Request::RecoverableCutover { name, account } => {
+                if matches!(request, Request::RecoverableCutover { .. }) {
+                    self.can_change_safely()?;
+                }
+                self.cutover_lead(name, account.clone())
+                    .context("lead cutover refused")
+            }
             Request::ClockOut { name } | Request::ClockOutIdle { name } => {
                 if name == "sous" {
                     bail!("use close to stop the sous");
@@ -2331,8 +2376,16 @@ impl Supervisor {
             }
             Request::Hold { id } => hold::add(&self.home, id, Some(&self.state)),
             Request::LiftHold { id } => hold::lift(&self.home, id),
-            Request::ResumeOnly => self.recover(false),
-            Request::StartOver => self.recover(true),
+            Request::ResumeOnly => self.recover(false, false),
+            Request::RecoverChange => self.recover(false, true),
+            Request::CheckChangeRecovery => {
+                self.can_change_safely()?;
+                Ok(recovery::coded(
+                    "supported",
+                    "This supervisor can recover this lead's change.",
+                ))
+            }
+            Request::StartOver => self.recover(true, false),
             Request::StartDelivery { attempt } => {
                 let answer = hold::release(&self.home, &mut self.state, attempt)?;
                 self.save()?;
@@ -3315,6 +3368,14 @@ impl Supervisor {
             if let Err(e) = self.prune_state(crate::pause::now()) {
                 eprintln!("{e:#}");
             }
+            for a in self.state.agents.values() {
+                if a.backend == Backend::Claude
+                    && claude::mailbox(&self.home, a).exists()
+                    && let Err(e) = claude::clear_settled(&self.home, a, &self.state)
+                {
+                    eprintln!("clearing {}'s mailbox: {e:#}", a.name);
+                }
+            }
         }
         self.relaunch_without_mod()?;
         self.step_lead_switch()?;
@@ -3436,7 +3497,7 @@ impl Supervisor {
                     a.busy = false;
                     a.prompt = None;
                     if a.backend == Backend::Claude && (queued > 0 || starting) && name != "sous" {
-                        let key = format!("{}:stalled", a.execution);
+                        let key = exit_key(&a.execution);
                         let when = if starting {
                             " before it could take tickets"
                         } else {
@@ -3583,6 +3644,7 @@ impl Supervisor {
             }
             self.save()?;
         }
+        self.drop_fixed_exits()?;
         let Some(sous) = self.state.agents.get("sous").cloned() else {
             return Ok(());
         };
@@ -3604,7 +3666,7 @@ impl Supervisor {
             // A report counts as sent once the sous's mod says its turn started. A refused one
             // is not offered again in this conversation; kitchen reports shows why.
             let session = sous.conversation().to_owned();
-            let key = format!("report-{}-{session}", r.id);
+            let key = report_key(&r.id, &sous);
             match claude::pickup(&self.home, &sous, &key) {
                 claude::Pickup::Waiting if !claude::posted(&self.home, &sous, &key) => {}
                 claude::Pickup::Accepted => {
@@ -3657,6 +3719,42 @@ impl Supervisor {
             r.text,
             shown
         )
+    }
+    /// Counts as read each report that a cook's Claude exited once that cook has checked in on a new
+    /// one, taking it back from the sous's mailbox. After a Mac's restart the sous would otherwise
+    /// look into every cook, all of them already back. One the sous has begun to read stays, as its
+    /// outcome is still to be settled.
+    fn drop_fixed_exits(&mut self) -> Result<()> {
+        let sous = self.state.agents.get("sous");
+        let mut dropped = false;
+        for r in self.state.reports.iter_mut().filter(|r| !r.acknowledged) {
+            let (Some(exited), Some(cook)) = (&r.execution, self.state.agents.get(&r.cook)) else {
+                continue;
+            };
+            let is_exit = r.prompt.as_ref() == Some(&exit_key(exited));
+            if !is_exit || !cook.ready || cook.execution == *exited {
+                continue;
+            }
+            if let Some(sous) = sous {
+                let key = report_key(&r.id, sous);
+                let untaken = if sous.backend == Backend::Codex {
+                    r.sent_to.is_none()
+                } else if claude::posted(&self.home, sous, &key) {
+                    claude::withdraw(&self.home, sous, &key)
+                } else {
+                    claude::pickup(&self.home, sous, &key) == claude::Pickup::Waiting
+                };
+                if !untaken {
+                    continue;
+                }
+            }
+            r.acknowledged = true;
+            dropped = true;
+        }
+        if dropped {
+            self.save()?;
+        }
+        Ok(())
     }
     /// Takes over the saved kitchen: what happened while no supervisor ran is settled and saved.
     fn start_up(&mut self) -> Result<()> {

@@ -43,9 +43,11 @@ pub const VERSION: u64 = 8;
 /// would drop it and leave the lead running on a model that its state doesn't name.
 /// Version 16 saves the copy of its conversation that an agent went on in; a
 /// version 15 binary would drop it and ignore everything the agent does there.
-/// Version 17 permits a Codex sous and saves its move from or to Claude; a version 16 binary would
+/// Version 17 saves the lead's original transcript for change recovery; a version 16 binary
+/// would drop it on save and leave a failed account change without a rollback path.
+/// Version 18 permits a Codex sous and saves its move from or to Claude; a version 17 binary would
 /// check the sous's Codex login as a Claude one, and hand it no reports.
-pub const STATE_VERSION: u64 = 17;
+pub const STATE_VERSION: u64 = 18;
 /// The newest request and state formats a build reads, which are also the ones it writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Formats {
@@ -95,6 +97,10 @@ pub enum Request {
     /// Brings the saved agents back with their own conversations, or changes nothing. An operation
     /// of its own: an older supervisor refuses it, and would have ignored a field of `Open`.
     ResumeOnly,
+    /// Undo an unfinished lead change and resume the saved conversation on its original binding.
+    RecoverChange,
+    /// Read-only proof from the running supervisor, not just its client binary.
+    CheckChangeRecovery,
     /// The same, with the sous on a new conversation. Only for a person who asked for that.
     StartOver,
     Hire {
@@ -151,6 +157,15 @@ pub enum Request {
         #[serde(default)]
         effort: Option<String>,
         cwd: PathBuf,
+    },
+    /// Model/account mutations with recovery guaranteed by the receiving supervisor.
+    RecoverableLeadModel {
+        model: String,
+    },
+    RecoverableCutover {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
     },
     /// Save the login signed in now as the one an agent belongs to.
     ConfirmAccount {
@@ -233,6 +248,17 @@ pub enum Request {
         name: String,
         key: String,
         expect: String,
+    },
+    /// `Press`, only while the agent is still the session `execution` names and, with `dialog`,
+    /// still held by the dialog of that mark. A supervisor that predates it refuses it as an
+    /// unknown op; it would ignore new fields on `Press` and send the key.
+    PressIn {
+        name: String,
+        key: String,
+        expect: String,
+        execution: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dialog: Option<String>,
     },
     Type {
         name: String,
@@ -410,6 +436,37 @@ pub fn decode_response(line: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn recover_change_uses_the_shared_wire_contract() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/contracts/recover-change.json")).unwrap();
+        assert_eq!(
+            decode_request(&fixture["request"].to_string(), KITCHEN).unwrap(),
+            Request::RecoverChange
+        );
+        assert_eq!(
+            stamp(&Request::RecoverChange).unwrap()["op"],
+            fixture["operation"]
+        );
+        assert_eq!(
+            decode_request(&fixture["probe_request"].to_string(), KITCHEN).unwrap(),
+            Request::CheckChangeRecovery
+        );
+        assert_eq!(
+            decode_request(&fixture["model_request"].to_string(), KITCHEN).unwrap(),
+            Request::RecoverableLeadModel {
+                model: "opus".into()
+            }
+        );
+        assert_eq!(
+            decode_request(&fixture["account_request"].to_string(), KITCHEN).unwrap(),
+            Request::RecoverableCutover {
+                name: "sous".into(),
+                account: Some("work".into())
+            }
+        );
+    }
+
+    #[test]
     fn a_hire_with_mcp_grants_from_an_older_cli_is_refused() {
         let line =
             r#"{"version":7,"op":"hire","name":"eng","role":"qa","cwd":"/w","mcp":["finance"]}"#;
@@ -496,6 +553,15 @@ mod tests {
                 attempt: "a1".into(),
             },
             Request::ResumeOnly,
+            Request::RecoverChange,
+            Request::CheckChangeRecovery,
+            Request::RecoverableLeadModel {
+                model: "opus".into(),
+            },
+            Request::RecoverableCutover {
+                name: "sous".into(),
+                account: Some("work".into()),
+            },
             Request::StartOver,
             Request::Withdraw {
                 ticket: "t1".into(),
@@ -521,6 +587,13 @@ mod tests {
                 name: "eng".into(),
                 key: "Enter".into(),
                 expect: "Trust".into(),
+            },
+            Request::PressIn {
+                name: "eng".into(),
+                key: "Enter".into(),
+                expect: "Trust".into(),
+                execution: "e1".into(),
+                dialog: Some("1000".into()),
             },
         ] {
             let line = stamp(&request).unwrap().to_string();
@@ -669,6 +742,36 @@ mod tests {
     }
 
     #[test]
+    fn state_with_a_recovery_transcript_refuses_a_version_16_reader() {
+        let mut input: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v10/state.json"
+        )))
+        .unwrap();
+        input["version"] = json!(16);
+        let mut state = read_state(input, "state file").unwrap();
+        let cutover = state
+            .agents
+            .get_mut("sous")
+            .unwrap()
+            .cutover
+            .as_mut()
+            .unwrap();
+        assert!(cutover.original_transcript.is_none());
+        cutover.original_transcript = Some("/fixture/original.jsonl".into());
+        let saved = stamp_state(&state).unwrap();
+        assert_eq!(
+            saved["agents"]["sous"]["cutover"]["original_transcript"],
+            "/fixture/original.jsonl"
+        );
+        let error = read_up_to::<crate::state::State>(saved, "state file", 16)
+            .map(drop)
+            .unwrap_err();
+        assert!(format!("{error:#}").starts_with("UNSUPPORTED:"));
+        assert!(format!("{error:#}").contains("reads up to version 16"));
+    }
+
+    #[test]
     fn version_9_claude_accounts_remain_readable() {
         let mut input: Value = serde_json::from_str(&fixture("state.json")).unwrap();
         input["version"] = json!(9);
@@ -728,7 +831,7 @@ mod tests {
             "effort":null});
         let saved = stamp_state(&read_state(input, "state file").unwrap()).unwrap();
         assert_eq!(saved["lead_before"]["account"], "work");
-        assert!(read_up_to::<crate::state::State>(saved, "state file", 16).is_err());
+        assert!(read_up_to::<crate::state::State>(saved, "state file", 17).is_err());
     }
 
     #[test]

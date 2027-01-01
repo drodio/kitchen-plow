@@ -917,6 +917,52 @@ fn startup_attention_reports_once_without_reading_the_screen_and_stale_press_nev
     assert!(s.state.agents["eng"].startup_deadline.is_none());
 }
 #[test]
+fn a_key_for_one_session_and_its_dialog_goes_to_no_other() {
+    let (_home, mut s) = active();
+    let presses = std::rc::Rc::new(std::cell::Cell::new(0));
+    // The same dialog is on every session's screen.
+    s.host = Box::new(ScreenHost {
+        screen: std::rc::Rc::new(std::cell::RefCell::new("Which account?".into())),
+        reads: std::rc::Rc::new(std::cell::Cell::new(0)),
+        presses: presses.clone(),
+    });
+    s.state.agents.get_mut("eng").unwrap().handle = Handle::Hosted("popup".into());
+    let dialog = s.home.join("agents/main-session/mailbox/dialog");
+    let press = |execution: &str, dialog: Option<&str>| {
+        request(
+            json!({"op":"press-in","name":"eng","key":"3","expect":"Which account?","execution":execution,"dialog":dialog}),
+        )
+    };
+    let refused = |s: &mut Supervisor, asked: &Request, code: &str| {
+        let before = presses.get();
+        let error = s.command(asked).unwrap_err().to_string();
+        assert!(
+            error.starts_with(code) && error.contains("nothing was pressed"),
+            "{error}"
+        );
+        assert_eq!(presses.get(), before, "{error}");
+    };
+    // The current session, with and without a dialog named.
+    s.command(&press("main-session", None)).unwrap();
+    refused(&mut s, &press("main-session", Some("1000")), "STALE_DIALOG");
+    fs::write(&dialog, "1000").unwrap();
+    s.command(&press("main-session", Some("1000"))).unwrap();
+    assert_eq!(presses.get(), 2);
+    // Another dialog since.
+    fs::write(&dialog, "2000").unwrap();
+    refused(&mut s, &press("main-session", Some("1000")), "STALE_DIALOG");
+    // Another session since, held by a dialog with the same mark.
+    s.state.agents.get_mut("eng").unwrap().execution = "replacement".into();
+    let mailbox = s.home.join("agents/replacement/mailbox");
+    fs::create_dir_all(&mailbox).unwrap();
+    fs::write(mailbox.join("dialog"), "1000").unwrap();
+    for dialog in [None, Some("1000")] {
+        refused(&mut s, &press("main-session", dialog), "STALE_SESSION");
+    }
+    s.command(&press("replacement", Some("1000"))).unwrap();
+    assert_eq!(presses.get(), 3);
+}
+#[test]
 fn peek_and_status_agree_that_a_paused_cook_is_paused() {
     let (home, mut s) = active();
     fs::write(
@@ -1965,6 +2011,49 @@ fn backdate(path: &Path, seconds: u64) {
         .unwrap();
 }
 
+/// The delivery mod lists the whole mailbox every second: one session's had grown to 13,000 files,
+/// and its tickets waited many seconds, once a quarter of an hour, to be taken.
+#[test]
+fn a_mailbox_keeps_only_the_deliveries_the_state_still_has() {
+    let (_home, mut s, mailbox) = claimed_ticket("sous");
+    s.state
+        .untracked("eng", "p1".into(), "unread".into(), "completed");
+    let unread = s.state.reports[0].id.clone();
+    let kept = [
+        "ready".into(),
+        "tick".into(),
+        "t1.claimed".into(),
+        "t1-2.claimed".into(),
+        "t1-2.accepted".into(),
+        format!("report-{unread}-sess.claimed"),
+        format!("report-{unread}-sess.accepted"),
+        "waiting.json".into(),
+        "waiting.not_submitted".into(),
+    ];
+    let gone = [
+        "t10.claimed",
+        "t10.accepted",
+        "old.claimed",
+        "old.not_submitted",
+        "old-2.withdrawn",
+        "older.unknown",
+        "older.refused",
+        "report-read-sess.claimed",
+        "report-read-sess.accepted",
+    ];
+    for name in kept.iter().map(String::as_str).chain(gone) {
+        fs::write(mailbox.join(name), "").unwrap();
+    }
+    s.last_prune = None;
+    s.tick().unwrap();
+    for name in &kept {
+        assert!(mailbox.join(name).exists(), "{name} went");
+    }
+    for name in gone {
+        assert!(!mailbox.join(name).exists(), "{name} stayed");
+    }
+}
+
 /// The shape a lost outcome leaves, as seen on a sous stuck for a day: `<id>.json` and the
 /// `<id>.claimed` with no `.accepted` or `.refused`, while its mod kept delivering reports.
 #[test]
@@ -2911,6 +3000,79 @@ fn a_cook_that_exits_while_its_queue_is_held_is_reported_once() {
         assert!(!saved.exists(), "{hold}");
     }
 }
+/// A Mac's restart ends every cook at once, and the sous took each report minutes after `kitchen
+/// open --resume` had brought that cook back, so each looked like a new failure to check.
+#[test]
+fn an_exit_a_resume_has_fixed_is_not_told_to_the_sous() {
+    // Whether the sous was sent the report before the cook was back, and had begun to read it.
+    for (sent, claimed) in [(false, false), (true, false), (true, true)] {
+        let case = format!("sent {sent}, claimed {claimed}");
+        let (_home, mut s) = active();
+        let cook_box = idle_with_queued_ticket(&mut s);
+        fs::create_dir_all(&cook_box).unwrap();
+        fs::write(cook_box.join("ready"), "").unwrap();
+        let mut sous = s.state.agents["eng"].clone();
+        (sous.name, sous.role) = ("sous".into(), "sous".into());
+        (sous.execution, sous.ready) = ("sous-session".into(), sent);
+        s.state.agents.insert("sous".into(), sous);
+        let sous_box = s.home.join("agents/sous-session/mailbox");
+        fs::create_dir_all(&sous_box).unwrap();
+        fs::write(sous_box.join("ready"), "").unwrap();
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let process = platform::Process::capture(gone.id()).unwrap();
+        gone.wait().unwrap();
+        s.state.agents.get_mut("eng").unwrap().handle = Handle::Terminal(process);
+        s.last_liveness = None;
+        s.tick().unwrap();
+        assert_eq!(reports_saying(&s, "Claude exited"), 1, "{case}");
+        let key = format!(
+            "report-{}-{}",
+            s.state.reports[0].id,
+            s.state.agents["sous"].conversation()
+        );
+        let post = sous_box.join(format!("{key}.json"));
+        assert_eq!(post.exists(), sent, "{case}");
+        if claimed {
+            fs::rename(&post, sous_box.join(format!("{key}.claimed"))).unwrap();
+        }
+        // The old session's own check-in, read late, brings nothing back.
+        s.state.check_in("eng");
+        s.last_liveness = Some(std::time::Instant::now());
+        s.tick().unwrap();
+        assert!(!s.state.reports[0].acknowledged, "{case}");
+        s.state.agents.get_mut("eng").unwrap().ready = false;
+        // Started again, but not back until it checks in: this start may fail too.
+        let running = platform::Process::capture(std::process::id()).unwrap();
+        let a = s.state.agents.get_mut("eng").unwrap();
+        (a.execution, a.handle) = ("second-session".into(), Handle::Terminal(running));
+        a.startup_deadline = Some(crate::pause::now() + 30);
+        s.tick().unwrap();
+        assert!(!s.state.reports[0].acknowledged, "{case}");
+        assert_eq!(post.exists(), sent && !claimed, "{case}");
+        s.state.check_in("eng");
+        s.state.agents.get_mut("sous").unwrap().ready = true;
+        s.tick().unwrap();
+        assert!(!post.exists(), "{case}");
+        assert_eq!(s.state.reports[0].acknowledged, !claimed, "{case}");
+        if claimed {
+            // Claude refused it after all, which is still taken in: the sous isn't left busy.
+            let a = s.state.agents.get_mut("sous").unwrap();
+            (a.busy, a.prompt) = (true, Some("p2".into()));
+            fs::write(sous_box.join(format!("{key}.not_submitted")), "no").unwrap();
+            s.tick().unwrap();
+            assert!(!s.state.agents["sous"].busy, "{case}");
+        }
+        // Its next exit is news again.
+        let a = s.state.agents.get_mut("eng").unwrap();
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        a.handle = Handle::Terminal(platform::Process::capture(gone.id()).unwrap());
+        gone.wait().unwrap();
+        s.last_liveness = None;
+        s.tick().unwrap();
+        assert_eq!(s.state.reports.len(), 2, "{case}");
+        assert!(!s.state.reports[1].acknowledged, "{case}");
+    }
+}
 /// A move stops the cook's Claude itself and starts it again, so that exit is no news.
 #[test]
 fn a_cook_kitchen_is_restarting_is_not_reported_as_exited() {
@@ -3846,6 +4008,7 @@ fn lead_starting_elsewhere() -> (TestHome, Supervisor) {
     s.host = Box::new(CountingHost(Default::default(), false));
     a.cutover = Some(LeadCutover {
         account: Some("work".into()),
+        original_transcript: None,
         model: None,
         changes_model: false,
         phase: CutoverPhase::AwaitingSession,
@@ -3918,4 +4081,26 @@ fn a_copy_named_after_the_check_in_waits_for_its_file_too() {
         lead.transcript.as_deref(),
         Some(Path::new("/nowhere/saved.jsonl"))
     );
+}
+
+/// A Codex sous has no mailbox: a report it was handed, or may have been, is only in `sent_to`.
+#[test]
+fn an_exit_a_resume_has_fixed_is_dropped_only_before_a_codex_sous_gets_it() {
+    for (sent_to, dropped) in [
+        (None, true),
+        (Some("sous-thread"), false),
+        (Some("being handed over"), false),
+        (Some("refused by Codex: no"), false),
+    ] {
+        let (_home, mut s) = active();
+        let mut sous = s.state.agents["eng"].clone();
+        (sous.name, sous.role) = ("sous".into(), "sous".into());
+        (sous.backend, sous.session) = (Backend::Codex, Some("sous-thread".into()));
+        s.state.agents.insert("sous".into(), sous);
+        (s.state).untracked("eng", exit_key("main-session"), "exited".into(), "stalled");
+        s.state.reports[0].sent_to = sent_to.map(String::from);
+        s.state.agents.get_mut("eng").unwrap().execution = "second-session".into();
+        s.drop_fixed_exits().unwrap();
+        assert_eq!(s.state.reports[0].acknowledged, dropped, "{sent_to:?}");
+    }
 }

@@ -102,6 +102,9 @@ pub struct RunsOn {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LeadCutover {
     pub account: Option<String>,
+    /// Exact pre-change path, before carry_transcript can point at another account's copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_transcript: Option<PathBuf>,
     /// The model to change to; none keeps the sous's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
