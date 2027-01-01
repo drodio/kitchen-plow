@@ -407,7 +407,7 @@ impl Client {
                 }
             });
         match ended {
-            // Codex ended them when it unloaded the conversation.
+            // Codex ends them as it unloads an idle conversation, which it forgets a moment before.
             Err(error) if refused_as(&error, "thread not found") => Ok(()),
             ended => ended,
         }

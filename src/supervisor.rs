@@ -963,17 +963,30 @@ impl Supervisor {
             "{name}'s Claude has a turn that was released or interrupted, and kitchen hasn't seen it end. Kitchen left it running because it couldn't restart it: {e:#}. Once that is fixed, run kitchen restart {name} again."
         )
     }
-    /// Stops the Codex turn `name` runs its ticket in, for a release. Says whether a turn, or a
-    /// command of it, may still run, and why. One someone else started is left alone.
+    /// Stops the Codex turn `name` runs its ticket in, or ran it in when it was released before, and
+    /// the commands its turns left running, for a release. Says whether a turn or a command may
+    /// still run, and why. A turn someone else started is left alone, and so is a sous without one.
     fn stop_codex_ticket(&mut self, name: &str) -> Result<(bool, Vec<String>)> {
-        let codex = |a: &&Agent| a.backend == Backend::Codex && a.prompt.is_some();
+        let codex = |a: &&Agent| a.backend == Backend::Codex;
         let Some(a) = self.state.agents.get(name).filter(codex) else {
             return Ok((false, Vec::new()));
         };
-        if a.prompt != a.ticket_prompt {
+        let mut a = a.clone();
+        let ours = if a.prompt.is_some() {
+            a.prompt == a.ticket_prompt
+        } else {
+            // Kept until Codex tells of its end.
+            a.prompt = a.released.take();
+            let mut attempts = self.state.tickets.iter().flat_map(|t| &t.attempts);
+            a.prompt.is_none() || attempts.any(|attempt| attempt.turn == a.prompt)
+        };
+        if !ours {
             return Ok((true, Vec::new()));
         }
-        let warnings = self.codex.interrupt(a, codex::stop_by());
+        if a.prompt.is_none() && name == "sous" {
+            return Ok((false, Vec::new()));
+        }
+        let warnings = self.codex.interrupt(&a, codex::stop_by());
         let (ticket, told) = (a.active.clone(), self.state.reports.len());
         self.state.cut_off(name, EndedBy::Release);
         // Codex has told of a stopped turn's end by now, which makes the ticket's one report.

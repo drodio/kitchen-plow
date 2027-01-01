@@ -1384,10 +1384,19 @@ fn a_release_leaves_a_codex_turn_someone_typed_running_and_says_so() {
     s.codex = codex::Runtime::for_test(&path);
     let a = s.state.agents.get_mut("eng").unwrap();
     (a.backend, a.prompt) = (Backend::Codex, Some("typed".into()));
-    let released = s.command(&request(json!({"op":"release","name":"eng"})));
-    assert_eq!(released.unwrap()["still_running"], true);
+    for _ in 0..2 {
+        let released = s.command(&request(json!({"op":"release","name":"eng"})));
+        assert_eq!(released.unwrap()["still_running"], true);
+    }
     assert!(s.state.reports[0].text.contains("may still be running"));
-    assert!(!(mock.requests().iter()).any(|r| r["method"] == "turn/interrupt"));
+    // The sous runs no ticket, so a command it left is its own.
+    let mut sous = s.state.agents["eng"].clone();
+    (sous.name, sous.released) = ("sous".into(), None);
+    s.state.agents.insert("sous".into(), sous);
+    let released = s.command(&request(json!({"op":"release","name":"sous"})));
+    assert_eq!(released.unwrap()["still_running"], false);
+    let asked = ["turn/interrupt", "thread/backgroundTerminals/clean"];
+    assert!(!(mock.requests().iter()).any(|r| asked.iter().any(|m| r["method"] == *m)));
 }
 #[test]
 fn a_released_turn_reported_with_its_start_leaves_the_cook_idle() {

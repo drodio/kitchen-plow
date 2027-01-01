@@ -6781,6 +6781,38 @@ fn a_codex_command_that_may_still_run_is_told_of() {
     }
 }
 
+/// The first release leaves the cook without a turn of its own, so the second has to ask Codex.
+#[test]
+fn a_codex_cook_released_again_is_stopped_by_then() {
+    for unstopped in [
+        &["thread/backgroundTerminals/clean"][..],
+        &["turn/interrupt", "thread/backgroundTerminals/clean"],
+    ] {
+        let (k, mock, _) = running_a_codex_command();
+        mock.reject(unstopped);
+        let turn_runs = unstopped.contains(&"turn/interrupt");
+        for _ in 0..2 {
+            let released = k.call(&["release", "worker"]);
+            assert_eq!(released["still_running"], true, "{released}");
+            let warnings = released["warnings"].as_array().unwrap();
+            assert_eq!(warnings.len(), unstopped.len(), "{released}");
+            assert_eq!(mock.commands().len(), 1);
+        }
+        mock.reject(&[]);
+        let released = k.call(&["release", "worker"]);
+        assert_eq!(released["still_running"], false, "{released}");
+        assert_eq!(mock.commands(), [""; 0]);
+        let requests = mock.requests();
+        let interrupts = requests.iter().filter(|r| r["method"] == "turn/interrupt");
+        assert_eq!(interrupts.count(), if turn_runs { 3 } else { 1 });
+        let s = k.call(&["status", "--full"]);
+        let reports = s["reports"].as_array().unwrap();
+        // A turn first told of as perhaps running is told of again once it ends.
+        let outcomes: Vec<_> = reports.iter().map(|r| &r["outcome"]).collect();
+        let told = if turn_runs { 2 } else { 1 };
+        assert_eq!(outcomes, vec!["interrupted"; told], "{reports:?}");
+    }
+}
 #[test]
 fn a_codex_that_does_not_answer_does_not_keep_a_stop_from_answering() {
     for stop in ["suspend", "close"] {
