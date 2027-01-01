@@ -160,6 +160,44 @@ pub fn signals<'a>(state: &State, event: &'a Value, key: &'a str) -> Events<'a> 
     facts
 }
 
+/// A ticket as `agent` reads it: who it is from and how to answer it, then its text.
+pub fn envelope(agent: &Agent, t: &Ticket) -> String {
+    let sender = t.origin.as_ref().and_then(|p| crate::project::read(p).ok());
+    let selector = t
+        .origin
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|id| id.to_string_lossy());
+    let reply = match (&t.reply_to, &selector) {
+        _ if t.notice => format!("\n{NOTICE}"),
+        (Some(id), _) => {
+            format!("\n{ANSWER}{id}. This is not a new work ticket; do not answer it.")
+        }
+        (None, Some(p)) => format!(
+            "\n{REPLY}kitchen ticket sous --kitchen-id {} --reply-to {} \"your answer\"",
+            platform::quote(p),
+            t.id
+        ),
+        _ => String::new(),
+    };
+    // A ticket to the sous with no sending kitchen came from a shell or a script; the sous role
+    // says how to answer one.
+    let outside = agent.name == "sous" && t.origin.is_none();
+    let sender = match (&t.from, sender) {
+        (Some(from), _) => from.clone(),
+        (None, Some(p)) => format!("{}/sous", p.name),
+        (None, None) if outside => "outside".into(),
+        (None, None) => "sous".into(),
+    };
+    let short = crate::state::short(&t.id);
+    // kitchen-view (plugin-view/hooks/view.tsx) draws the row from this text's layout.
+    let again = t.sent_again_note();
+    format!(
+        "Kitchen ticket {short}\nFrom: {sender}{reply}\n{again}{}",
+        t.text
+    )
+}
+
 pub struct Claude;
 impl Adapter for Claude {
     fn hire(&mut self, home: &Path, _: &State, agent: &mut Agent) -> Result<Option<Launch>> {
@@ -182,41 +220,7 @@ impl Adapter for Claude {
         true
     }
     fn deliver(&mut self, home: &Path, agent: &Agent, t: &Ticket) -> Result<Option<String>> {
-        let sender = t.origin.as_ref().and_then(|p| crate::project::read(p).ok());
-        let selector = t
-            .origin
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|id| id.to_string_lossy());
-        let reply = match (&t.reply_to, &selector) {
-            _ if t.notice => format!("\n{NOTICE}"),
-            (Some(id), _) => {
-                format!("\n{ANSWER}{id}. This is not a new work ticket; do not answer it.")
-            }
-            (None, Some(p)) => format!(
-                "\n{REPLY}kitchen ticket sous --kitchen-id {} --reply-to {} \"your answer\"",
-                platform::quote(p),
-                t.id
-            ),
-            _ => String::new(),
-        };
-        // A ticket to the sous with no sending kitchen came from a shell or a script; the sous role
-        // says how to answer one.
-        let outside = agent.name == "sous" && t.origin.is_none();
-        let sender = match (&t.from, sender) {
-            (Some(from), _) => from.clone(),
-            (None, Some(p)) => format!("{}/sous", p.name),
-            (None, None) if outside => "outside".into(),
-            (None, None) => "sous".into(),
-        };
-        let short = crate::state::short(&t.id);
-        // kitchen-view (plugin-view/hooks/view.tsx) draws the row from this text's layout.
-        let again = t.sent_again_note();
-        let text = format!(
-            "Kitchen ticket {short}\nFrom: {sender}{reply}\n{again}{}",
-            t.text
-        );
-        post(home, agent, &t.delivery_key(), &text)?;
+        post(home, agent, &t.delivery_key(), &envelope(agent, t))?;
         Ok(None)
     }
     fn context(&self, home: &Path, agent: &Agent) -> Option<crate::context::Usage> {
@@ -545,8 +549,7 @@ pub fn launch(home: &Path, agent: &crate::state::Agent, resume: Option<&str>) ->
         env_home.as_deref(),
     )?);
     if role == "sous" {
-        let root = crate::project::kitchen_root(home).context("invalid kitchen home")?;
-        fs::write(home.join("plugin/roles/sous.md"), sous_instructions(root)?)?;
+        write_sous_role(home)?;
     }
     let file = crate::kitchen_json::read(home)?;
     let overlay = file.claude(name == "sous");
@@ -1262,6 +1265,13 @@ fn role_lines() -> Result<String> {
     ))
 }
 
+/// Writes the sous's instructions where every backend reads a role, and returns them.
+pub fn write_sous_role(home: &Path) -> Result<String> {
+    let root = crate::project::kitchen_root(home).context("invalid kitchen home")?;
+    let text = sous_instructions(root)?;
+    fs::write(crate::session::role_prompt_path(home, "sous"), &text)?;
+    Ok(text)
+}
 /// The sous's instructions, with the review guidance the global settings in `root` choose.
 fn sous_instructions(root: &Path) -> Result<String> {
     let review = match crate::settings::review(root)? {
@@ -1299,6 +1309,10 @@ fn own_folder(set: Option<PathBuf>) -> Folder {
     let path = (set.clone())
         .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".claude"));
     Folder { set, path }
+}
+/// The folder of the user's own Claude login, as this process's environment names it.
+pub fn own_login_folder() -> Folder {
+    own_folder(env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
 }
 pub fn own_config_dir() -> PathBuf {
     own_folder(env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from)).path

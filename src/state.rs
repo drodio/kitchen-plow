@@ -138,6 +138,39 @@ impl LeadCutover {
     }
 }
 
+/// The sous is moving between Claude and Codex. Neither can open the other's conversation, so a new
+/// sous takes over from a written handoff, and the old one is kept until it has checked in.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LeadSwitch {
+    pub phase: SwitchPhase,
+    /// The sous that isn't in `State::agents`: the new one while the old one stops, then the old
+    /// one while the new one starts.
+    pub other: Box<Agent>,
+    /// The old sous was in a turn when it was stopped.
+    #[serde(default)]
+    pub interrupted: bool,
+    /// Codex didn't confirm that it stopped that turn.
+    #[serde(default)]
+    pub unstopped: bool,
+    /// The old sous's process, once it was told to stop.
+    #[serde(default)]
+    pub process: Option<crate::platform::Process>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchPhase {
+    Stopping,
+    Starting,
+}
+/// What the sous last ran with on the backend it isn't on now, for a switch back.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LeadProfile {
+    pub backend: crate::session::Backend,
+    pub account: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CutoverPhase {
@@ -366,6 +399,10 @@ pub struct State {
     /// The user's own login for this kitchen, saved with its sous.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_login: Option<crate::binding::OwnLogin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_switch: Option<LeadSwitch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_before: Option<LeadProfile>,
     pub agents: BTreeMap<String, Agent>,
     pub tickets: Vec<Ticket>,
     pub reports: Vec<Report>,

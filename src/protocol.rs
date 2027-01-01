@@ -45,7 +45,9 @@ pub const VERSION: u64 = 8;
 /// version 15 binary would drop it and ignore everything the agent does there.
 /// Version 17 saves the lead's original transcript for change recovery; a version 16 binary
 /// would drop it on save and leave a failed account change without a rollback path.
-pub const STATE_VERSION: u64 = 17;
+/// Version 18 permits a Codex sous and saves its move from or to Claude; a version 17 binary would
+/// check the sous's Codex login as a Claude one, and hand it no reports.
+pub const STATE_VERSION: u64 = 18;
 /// The newest request and state formats a build reads, which are also the ones it writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Formats {
@@ -138,6 +140,23 @@ pub enum Request {
     /// Relaunch the lead on another model without waiting for its current turn. It keeps its account.
     LeadModel {
         model: String,
+    },
+    /// Replace the lead with one on another backend, which starts from a written handoff.
+    LeadBackend {
+        backend: Backend,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
+    },
+    /// Open a kitchen that has no sous yet with one on Codex. A separate op, so an older
+    /// supervisor refuses it instead of starting Claude.
+    OpenCodex {
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
+        cwd: PathBuf,
     },
     /// Model/account mutations with recovery guaranteed by the receiving supervisor.
     RecoverableLeadModel {
@@ -803,6 +822,16 @@ mod tests {
         let saved = stamp_state(&state).unwrap();
         assert_eq!(saved["agents"]["sous"]["cutover"]["model"], "opus");
         assert!(read_up_to::<crate::state::State>(saved, "state file", 14).is_err());
+    }
+
+    #[test]
+    fn a_build_from_before_codex_leads_refuses_the_state() {
+        let mut input: Value = serde_json::from_str(&fixture("state.json")).unwrap();
+        input["lead_before"] = json!({"backend":"claude","account":"work","model":"opus",
+            "effort":null});
+        let saved = stamp_state(&read_state(input, "state file").unwrap()).unwrap();
+        assert_eq!(saved["lead_before"]["account"], "work");
+        assert!(read_up_to::<crate::state::State>(saved, "state file", 17).is_err());
     }
 
     #[test]

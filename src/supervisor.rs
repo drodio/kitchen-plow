@@ -21,6 +21,8 @@ use std::{
     time::Duration,
 };
 
+mod codex_mail;
+mod lead_switch;
 pub mod opening;
 pub mod recovery;
 
@@ -84,6 +86,7 @@ pub struct Supervisor {
     last_prune: Option<std::time::Instant>,
     /// A plain open in progress, while nothing is saved.
     opening: Option<opening::Opening>,
+    lead: lead_switch::Progress,
     /// The process `kitchen resume-only` has started for an agent and not saved yet.
     attempt: Option<recovery::Attempt>,
     /// The cooks it still has to bring back, the one it is on first.
@@ -227,6 +230,9 @@ fn report_key(id: &str, sous: &Agent) -> String {
 fn moved(a: &Agent) -> bool {
     a.moving || a.carry || *target(a) != a.account
 }
+/// How to leave a sous on Codex behind. Moving it takes a running kitchen, which even a resume that
+/// fails leaves.
+const OFF_CODEX: &str = "to move the sous to Claude on a new conversation, run kitchen open --resume and then, even if that fails, kitchen lead-model --backend claude";
 const LOST_LEAD: &str = "the sous's saved conversation can't be opened: its transcript file is missing. The saved kitchen is kept. If the file is on a disk that isn't connected, connect it and try again; kitchen start-over starts a new conversation instead and keeps a record of the old one.";
 fn restart_failed(name: &str, e: &anyhow::Error) -> String {
     format!(
@@ -267,6 +273,57 @@ pub fn load(home: &Path) -> Result<State> {
         &format!("state file {}", path.display()),
     )
 }
+/// Kitchen's own message to the sous about a restart or a move, which goes ahead of its tickets.
+fn is_continuation(t: &Ticket) -> bool {
+    t.notice && t.from.as_deref() == Some(CUTOVER_NOTICE_SENDER)
+}
+/// A new agent that hasn't started, in a conversation of its own.
+fn new_agent(name: &str, role: &str, cwd: PathBuf, profile: Profile) -> Result<Agent> {
+    let Profile {
+        backend,
+        model,
+        effort,
+        permissions,
+        account,
+        record_lifecycle: _,
+    } = profile;
+    let execution = uuid::Uuid::new_v4().to_string();
+    Ok(Agent {
+        name: name.into(),
+        role: role.into(),
+        cwd,
+        execution: execution.clone(),
+        backend,
+        model: backend.model(model.as_deref())?,
+        effort: backend.effort(effort.as_deref()),
+        permissions,
+        handle: Handle::Starting,
+        ready: false,
+        startup_deadline: Some(crate::pause::now() + 30),
+        blocked: None,
+        busy: false,
+        prompt: None,
+        active: None,
+        paused: None,
+        ticket_prompt: None,
+        session: Some(execution.clone()),
+        last_observed_turn: None,
+        released: None,
+        context: None,
+        transcript: None,
+        imported: false,
+        reported_turns: None,
+        moving: false,
+        moving_from: None,
+        restarting: false,
+        carry: false,
+        cutover: None,
+        copy: None,
+        overlay: Value::Null,
+        account,
+        binding: None,
+    })
+}
 impl Supervisor {
     pub fn new(home: PathBuf, host: Box<dyn Host>) -> Result<Self> {
         fs::create_dir_all(home.join("events"))?;
@@ -294,6 +351,7 @@ impl Supervisor {
             runs: HashMap::new(),
             last_prune: None,
             opening: None,
+            lead: lead_switch::Progress::default(),
             attempt: None,
             to_resume: VecDeque::new(),
             changes: Changes {
@@ -434,8 +492,22 @@ impl Supervisor {
             .collect();
         // A cook's saved overlay can hold secrets from .kitchen.json. Of its login, only whether
         // kitchen knows whose it is leaves the state.
-        let agents:Vec<_>=self.state.agents.values().map(|a|json!({"agent":public_agent(a),"login_confirmed":login_confirmed(a),"alive":a.handle.alive_in(living.as_ref(), &mut *self.host),"view":a.handle.view(&*self.host),"delivering_seconds":delivering_seconds(&self.home, &self.state, a)})).collect();
+        let agents: Vec<_> = (self.state.agents.values())
+            .map(|a| {
+                let a = &*self.lead.mail.shown(a);
+                json!({
+                    "agent": public_agent(a),
+                    "login_confirmed": login_confirmed(a),
+                    "alive": a.handle.alive_in(living.as_ref(), &mut *self.host),
+                    "view": a.handle.view(&*self.host),
+                    "delivering_seconds": delivering_seconds(&self.home, &self.state, a),
+                })
+            })
+            .collect();
         let mut status = json!({"kitchen":crate::project::read(&self.home).ok(),"kitchen_id":self.home.file_name().map(|s|s.to_string_lossy()),"attach_command":attach,"wiki":crate::project::wiki(&self.home)?.0,"notes":self.home.join("notes"),"supervisor_pid":std::process::id(),"agents":agents,"tickets":tickets,"reports":reports,"lifecycle":lifecycle,"schedules":self.schedules(),"delivery":hold::describe(&self.home, &self.state)});
+        if self.switching_lead() {
+            status["lead_switch"] = self.lead_switch_status();
+        }
         if cursor {
             status["cursor"] = json!(format!("{}.{}", self.changes.epoch, self.changes.seq));
         }
@@ -881,53 +953,12 @@ impl Supervisor {
         if !cwd.is_dir() {
             bail!("working directory is not a folder; choose a directory with --cwd");
         }
-        let Profile {
-            backend,
-            model,
-            effort,
-            permissions,
-            account,
-            record_lifecycle,
-        } = profile;
+        let (backend, record_lifecycle) = (profile.backend, profile.record_lifecycle);
         if role != "sous" {
             claude::write_role(&self.home, role)?;
         }
-        let execution = uuid::Uuid::new_v4().to_string();
-        let mut agent = Agent {
-            name: name.into(),
-            role: role.into(),
-            cwd: cwd.clone(),
-            execution: execution.clone(),
-            backend,
-            model: backend.model(model.as_deref())?,
-            effort: backend.effort(effort.as_deref()),
-            permissions,
-            handle: Handle::Starting,
-            ready: false,
-            startup_deadline: Some(crate::pause::now() + 30),
-            blocked: None,
-            busy: false,
-            prompt: None,
-            active: None,
-            paused: None,
-            ticket_prompt: None,
-            session: Some(execution.clone()),
-            last_observed_turn: None,
-            released: None,
-            context: None,
-            transcript: None,
-            imported: false,
-            reported_turns: None,
-            moving: false,
-            moving_from: None,
-            restarting: false,
-            carry: false,
-            cutover: None,
-            copy: None,
-            overlay: Value::Null,
-            account,
-            binding: None,
-        };
+        let mut agent = new_agent(name, role, cwd, profile)?;
+        let execution = agent.execution.clone();
         let hired = adapter(
             &mut self.claude,
             &mut self.codex,
@@ -1020,6 +1051,11 @@ impl Supervisor {
             .agents
             .get(name)
             .with_context(|| self.unknown_agent(name))?;
+        if name == "sous" && a.backend != Backend::Claude {
+            bail!(
+                "only a sous on Claude has an account to move; kitchen lead-model --backend claude moves it there"
+            );
+        }
         if a.backend != Backend::Claude {
             bail!(
                 "kitchen move is for Claude cooks; clock {name} out and hire it again on the other account"
@@ -1090,7 +1126,31 @@ impl Supervisor {
         }
         self.replace_lead(Some(account), None)
     }
+    fn relaunching(&self) -> bool {
+        self.relaunch.as_ref().is_some_and(|r| r.name == "sous")
+    }
     fn change_lead_model(&mut self, model: &str) -> Result<Value> {
+        let lead = self.state.agents.get("sous").cloned();
+        if let Some(mut lead) = lead.filter(|a| a.backend == Backend::Codex) {
+            if self.switching_lead() {
+                bail!("the sous is moving to another backend; try again once it has");
+            }
+            if model == "default" {
+                bail!("a Codex conversation keeps its model until another is named; name one");
+            }
+            let from = lead.model.take();
+            lead.model = Backend::Codex.model(Some(model))?;
+            // Codex takes a model with each turn, so nothing needs to restart.
+            self.codex.preflight(&self.home, &self.state, &lead)?;
+            let saved = self.state.agents.get_mut("sous").unwrap();
+            saved.model.clone_from(&lead.model);
+            self.codex.model_changed(&lead);
+            self.lead.mail = codex_mail::Mail::default();
+            self.save()?;
+            return Ok(
+                json!({"agent": "sous", "status": "changed", "from": from, "to": lead.model}),
+            );
+        }
         self.replace_lead(None, Backend::Claude.model(Some(model))?)
     }
     /// Asks for the sous to be restarted now on another account or model, resuming its
@@ -1102,6 +1162,9 @@ impl Supervisor {
     ) -> Result<Value> {
         let name = "sous";
         self.drain_events()?;
+        if self.switching_lead() {
+            bail!("the sous is moving to another backend; try again once it has");
+        }
         let a = self
             .state
             .agents
@@ -1114,11 +1177,7 @@ impl Supervisor {
             .cutover
             .as_ref()
             .filter(|plan| plan.phase == CutoverPhase::Failed);
-        if (a.cutover.is_some() && failed.is_none())
-            || a.moving
-            || a.carry
-            || self.relaunch.as_ref().is_some_and(|r| r.name == name)
-        {
+        if (a.cutover.is_some() && failed.is_none()) || a.moving || a.carry || self.relaunching() {
             bail!("the sous already has a restart or a change of account or model pending");
         }
         let changes_account = account.is_some();
@@ -1191,12 +1250,19 @@ impl Supervisor {
     /// whose login changed on purpose.
     fn confirm_account(&mut self, name: &str) -> Result<Value> {
         let a = (self.state.agents.get(name)).with_context(|| self.unknown_agent(name))?;
+        if name == "sous" && a.backend != Backend::Claude {
+            bail!("only a sous on Claude has a login to confirm");
+        }
         if a.backend != Backend::Claude {
             bail!(
                 "kitchen confirm-account is for Claude agents; clock {name} out and hire it again on the login you want"
             );
         }
-        if moved(a) || a.cutover.is_some() || a.restarting {
+        if moved(a)
+            || a.cutover.is_some()
+            || a.restarting
+            || (name == "sous" && self.switching_lead())
+        {
             bail!("{name} has a restart or account move pending; try again once it has finished");
         }
         let binding = claude::bind(&self.home, a, &a.account, self.login)?;
@@ -1217,7 +1283,19 @@ impl Supervisor {
     }
     /// Saves the login the sous runs on as this kitchen's own, unless it is a named account's.
     fn keep_own_login(&mut self, sous: &Agent) {
-        if let Some(login) = sous.binding.as_ref().filter(|b| b.account.is_none())
+        let login = sous.binding.as_ref().filter(|b| b.account.is_none());
+        if sous.backend == Backend::Codex {
+            // The Claude login is then the one of the shell that opened the kitchen, unless a
+            // Claude sous had its own.
+            if let (None, Some(login)) = (&self.state.own_login, login) {
+                self.state.own_login = Some(crate::binding::OwnLogin {
+                    claude: claude::own_login_folder(),
+                    in_folder: false,
+                    endpoint: false,
+                    codex_home: login.folder.path.clone(),
+                });
+            }
+        } else if let Some(login) = login
             && let Ok(codex_home) = codex::codex_home()
         {
             self.state.own_login = Some(crate::binding::OwnLogin {
@@ -1364,7 +1442,10 @@ impl Supervisor {
         let Some(lead) = self.state.agents.get_mut("sous") else {
             return Ok(None);
         };
-        if lead.session.is_none() || lead.handle.alive(&mut *self.host) {
+        if lead.backend != Backend::Claude
+            || lead.session.is_none()
+            || lead.handle.alive(&mut *self.host)
+        {
             return Ok(None);
         }
         if let Some(plan) = lead.cutover.as_mut().filter(|_| restoring) {
@@ -1465,6 +1546,9 @@ impl Supervisor {
             a.paused = None;
         }
         (a.moving, a.moving_from, a.carry, a.restarting) = (false, None, false, false);
+        if name == "sous" && backend == Backend::Codex {
+            a.paused = None;
+        }
         a.startup_deadline = Some(crate::pause::now() + 30);
         if let Some(plan) = &mut a.cutover {
             a.account = plan.account.clone();
@@ -1558,6 +1642,7 @@ impl Supervisor {
             .agents
             .values()
             .map(|a| {
+                let a = &*self.lead.mail.shown(a);
                 let alive = a.handle.alive_in(living.as_ref(), &mut *self.host);
                 let state = state_of(a, alive, &self.to_resume);
                 let own_sous = if a.name == "sous" { None } else { sous.clone() };
@@ -1607,6 +1692,11 @@ impl Supervisor {
                 terminal_pid,
                 wait: _,
             } => {
+                if self.switching_lead() {
+                    bail!(
+                        "the sous is still moving to another backend; run kitchen open --resume in a minute, which also lets a move that was cut off go on"
+                    );
+                }
                 // A broken settings file refuses the open, even when every agent resumes.
                 let settings = settings::for_kitchen(&self.home)?;
                 let permissions = settings.permissions;
@@ -1686,6 +1776,11 @@ impl Supervisor {
                     };
                     let restoring = self.restoring_lead();
                     let result = self.resume_checked("sous", *terminal_pid, lead, false);
+                    let result = if self.state.agents["sous"].backend == Backend::Codex {
+                        result.context("the sous on Codex did not come back. Its conversation and tickets are kept. Try again, or run kitchen lead-model --backend claude to move it to Claude on a new conversation")
+                    } else {
+                        result
+                    };
                     let mut result = self.lead_restored(restoring, result)?;
                     result["warnings"] = json!(warnings);
                     return self.opened(result);
@@ -1700,9 +1795,15 @@ impl Supervisor {
                         "the sous has a saved change of account or model; use kitchen open --resume"
                     );
                 }
-                if (self.state.agents.get("sous")).is_some_and(Agent::has_conversation) {
+                if let Some(lead) = (self.state.agents.get("sous")).filter(|a| a.has_conversation())
+                {
+                    let other = if lead.backend == Backend::Claude {
+                        "kitchen start-over to start a new one and keep a record of the old one"
+                    } else {
+                        OFF_CODEX
+                    };
                     bail!(
-                        "this kitchen's sous has a saved conversation, and kitchen open doesn't replace it. Run kitchen open --resume to go on with it, or kitchen start-over to start a new one and keep a record of the old one."
+                        "this kitchen's sous has a saved conversation, and kitchen open doesn't replace it. Run kitchen open --resume to go on with it, or {other}."
                     );
                 }
                 let result = self.add(
@@ -1720,6 +1821,34 @@ impl Supervisor {
                     },
                 )?;
                 self.opened(result)
+            }
+            Request::OpenCodex { model, effort, cwd } => {
+                if self.state.agents.contains_key("sous") {
+                    bail!(
+                        "this kitchen already has a sous. Run kitchen open --resume, then kitchen lead-model --backend codex"
+                    );
+                }
+                let settings = settings::for_kitchen(&self.home)?;
+                if self.state.agents.is_empty() {
+                    self.state.host = Some(settings.host);
+                    self.host = host_for(&self.home, &self.state)?;
+                }
+                let profile = Profile {
+                    backend: Backend::Codex,
+                    model: model.clone(),
+                    effort: effort.clone(),
+                    permissions: settings.permissions,
+                    account: None,
+                    record_lifecycle: false,
+                };
+                match self.add("sous", "sous", cwd.clone(), None, profile) {
+                    Ok(result) => self.opened(result),
+                    Err(error) => {
+                        // Nothing is left to supervise, and the next open starts another.
+                        self.closing = self.state.agents.is_empty();
+                        Err(error)
+                    }
+                }
             }
             Request::Hire {
                 backend,
@@ -1786,6 +1915,7 @@ impl Supervisor {
                     .cutover
                     .as_ref()
                     .is_some_and(|p| p.phase != CutoverPhase::Failed);
+                let lead_moving = lead_moving || (name == "sous" && self.switching_lead());
                 if !lead_moving
                     && !self.resumes_later(name)
                     && !matches!(a.handle, Handle::Starting)
@@ -1878,7 +2008,13 @@ impl Supervisor {
                     json!({"kitchen":crate::project::read(&self.home)?,"agents":agents,"reports":unread}),
                 )
             }
+            Request::Release { name } if name == "sous" && self.switching_lead() => {
+                bail!("the sous is still moving to another backend; try again in a minute")
+            }
             Request::Release { name } => {
+                if name == "sous" {
+                    self.lead.mail = codex_mail::Mail::default();
+                }
                 let error = self.unknown_agent(name);
                 let a = self.state.agents.get(name);
                 // A stalled ticket goes back to the head of the queue; one just posted is given up.
@@ -1936,6 +2072,7 @@ impl Supervisor {
                     let attach = self.attach_command();
                     let living = self.living();
                     let agents:Vec<_>=self.state.agents.values().map(|a| {
+                        let a = &*self.lead.mail.shown(a);
                         let alive=a.handle.alive_in(living.as_ref(), &mut *self.host);
                         let mut row = json!({"name":a.name,"role":a.role,"backend":a.backend,"model":a.model,"effort":a.effort,"state":state_of(a, alive, &self.to_resume),"active":a.active.as_deref().map(crate::state::short),"queued":self.state.tickets.iter().filter(|t|t.cook==a.name && t.status=="queued").count(),"unread":self.state.reports.iter().filter(|r|r.cook==a.name && !r.acknowledged).count(),"ctx_percent":a.context.as_ref().and_then(|c|c.percent),"blocked":a.blocked,"ready":a.ready});
                         let active = self.state.tickets.iter().find(|t| a.active.as_ref() == Some(&t.id));
@@ -1963,6 +2100,9 @@ impl Supervisor {
                         row
                     }).collect();
                     let mut status = json!({"kitchen":crate::project::read(&self.home)?,"kitchen_id":self.home.file_name().map(|s|s.to_string_lossy()),"attach_command":attach,"wiki":crate::project::wiki(&self.home)?.0,"notes":self.home.join("notes"),"agents":agents,"unread":self.state.reports.iter().filter(|r|!r.acknowledged).count(),"schedules":self.schedules()});
+                    if self.switching_lead() {
+                        status["lead_switch"] = self.lead_switch_status();
+                    }
                     if !hold::delivering(&self.home, &self.state) {
                         status["delivery"] = hold::describe(&self.home, &self.state);
                     }
@@ -2188,6 +2328,13 @@ impl Supervisor {
                 self.change_lead_model(model)
                     .context("lead model change refused")
             }
+            Request::LeadBackend {
+                backend,
+                model,
+                effort,
+            } => self
+                .move_lead(*backend, model.as_deref(), effort.as_deref())
+                .context("lead backend change refused"),
             Request::ConfirmAccount { name } => self.confirm_account(name),
             Request::Cutover { name, account } | Request::RecoverableCutover { name, account } => {
                 if matches!(request, Request::RecoverableCutover { .. }) {
@@ -2247,6 +2394,9 @@ impl Supervisor {
             Request::Close | Request::Suspend => {
                 let suspend = *request == Request::Suspend;
                 self.runs.clear();
+                // Connects to Codex, which a move given up on may need.
+                self.drain_events()?;
+                self.abandon_lead_switch()?;
                 self.drain_events()?;
                 // Saved before any agent stops, so a supervisor that dies partway doesn't leave a
                 // kitchen someone stopped looking like one that crashed.
@@ -2388,6 +2538,9 @@ impl Supervisor {
     }
 
     fn check_in(&mut self, name: &str) {
+        if name == "sous" {
+            self.finish_lead_switch();
+        }
         let a = self.state.agents.get_mut(name).unwrap();
         if let Some(plan) = &a.cutover {
             if plan.phase != CutoverPhase::AwaitingMailbox {
@@ -2400,23 +2553,9 @@ impl Supervisor {
                 a.model = plan.model;
             }
             if plan.interrupted {
-                let ticket = Ticket {
-                    id: self.state.ticket_id(),
-                    cook: name.into(),
-                    text: format!(
-                        "Your {what} changed while you were working. Continue the interrupted work from this conversation. Check what already happened before repeating any action."
-                    ),
-                    status: "queued".into(),
-                    origin: None,
-                    reply_to: None,
-                    from: Some(CUTOVER_NOTICE_SENDER.into()),
-                    notice: true,
-                    queued_at: Some(crate::pause::now()),
-                    finished_at: None,
-                    uid: Some(attempt::uid(&self.home)),
-                    attempts: vec![],
-                };
-                self.state.tickets.push(ticket);
+                self.tell_lead(format!(
+                    "Your {what} changed while you were working. Continue the interrupted work from this conversation. Check what already happened before repeating any action."
+                ));
             }
         }
         self.state.check_in(name);
@@ -2443,12 +2582,19 @@ impl Supervisor {
     }
 
     fn event(&mut self, name: &str, kind: Lifecycle<'_>) {
+        if name == "sous"
+            && let Lifecycle::RecoveryFailed { text, .. } = &kind
+            && self.lead_failed(text)
+        {
+            return;
+        }
         let Some(a) = self.state.agents.get_mut(name) else {
             return;
         };
         if a.cutover.as_ref().is_some_and(|p| p.failed_replacement) {
             return;
         }
+        let codex_lead = name == "sous" && a.backend == Backend::Codex;
         match kind {
             Lifecycle::Started { session } => {
                 let ready = a.backend != Backend::Claude || claude::mod_ready(&self.home, a);
@@ -2566,7 +2712,7 @@ impl Supervisor {
                 }
             }
             Lifecycle::UiRead => {
-                if matches!(a.handle, Handle::Hosted(_)) && a.startup_deadline.is_some() {
+                if !matches!(a.handle, Handle::Starting) && a.startup_deadline.is_some() {
                     self.check_in(name);
                 }
             }
@@ -2656,6 +2802,10 @@ impl Supervisor {
             Lifecycle::TurnStarted(id) if a.released.as_ref() == Some(&id) => {}
             Lifecycle::TurnStarted(id) => {
                 a.busy = true;
+                // Someone typed at a sous whose last turn failed, so it can go on.
+                if codex_lead {
+                    a.paused = None;
+                }
                 a.prompt = Some(id.clone());
                 a.last_observed_turn = Some(id);
             }
@@ -2830,12 +2980,19 @@ impl Supervisor {
                 }
             }
             Lifecycle::Notice { key, text, outcome } => {
-                if outcome == "blocked" {
+                // About a conversation kitchen doesn't know, so not a reason to hold the sous.
+                if outcome == "blocked" && !codex_lead {
                     a.paused = Some(text.clone());
                 }
                 self.state.untracked(name, key, text, outcome);
             }
-            Lifecycle::RecoveryFailed { text, interrupted } => {
+            Lifecycle::RecoveryFailed {
+                mut text,
+                interrupted,
+            } => {
+                if codex_lead {
+                    text.push_str("\nTo go on, run kitchen suspend and then kitchen open --resume, or move the sous with kitchen lead-model --backend claude.");
+                }
                 a.ready = false;
                 a.paused = Some(text.clone());
                 let key = format!("{}:recovery", a.execution);
@@ -3221,6 +3378,7 @@ impl Supervisor {
             }
         }
         self.relaunch_without_mod()?;
+        self.step_lead_switch()?;
         self.fire_schedules(crate::pause::now())?;
         let now = crate::pause::now();
         let overdue: Vec<_> = self
@@ -3233,6 +3391,7 @@ impl Supervisor {
                     && a.blocked.is_none()
                     && !self.resumes_later(&a.name)
                     && !self.awaits_relaunch(a)
+                    && !(a.name == "sous" && self.switching_lead())
             })
             .map(|a| a.name.clone())
             .collect();
@@ -3275,7 +3434,8 @@ impl Supervisor {
             let living = self.living();
             for name in &names {
                 let a = &self.state.agents[name];
-                if a.cutover.is_some() || self.resumes_later(name) {
+                let moving = name == "sous" && self.switching_lead();
+                if a.cutover.is_some() || moving || self.resumes_later(name) {
                     continue;
                 }
                 // A Claude cook's queued tickets wait for its next execution, one still posted to
@@ -3369,9 +3529,15 @@ impl Supervisor {
                 || a.paused.is_some()
                 || a.blocked.is_some()
                 || a.cutover.is_some()
+                || (name == "sous" && self.switching_lead())
                 // Its tickets go to the Claude that replaces this one.
                 || self.awaits_relaunch(&a)
             {
+                continue;
+            }
+            let codex_lead = name == "sous" && a.backend == Backend::Codex;
+            let next = codex_lead.then(|| self.next_for_codex_lead(&a));
+            if codex_lead && !matches!(next, Some(Some(codex_mail::Item::Ticket(_)))) {
                 continue;
             }
             if !adapter(
@@ -3397,9 +3563,9 @@ impl Supervisor {
             };
             // Resume the interrupted lead turn before opening another ticket. The history stays
             // append-only so status cursors continue to name the same records.
-            let is_continuation =
-                |t: &Ticket| t.notice && t.from.as_deref() == Some(CUTOVER_NOTICE_SENDER);
-            let index = if name == "sous" && !is_continuation(ticket) {
+            let index = if let Some(Some(codex_mail::Item::Ticket(index))) = next {
+                index
+            } else if name == "sous" && !is_continuation(ticket) {
                 pending
                     .find(|(_, t)| is_continuation(t))
                     .map_or(first, |(i, _)| i)
@@ -3446,14 +3612,29 @@ impl Supervisor {
                         a.ticket_prompt = Some(turn);
                     }
                     if a.backend != Backend::Claude {
-                        self.state.tickets[index].status = "delivered".into();
+                        let ticket = &mut self.state.tickets[index];
+                        // A ticket to the sous ends once it has it; nothing reports on it.
+                        if name == "sous" {
+                            self.lead.mail.took(&t.id);
+                            ticket.status = "completed".into();
+                            ticket.finished_at = Some(crate::pause::now());
+                            let a = self.state.agents.get_mut(&name).unwrap();
+                            (a.active, a.ticket_prompt) = (None, None);
+                        } else {
+                            ticket.status = "delivered".into();
+                        }
                     }
                 }
                 // The runtime may have taken it before the error.
                 Err(e) => {
-                    self.state.tickets[index].settle(Outcome::Unknown);
-                    self.state
-                        .report(&t.id, format!("delivery interrupted: {e}"), "interrupted");
+                    let ticket = &mut self.state.tickets[index];
+                    if codex_lead {
+                        self.lead_ticket_failed(index, &e);
+                    } else {
+                        ticket.settle(Outcome::Unknown);
+                        let text = format!("delivery interrupted: {e}");
+                        self.state.report(&t.id, text, "interrupted");
+                    }
                     let a = self.state.agents.get_mut(&name).unwrap();
                     a.active = None;
                     a.busy = false;
@@ -3467,8 +3648,11 @@ impl Supervisor {
         let Some(sous) = self.state.agents.get("sous").cloned() else {
             return Ok(());
         };
-        if !sous.ready || sous.cutover.is_some() {
+        if !sous.ready || sous.cutover.is_some() || self.switching_lead() {
             return Ok(());
+        }
+        if sous.backend == Backend::Codex {
+            return self.report_to_codex_lead(&sous);
         }
         for index in 0..self.state.reports.len() {
             let r = self.state.reports[index].clone();
@@ -3503,33 +3687,38 @@ impl Supervisor {
             if !hold::delivering(&self.home, &self.state) {
                 continue;
             }
-            let ctx = self
-                .state
-                .agents
-                .get(&r.cook)
-                .and_then(|a| a.context.as_ref())
-                .and_then(|c| c.percent)
-                .or_else(|| r.context.as_ref().and_then(|c| c.percent))
-                .map(|n| format!("{n}%"))
-                .unwrap_or("unknown".into());
-            let shown = crate::state::shown_ids(&self.state.reports)[index];
-            let text = format!(
-                "From: kitchen-supervisor\nCook {} · ticket {} · ctx={}\nReport {} ({})\n{}\nAcknowledge with: kitchen reports --ack {}",
-                r.cook,
-                r.ticket
-                    .as_deref()
-                    .map(crate::state::short)
-                    .unwrap_or("untracked"),
-                ctx,
-                shown,
-                r.outcome,
-                r.text,
-                shown
-            );
+            let text = self.report_text(index);
             // kitchen-view (plugin-view/hooks/view.tsx) draws the row from this text's layout.
             let _ = claude::post(&self.home, &sous, &key, &text);
         }
         Ok(())
+    }
+    /// The report at `index` as the sous reads it.
+    fn report_text(&self, index: usize) -> String {
+        let r = &self.state.reports[index];
+        let ctx = self
+            .state
+            .agents
+            .get(&r.cook)
+            .and_then(|a| a.context.as_ref())
+            .and_then(|c| c.percent)
+            .or_else(|| r.context.as_ref().and_then(|c| c.percent))
+            .map(|n| format!("{n}%"))
+            .unwrap_or("unknown".into());
+        let shown = crate::state::shown_ids(&self.state.reports)[index];
+        format!(
+            "From: kitchen-supervisor\nCook {} · ticket {} · ctx={}\nReport {} ({})\n{}\nAcknowledge with: kitchen reports --ack {}",
+            r.cook,
+            r.ticket
+                .as_deref()
+                .map(crate::state::short)
+                .unwrap_or("untracked"),
+            ctx,
+            shown,
+            r.outcome,
+            r.text,
+            shown
+        )
     }
     /// Counts as read each report that a cook's Claude exited once that cook has checked in on a new
     /// one, taking it back from the sous's mailbox. After a Mac's restart the sous would otherwise
@@ -3548,7 +3737,9 @@ impl Supervisor {
             }
             if let Some(sous) = sous {
                 let key = report_key(&r.id, sous);
-                let untaken = if claude::posted(&self.home, sous, &key) {
+                let untaken = if sous.backend == Backend::Codex {
+                    r.sent_to.is_none()
+                } else if claude::posted(&self.home, sous, &key) {
                     claude::withdraw(&self.home, sous, &key)
                 } else {
                     claude::pickup(&self.home, sous, &key) == claude::Pickup::Waiting
@@ -3619,10 +3810,11 @@ impl Supervisor {
             if claude.is_some_and(kept) {
                 continue;
             }
-            let text = format!(
+            let mut text = format!(
                 "After restarting, Kitchen could not confirm delivery of ticket {}. Kitchen did not resend it. Check the agent's conversation before sending it again.",
                 crate::state::short(&id)
             );
+            text.push_str(&codex_mail::said(&self.state, &id));
             self.state.report(&id, text, "interrupted");
             for a in self.state.agents.values_mut() {
                 if a.active.as_deref() == Some(&id) {
@@ -3633,6 +3825,7 @@ impl Supervisor {
                 }
             }
         }
+        self.settle_lost_report();
         for (id, why) in self.state.check_archive(&self.home.join("archive.jsonl")) {
             let text = format!(
                 "Kitchen did not send ticket {}: {why}. To send it, run `kitchen resend {}`.",

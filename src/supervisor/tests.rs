@@ -4082,3 +4082,47 @@ fn a_copy_named_after_the_check_in_waits_for_its_file_too() {
         Some(Path::new("/nowhere/saved.jsonl"))
     );
 }
+
+/// A Codex sous has no mailbox: a report it was handed, or may have been, is only in `sent_to`.
+#[test]
+fn an_exit_a_resume_has_fixed_is_dropped_only_before_a_codex_sous_gets_it() {
+    for (sent_to, dropped) in [
+        (None, true),
+        (Some("sous-thread"), false),
+        (Some("being handed over"), false),
+        (Some("refused by Codex: no"), false),
+    ] {
+        let (_home, mut s) = active();
+        let mut sous = s.state.agents["eng"].clone();
+        (sous.name, sous.role) = ("sous".into(), "sous".into());
+        (sous.backend, sous.session) = (Backend::Codex, Some("sous-thread".into()));
+        s.state.agents.insert("sous".into(), sous);
+        (s.state).untracked("eng", exit_key("main-session"), "exited".into(), "stalled");
+        s.state.reports[0].sent_to = sent_to.map(String::from);
+        s.state.agents.get_mut("eng").unwrap().execution = "second-session".into();
+        s.drop_fixed_exits().unwrap();
+        assert_eq!(s.state.reports[0].acknowledged, dropped, "{sent_to:?}");
+    }
+}
+
+/// Until it checks in, a new Claude sous has a session and no transcript, which reads as a lost
+/// conversation.
+#[test]
+fn a_recoverable_change_waits_for_a_sous_on_its_way_to_claude() {
+    let (_home, mut s) = active();
+    let mut sous = s.state.agents["eng"].clone();
+    (sous.name, sous.role) = ("sous".into(), "sous".into());
+    (sous.session, sous.transcript) = (Some("new-session".into()), None);
+    let mut old = sous.clone();
+    old.backend = Backend::Codex;
+    s.state.agents.insert("sous".into(), sous);
+    s.state.lead_switch = Some(crate::state::LeadSwitch {
+        phase: crate::state::SwitchPhase::Starting,
+        other: Box::new(old),
+        interrupted: false,
+        unstopped: false,
+        process: None,
+    });
+    let error = s.can_change_safely().unwrap_err().to_string();
+    assert!(error.contains("moving to another backend"), "{error}");
+}

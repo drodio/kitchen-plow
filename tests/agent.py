@@ -55,7 +55,7 @@ if copied:
 if session == "missing-session":
     sys.exit(1)
 name = os.environ['KITCHEN_AGENT']
-if name == 'sous' and (fixture / 'exit-start').exists():
+if name == 'sous' and sys.argv[1:2] != ['resume'] and (fixture / 'exit-start').exists():
     sys.exit(1)
 root = home / 'agents' / execution
 # Renamed into place, so a test never reads it half written.
@@ -83,6 +83,9 @@ launch_env = {k:os.environ.get(k) for k in ['CLAUDE_CODE_CHILD_SESSION','CLAUDE_
 launch_env['rex'] = sorted(k for k in os.environ if k.startswith(('REX_', 'OSC7577_', 'TERM_PROGRAM')))
 (root / 'launch-env.json').write_text(json.dumps(launch_env))
 if sys.argv[1:2] == ['resume']:
+    # A test can hold the window's check-in until it removes this file.
+    while (fixture / 'slow-window').exists():
+        time.sleep(0.05)
     # Opening the thread is what makes the mock app server report the UI's check-in.
     control = Path(os.environ.get('CODEX_HOME', '')) / 'app-server-control'
     (control if control.is_dir() else fixture).joinpath(f'codex-ui-{sys.argv[2]}').touch()

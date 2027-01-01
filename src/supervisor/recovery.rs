@@ -309,6 +309,15 @@ impl Supervisor {
             }
             Some(_) => {}
             None => {
+                if self.switching_lead() && !self.state.suspended {
+                    let text = "The sous is moving to another backend.";
+                    if starts_over || undo_change {
+                        return Ok(coded("busy", text));
+                    }
+                    let mut said = coded("starting", text);
+                    said["attempt"] = Value::Null;
+                    return Ok(said);
+                }
                 let pending_change = undo_change
                     && self
                         .state
@@ -433,6 +442,24 @@ impl Supervisor {
         let Some(lead) = self.state.agents.get("sous").cloned() else {
             return Err(refuse("nothing_saved", "This kitchen has no saved sous."));
         };
+        if self.switching_lead() {
+            bail!(
+                "the sous's move to another backend wasn't finished; kitchen open --resume finishes it"
+            );
+        }
+        if lead.backend != Backend::Claude {
+            if self.starting_over() {
+                bail!("kitchen start-over can't start a sous on Codex yet; {OFF_CODEX}");
+            }
+            if self.undoing_change() {
+                bail!(
+                    "a sous on Codex has no change to undo; kitchen open --resume brings it back"
+                );
+            }
+            bail!(
+                "kitchen resume-only can't bring back a sous on Codex yet; use kitchen open --resume"
+            );
+        }
         self.no_strangers()?;
         if self.attempt.is_some() {
             return Ok(());
@@ -511,11 +538,18 @@ impl Supervisor {
     }
     /// A recoverable mutation must verify the source it could roll back to first.
     pub(super) fn can_change_safely(&self) -> Result<()> {
+        if self.switching_lead() {
+            bail!("the sous is moving to another backend; try again once it has");
+        }
         let lead = self
             .state
             .agents
             .get("sous")
             .context("the sous is not running")?;
+        if lead.backend == Backend::Codex {
+            // Its model changes with one save and no restart, which leaves nothing to roll back.
+            return Ok(());
+        }
         self.can_start(&original_lead(lead)?)
     }
 

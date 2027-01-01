@@ -111,7 +111,7 @@ For each kitchen, from its saved state, with no supervisor asked:
   or was killed.
 - `supervisor`: the last one that served the kitchen: an `id` made at each start, its `pid`, `started` and `boot`
   (compare these, don't read them as times), its `build` and `formats`, and whether that same process is `alive`.
-- `resumable`: whether `kitchen open --resume` has a sous conversation to bring back, its transcript file included; `null`
+- `resumable`: whether `kitchen open --resume` has a sous conversation to bring back, for Claude its transcript file included; `null`
   when the state can't be read.
 - `delivery`: whether work is handed out (`delivering`), the `holds` that keep it from being (`null` when they can't be
   read, which also holds), and the recovery whose release it waits for (`awaiting_release`).
@@ -153,7 +153,7 @@ after a later `kitchen open`. Runs and tickets for a cook that is still coming b
 |---|---|
 | `resumed`, `already_running` | The sous is back, or never stopped. `cooks` lists the stopped cooks that now follow, one at a time. With `already_running`, `attempt` is `null` when the kitchen isn't waiting for a release: work is going out already, and those cooks get their tickets as soon as they are back. |
 | `starting` | The sous is starting already, or Kitchen is restarting it. If another call is bringing it back, `attempt` names that one. Ask again to learn how it went. |
-| `busy` | A `kitchen open`, a `kitchen start-over`, or something that gives no answer, is using the kitchen. |
+| `busy` | A `kitchen open`, a `kitchen start-over`, or something that gives no answer, is using the kitchen. For `start-over`, also a sous that is moving between Claude and Codex. |
 | `stopped`, `suspended`, `closed` | A `kitchen hold` is in place (cooks still to follow wait until it is lifted), or the kitchen was suspended or closed meanwhile. A suspended kitchen itself can be resumed. |
 | `nothing_saved` | There is no saved sous. |
 | `folder_missing`, `runtime_missing` | Its folder can't be opened, or Claude Code isn't found. |
@@ -164,7 +164,8 @@ after a later `kitchen open`. Runs and tickets for a cook that is still coming b
 | `start_timed_out` | Claude exited, or didn't check in in time. |
 | `still_exiting` | A process Kitchen started can't be confirmed gone yet. Nothing else starts until it is. If Kitchen was restarting the sous when its supervisor died, `text` says that `kitchen open --resume` finishes it. |
 
-- Any other failure is an ordinary error, and also leaves the saved kitchen as it was.
+- Any other failure is an ordinary error, and also leaves the saved kitchen as it was. So is a sous on Codex, or one that
+  was still moving between Claude and Codex: `kitchen open --resume` brings those back.
 - A cook that can't come back keeps its record and tickets, and the sous gets a report saying why. Another
   `resume-only` tries it again; `kitchen open --resume` starts the cooks its own way instead.
 - If the supervisor dies partway, run it again: it goes on with the sous that is starting, or stops it first. Any other
@@ -191,6 +192,9 @@ Use `lead-model --recoverable MODEL` and `move --cutover --recoverable --account
 those changes: they send distinct requests, so an old supervisor refuses rather than ignoring a new field,
 even if it replaced the checked supervisor before the mutation.
 
+A sous on Codex changes model without a restart, so there is nothing to undo. While the sous
+[moves between Claude and Codex](#accounts), `recover-change` answers `busy`: a move that fails goes back by itself.
+
 Its request and response examples are in `tests/contracts/recover-change.json`.
 
 ### Starting over
@@ -207,6 +211,8 @@ differs:
   kitchen's folder gets the old sous's record. The transcript file itself isn't touched.
 - `already_running` means the sous is still up, and nothing was changed.
 - A supervisor it starts takes your shell's variables, as `kitchen open` does, so a login or API address set there works.
+- A sous on Codex can't start over yet. To move it to Claude on a new conversation, run `kitchen open --resume` and then,
+  even if that fails, `kitchen lead-model --backend claude`.
 - Cooks, notes and waiting tickets stay. `uncertain` lists the tickets that may already have run, which are
   [never sent again by themselves](#when-a-ticket-is-cut-off).
 - Work goes out after `kitchen start-delivery ATTEMPT`, as after `resume-only`.
@@ -454,8 +460,8 @@ The account name stays on the cook across resume and supervisor restart; keep a 
 folder rather than retargeting it to a different account. A cook without `--account` keeps the normal Codex login.
 
 Accounts support Claude and Codex cooks; agy and Hermes cooks refuse `--account`. Only the private global `kitchen.json` may
-name accounts. This build writes state format 15, which an older build refuses, since it would start agents on whichever
-login its shell had. Keep a full state backup before upgrading; reverting only the binary is insufficient.
+name accounts. This build writes state format 18, which an older build refuses, since it can't run a sous on
+Codex. Keep a full state backup before upgrading; reverting only the binary is insufficient.
 
 `kitchen move eng --account work` moves a running Claude cook to another account, for example when its account reaches
 a plan limit. Once its current turn ends, before any waiting ticket starts, kitchen stops the cook, copies its conversation into the new account's
@@ -482,6 +488,25 @@ the previous login, or use `kitchen move --cutover` to retry the change or selec
 conversation, waiting tickets and unread reports. `kitchen lead-model default` goes back to Claude Code's default model.
 The model in `kitchen status` changes once Claude checks in; after a failed change, `kitchen open --resume` restores the
 previous one.
+
+`kitchen lead-model --backend codex` moves the sous to Codex, and `kitchen lead-model --backend claude` moves it back, for
+example when one of them reaches a usage limit. Add a model (`kitchen lead-model --backend codex sol`) or `--effort`, or
+leave them out for what the sous last had there; Claude also goes back to the account it had. Neither can open the
+other's conversation, so the new sous starts a fresh one. Kitchen itself writes its handoff, since the old sous may have
+no usage left to: `sous-handoff.md` in the kitchen's notes lists the cooks, the unfinished tickets and the last messages
+of the old conversation, and the new sous is told to read it first. Waiting tickets and unread reports then reach it as
+usual. Kitchen first checks that the other backend is signed in and answers. Then it stops the old sous, interrupting any
+turn, and starts the new one; `lead_switch` in `kitchen status` shows the move until the new sous has checked in. If it
+can't start, Kitchen resumes the old sous in its own conversation and tells it why. If that conversation can't be
+opened either, the sous stays stopped, `kitchen status` says what to run, and its conversation and queue are kept. The new
+sous runs in the background, even if the old one had a terminal: `kitchen attach sous` shows it. In a suspended kitchen
+whose sous can't resume, the move brings back the sous alone, and `kitchen open --resume` then restarts the cooks.
+
+A new kitchen can start on Codex: `kitchen open --backend codex`. A Codex sous gets its tickets and reports as turns, one
+at a time, and `kitchen open --resume` reopens its conversation. Its sandbox has network access, which a command needs to
+reach Kitchen's socket. `kitchen lead-model gpt-6-sol` changes its model from the next turn, without a restart.
+While Codex refuses its messages, `kitchen status` shows the sous blocked with the reason, and Kitchen keeps them and
+tries again. A message Codex refuses while it takes others is given up on, and the sous is told.
 
 Kitchen saves the login each Claude or Codex agent is hired on or moved to, and starts it on that one again whichever
 shell runs `kitchen open`. Your own login for a kitchen is the one its sous was opened on: another `CLAUDE_CONFIG_DIR` or
