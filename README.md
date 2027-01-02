@@ -73,6 +73,7 @@ You rarely need these. Each prints indented JSON (`--pretty` is still accepted a
 | `kitchen status` | Shows every cook, what it's doing and its unread reports. |
 | `kitchen hire eng` | Adds a cook named eng. `kitchen roles` lists the roles it can take. |
 | `kitchen hire reviewer --backend codex` | Adds a Codex cook. |
+| `kitchen hire grok --backend codex --provider openrouter --model x-ai/grok-4.7` | Adds a Codex cook that runs on another model provider (below). |
 | `kitchen hire eng --account work` | Adds a Claude cook that runs under the account `work` from `kitchen.json`'s `accounts` (see [Accounts](#accounts)). |
 | `kitchen move eng --account work` | Moves a Claude cook to another account, keeping its conversation; without `--account`, back to your own login (see [Accounts](#accounts)). |
 | `kitchen restart eng` | Restarts a Claude agent that `kitchen status` shows held for a turn kitchen never saw end, keeping its conversation. If that turn is still running, this ends it. Other agents aren't touched. |
@@ -379,6 +380,29 @@ Codex cooks:
 of its threads; an edit applies when the cook is hired again. An `mcpServers` name that is also one of your Codex
 servers stops the hire, but a same-name entry in `config` merges with yours and keeps fields such as its headers.
 
+A Codex cook can run on another provider that speaks the Responses API, such as OpenRouter. Define the provider in
+Codex's own `config.toml` (in `~/.codex`, or in the account's `codex_home`). A defined provider changes nothing until a
+cook is hired with `--provider ID` and the provider's model ID in `--model`; other Codex cooks stay on your default.
+Give the key through `auth.command`, never as a literal token, because that file is plain text. On a Mac this reads it
+from the Keychain:
+
+```toml
+[model_providers.openrouter]
+name = "OpenRouter"
+base_url = "https://openrouter.ai/api/v1"
+
+[model_providers.openrouter.auth]
+command = "security"
+args = ["find-generic-password", "-s", "openrouter", "-w"]
+```
+
+Kitchen refuses a hire whose provider Codex neither has built in nor finds in its `config.toml`. Defining it in
+`kitchen.json` isn't enough, because Codex opens the cook's window without that file's `config`.
+
+The cook keeps its provider when it resumes, and `kitchen status` shows it.
+Codex refuses an ID it doesn't know when the cook starts. Codex's default model and the tier shorthands (sol, luna,
+astra) are OpenAI models, so `--provider` needs the provider's model ID in `--model`. Hiring still needs `codex login`.
+
 `pluginDirs` load plugin folders (relative to the kitchen folder) without installing them, `mcpServers` adds servers
 in the `.mcp.json` format, and environment variables go in Claude's own `settings.env`. Claude and agy agents read the
 file each time they launch; a resumed Codex cook keeps its hire's settings. A file that isn't valid JSON of this shape
@@ -471,8 +495,9 @@ The account name stays on the cook across resume and supervisor restart; keep a 
 folder rather than retargeting it to a different account. A cook without `--account` keeps the normal Codex login.
 
 Accounts support Claude and Codex cooks; agy and Hermes cooks refuse `--account`. Only the private global `kitchen.json` may
-name accounts. This build writes state format 18, which an older build refuses, since it can't run a sous on
-Codex. Keep a full state backup before upgrading; reverting only the binary is insufficient.
+name accounts. This build writes state format 20, which an older build refuses: it would drop a cook's model
+provider, and before format 18 it can't run a sous on Codex. Keep a full state backup before upgrading; reverting only
+the binary is insufficient.
 
 `kitchen move eng --account work` moves a running Claude cook to another account, for example when its account reaches
 a plan limit. Once its current turn ends, before any waiting ticket starts, kitchen stops the cook, copies its conversation into the new account's

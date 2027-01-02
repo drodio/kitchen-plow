@@ -49,7 +49,9 @@ pub const VERSION: u64 = 8;
 /// check the sous's Codex login as a Claude one, and hand it no reports.
 /// Version 19 saves what cut each attempt off; a version 18 binary would drop it on save, and work a
 /// crash cut off could no longer be told from work someone stopped.
-pub const STATE_VERSION: u64 = 19;
+/// Version 20 saves the model provider a Codex cook runs on; a version 19 binary would drop it on
+/// save and resume the cook's conversation on the user's default provider.
+pub const STATE_VERSION: u64 = 20;
 /// The newest request and state formats a build reads, which are also the ones it writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Formats {
@@ -116,6 +118,20 @@ pub enum Request {
         #[serde(default)]
         effort: Option<String>,
         /// The kitchen.json account the cook runs under; none is the user's own login.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+    },
+    /// Hire a Codex cook on a model provider other than the user's default. An operation of its
+    /// own: an older supervisor refuses it, and would have ignored a field of `Hire`.
+    HireOnProvider {
+        provider: String,
+        /// The provider's own model ID: Codex's default is one of OpenAI's.
+        model: String,
+        name: String,
+        role: String,
+        cwd: PathBuf,
+        #[serde(default)]
+        effort: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<String>,
     },
@@ -860,6 +876,15 @@ mod tests {
         let saved = stamp_state(&read_state(input, "state file").unwrap()).unwrap();
         assert_eq!(saved["tickets"][0]["attempts"][0]["ended_by"], "restart");
         assert!(read_up_to::<crate::state::State>(saved, "state file", 18).is_err());
+    }
+
+    #[test]
+    fn a_build_from_before_providers_refuses_the_state() {
+        let mut input: Value = serde_json::from_str(&fixture("state.json")).unwrap();
+        input["agents"]["worker"]["provider"] = json!("openrouter");
+        let saved = stamp_state(&read_state(input, "state file").unwrap()).unwrap();
+        assert_eq!(saved["agents"]["worker"]["provider"], "openrouter");
+        assert!(read_up_to::<crate::state::State>(saved, "state file", 19).is_err());
     }
 
     #[test]

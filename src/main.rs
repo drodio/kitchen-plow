@@ -138,6 +138,9 @@ enum Action {
         /// Reasoning effort; Claude Code maps ultra to max.
         #[arg(long)]
         effort: Option<String>,
+        /// Model provider for a Codex cook: its ID under model_providers in your Codex config.toml. Pass the provider's model ID with --model.
+        #[arg(long)]
+        provider: Option<String>,
         /// Run a Claude or Codex cook under an account named in kitchen.json's accounts.
         #[arg(long)]
         account: Option<String>,
@@ -685,6 +688,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             cwd,
             model,
             effort,
+            provider,
             account,
         } => {
             kitchen_json::read(&home)?;
@@ -703,14 +707,28 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
                 Some(path) => env::current_dir()?.join(path),
                 None => project::read(&home)?.cwd,
             };
-            Request::Hire {
-                backend,
-                name,
-                role,
-                cwd,
-                model,
-                effort,
-                account,
+            match provider {
+                None => Request::Hire {
+                    backend,
+                    name,
+                    role,
+                    cwd,
+                    model,
+                    effort,
+                    account,
+                },
+                Some(_) if backend != session::Backend::Codex => {
+                    bail!("--provider is for Codex cooks; add --backend codex")
+                }
+                Some(provider) => Request::HireOnProvider {
+                    provider,
+                    model: model.context("--provider needs the provider's model ID in --model; Codex's default is an OpenAI model")?,
+                    name,
+                    role,
+                    cwd,
+                    effort,
+                    account,
+                },
             }
         }
         Action::ClockOut { name, idle_only } => {

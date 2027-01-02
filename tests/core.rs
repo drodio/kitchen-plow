@@ -507,7 +507,8 @@ fn hook_ignores_state_from_a_newer_kitchen() {
         (17, true),
         (18, true),
         (19, true),
-        (20, false),
+        (20, true),
+        (21, false),
         (0, false),
     ] {
         let home = k.home.path().join(format!("kitchens/v{version}"));
@@ -3405,7 +3406,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     assert_eq!(k.call(&["status"])["version"], 8);
     let state_path = k.instance().join("state.json");
     let state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(state["version"], 19);
+    assert_eq!(state["version"], 20);
     let send = |line: &str| {
         let mut stream =
             UnixStream::connect(runtime::socket_path(&k.instance(), "control.sock").unwrap())
@@ -3487,7 +3488,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     let saved = fs::read(&state_path).unwrap();
     close_keeping_record(&k);
     let mut state: Value = serde_json::from_slice(&saved).unwrap();
-    state["version"] = json!(20);
+    state["version"] = json!(21);
     state["supervisor"]["build"] = json!("9.1.0 (77)");
     let newer = serde_json::to_vec(&state).unwrap();
     fs::write(&state_path, &newer).unwrap();
@@ -3498,7 +3499,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
         for part in [
             "the kitchen was not opened or changed",
             "UNSUPPORTED: state file",
-            "uses kitchen format version 20",
+            "uses kitchen format version 21",
             "kitchen 9.1.0 (77)",
             "kitchen 0.1.0 (local)",
         ] {
@@ -7096,6 +7097,180 @@ fn codex_model_tiers_follow_the_newest_listed_version_across_resumes() {
 }
 
 #[test]
+fn codex_cook_on_another_provider_keeps_it_across_resumes() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    // A provider in the user's Codex config is inert until a cook picks it.
+    let user = k.home.path().join(".codex");
+    fs::create_dir_all(&user).unwrap();
+    fs::write(
+        user.join("config.toml"),
+        "[model_providers.or]\nname = 'Other'\nbase_url = 'http://example.com/v1'\n",
+    )
+    .unwrap();
+    let folder = k.cwd.join(".kitchen.json");
+    k.open();
+    let refused = |args: &[&str], message: &str| {
+        let out = k.command().args(args).output().unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(message),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    for backend in ["claude", "agy"] {
+        refused(
+            &["hire", "c", "--backend", backend, "--provider", "or"],
+            "--provider is for Codex cooks",
+        );
+    }
+    refused(
+        &["hire", "c", "--backend", "codex", "--provider", "or"],
+        "--provider needs the provider's model ID",
+    );
+    refused(
+        &[
+            "hire",
+            "c",
+            "--backend",
+            "codex",
+            "--provider",
+            "or",
+            "--model",
+            "sol",
+        ],
+        "--provider needs the provider's model ID",
+    );
+    // The cook's window reads only Codex's own config, so it would close at once.
+    for config in [
+        json!({"model_providers": {"here": {"name": "Here"}}}),
+        json!({"model_providers.here": {"name": "Here"}}),
+        json!({"model_providers.here.name": "Here"}),
+    ] {
+        fs::write(
+            &folder,
+            json!({"cooks": {"codex": {"config": config}}}).to_string(),
+        )
+        .unwrap();
+        refused(
+            &[
+                "hire",
+                "c",
+                "--backend",
+                "codex",
+                "--provider",
+                "here",
+                "--model",
+                "m",
+            ],
+            "define the model provider here in",
+        );
+    }
+    // The same when the folder's file picks the provider itself.
+    let config = json!({"model_provider": "here", "model_providers": {"here": {"name": "Here"}}});
+    fs::write(
+        &folder,
+        json!({"cooks": {"codex": {"config": config}}}).to_string(),
+    )
+    .unwrap();
+    refused(
+        &["hire", "c", "--backend", "codex"],
+        "define the model provider here in",
+    );
+    assert!(
+        mock.requests()
+            .iter()
+            .all(|r| r["method"] != "thread/start")
+    );
+    // What the folder adds to a provider Codex has goes with the cook.
+    let added = json!({"or": {"query_params": {"v": "1"}}});
+    fs::write(
+        &folder,
+        json!({"cooks": {"codex": {"config": {"model_providers": added}}}}).to_string(),
+    )
+    .unwrap();
+    k.call(&[
+        "hire",
+        "grok",
+        "--backend",
+        "codex",
+        "--provider",
+        "or",
+        "--model",
+        "x-ai/grok-4.7",
+    ]);
+    k.call(&["hire", "plain", "--backend", "codex", "--model", "gpt-x"]);
+    k.wait(|s| agent(s, "grok")["ready"] == true && agent(s, "plain")["ready"] == true);
+    let sent = |method: &str| {
+        let requests = mock.requests();
+        let sent = requests.iter().filter(|r| r["method"] == method);
+        sent.map(|r| r["params"].clone()).collect::<Vec<_>>()
+    };
+    // A hire answers once its thread has started, so threads start in hire order; the model
+    // itself goes with each turn.
+    let starts = sent("thread/start");
+    assert_eq!(starts.len(), 2);
+    let (grok, plain) = (&starts[0], &starts[1]);
+    assert!(
+        sent("turn/start")
+            .iter()
+            .any(|p| p["model"] == "x-ai/grok-4.7")
+    );
+    assert_eq!(grok["config"]["model_provider"], "or");
+    assert!(plain["config"].get("model_provider").is_none());
+    for start in [grok, plain] {
+        assert_eq!(start["config"]["model_providers"], added);
+    }
+    let rows = k.call(&["status"])["agents"].clone();
+    let row = |name: &str| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(row("grok")["provider"], "or");
+    assert!(row("plain").get("provider").is_none());
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    k.call(&["open", "--resume", "--detach"]);
+    let s = k.wait(|s| agent(s, "grok")["ready"] == true && agent(s, "plain")["ready"] == true);
+    // Every resume of a thread carries its cook's provider, and only its own.
+    for (name, expected) in [("grok", json!("or")), ("plain", Value::Null)] {
+        let thread = &agent(&s, name)["session"];
+        let resumes: Vec<_> = sent("thread/resume")
+            .into_iter()
+            .filter(|p| p["threadId"] == *thread)
+            .collect();
+        assert!(!resumes.is_empty(), "{name}");
+        for p in resumes {
+            assert_eq!(p["config"]["model_provider"], expected, "{name}");
+        }
+    }
+    // A provider built into Codex needs no entry in its config, also when the folder adds to it.
+    let config = json!({"model_providers": {"amazon-bedrock": {"aws": {"region": "eu-west-1"}}}});
+    fs::write(
+        &folder,
+        json!({"cooks": {"codex": {"config": config}}}).to_string(),
+    )
+    .unwrap();
+    k.call(&[
+        "hire",
+        "built-in",
+        "--backend",
+        "codex",
+        "--provider",
+        "amazon-bedrock",
+        "--model",
+        "m",
+    ]);
+    let start = sent("thread/start").pop().unwrap();
+    assert_eq!(start["config"]["model_provider"], "amazon-bedrock");
+}
+
+#[test]
 fn a_failed_codex_rehire_keeps_the_old_cook_and_its_tickets() {
     let k = Kitchen::new();
     let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
@@ -10208,8 +10383,8 @@ fn ls_tells_a_crashed_kitchen_from_a_suspended_one() {
         version.trim(),
         format!("kitchen {}", supervisor["build"].as_str().unwrap())
     );
-    assert_eq!(supervisor["formats"], json!({"request": 8, "state": 19}));
-    assert_eq!(running["state_format"], 19);
+    assert_eq!(supervisor["formats"], json!({"request": 8, "state": 20}));
+    assert_eq!(running["state_format"], 20);
 
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     wait_for_exit(pid);
@@ -10302,7 +10477,7 @@ fn ls_lists_this_builds_formats_and_commands_even_without_a_kitchen() {
     let k = Kitchen::new();
     let listed = k.call(&["ls"]);
     assert_eq!(listed["kitchens"], json!([]));
-    assert_eq!(listed["formats"], json!({"request": 8, "state": 19}));
+    assert_eq!(listed["formats"], json!({"request": 8, "state": 20}));
     let operations = listed["operations"].as_array().unwrap();
     for name in [
         "open",
@@ -10580,7 +10755,7 @@ fn older_state_resumes_its_claude_accounts_and_codex_cooks(version: u64) {
     assert!(agent(&resumed, "coder")["account"].is_null());
     assert_eq!(resumed["lifecycle"], json!([]));
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved["version"], 19);
+    assert_eq!(saved["version"], 20);
 }
 
 #[test]
@@ -10633,7 +10808,7 @@ fn release_state_from_version_1_resumes_its_agents_as_auto() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 19);
+    assert_eq!(saved["version"], 20);
 }
 
 fn wait_for_exit(pid: i64) {
@@ -10788,7 +10963,7 @@ fn release_state_from_version_2_resumes_its_agents() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 19);
+    assert_eq!(saved["version"], 20);
 }
 
 #[test]
@@ -12613,7 +12788,7 @@ fn state_from_version_12_sends_only_the_ticket_that_never_went_out() {
         [0, 0, 1]
     );
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved["version"], 19);
+    assert_eq!(saved["version"], 20);
 }
 
 /// What the agent's delivery mod was handed, over its whole life.

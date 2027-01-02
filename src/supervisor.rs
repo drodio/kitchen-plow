@@ -291,6 +291,7 @@ fn new_agent(name: &str, role: &str, cwd: PathBuf, profile: Profile) -> Result<A
         backend,
         model,
         effort,
+        provider,
         permissions,
         account,
         record_lifecycle: _,
@@ -304,6 +305,7 @@ fn new_agent(name: &str, role: &str, cwd: PathBuf, profile: Profile) -> Result<A
         backend,
         model: backend.model(model.as_deref())?,
         effort: backend.effort(effort.as_deref()),
+        provider,
         permissions,
         handle: Handle::Starting,
         ready: false,
@@ -1759,6 +1761,32 @@ impl Supervisor {
         claude::retire(&self.home, &old);
         Ok(result)
     }
+    fn hire(&mut self, name: &str, role: &str, cwd: PathBuf, profile: Profile) -> Result<Value> {
+        if name == "sous" {
+            bail!("sous is reserved");
+        }
+        if role == "sous" {
+            bail!("the sous role is the kitchen's own; choose a cook role (kitchen roles)");
+        }
+        if !self.state.agents.contains_key("sous") {
+            bail!("open the kitchen first");
+        }
+        if let Some(account) = &profile.account {
+            let file = crate::kitchen_json::read(&self.home)?;
+            match profile.backend {
+                Backend::Claude => {
+                    file.launcher(account)?;
+                }
+                Backend::Codex => {
+                    file.codex_home(account)?;
+                }
+                Backend::Agy | Backend::Hermes => {
+                    bail!("--account is for Claude or Codex cooks; hire without it")
+                }
+            }
+        }
+        self.add(name, role, cwd, None, profile)
+    }
     fn opened(&mut self, result: Value) -> Result<Value> {
         self.state.suspended = false;
         self.state.run_state = Some(RunState::Running);
@@ -1958,6 +1986,7 @@ impl Supervisor {
                         backend: Backend::Claude,
                         model: model.clone(),
                         effort: effort.clone(),
+                        provider: None,
                         permissions,
                         account: None,
                         record_lifecycle: false,
@@ -1980,6 +2009,7 @@ impl Supervisor {
                     backend: Backend::Codex,
                     model: model.clone(),
                     effort: effort.clone(),
+                    provider: None,
                     permissions: settings.permissions,
                     account: None,
                     record_lifecycle: false,
@@ -2002,43 +2032,41 @@ impl Supervisor {
                 effort,
                 account,
             } => {
-                if name == "sous" {
-                    bail!("sous is reserved");
+                let profile = Profile {
+                    backend: *backend,
+                    model: model.clone(),
+                    effort: effort.clone(),
+                    provider: None,
+                    permissions: settings::for_kitchen(&self.home)?.permissions,
+                    account: account.clone(),
+                    record_lifecycle: true,
+                };
+                self.hire(name, role, cwd.clone(), profile)
+            }
+            Request::HireOnProvider {
+                provider,
+                model,
+                name,
+                role,
+                cwd,
+                effort,
+                account,
+            } => {
+                if crate::codex::TIERS.contains(&model.as_str()) {
+                    bail!(
+                        "--provider needs the provider's model ID in --model; {model} names an OpenAI model"
+                    );
                 }
-                if role == "sous" {
-                    bail!("the sous role is the kitchen's own; choose a cook role (kitchen roles)");
-                }
-                if !self.state.agents.contains_key("sous") {
-                    bail!("open the kitchen first");
-                }
-                if let Some(account) = account {
-                    let file = crate::kitchen_json::read(&self.home)?;
-                    match backend {
-                        Backend::Claude => {
-                            file.launcher(account)?;
-                        }
-                        Backend::Codex => {
-                            file.codex_home(account)?;
-                        }
-                        Backend::Agy | Backend::Hermes => {
-                            bail!("--account is for Claude or Codex cooks; hire without it")
-                        }
-                    }
-                }
-                self.add(
-                    name,
-                    role,
-                    cwd.clone(),
-                    None,
-                    Profile {
-                        backend: *backend,
-                        model: model.clone(),
-                        effort: effort.clone(),
-                        permissions: settings::for_kitchen(&self.home)?.permissions,
-                        account: account.clone(),
-                        record_lifecycle: true,
-                    },
-                )
+                let profile = Profile {
+                    backend: Backend::Codex,
+                    model: Some(model.clone()),
+                    effort: effort.clone(),
+                    provider: Some(provider.clone()),
+                    permissions: settings::for_kitchen(&self.home)?.permissions,
+                    account: account.clone(),
+                    record_lifecycle: true,
+                };
+                self.hire(name, role, cwd.clone(), profile)
             }
             Request::Ticket {
                 name,
@@ -2252,6 +2280,9 @@ impl Supervisor {
                         }
                         if a.permissions != Permissions::Auto {
                             row["permissions"] = json!(a.permissions);
+                        }
+                        if let Some(provider) = &a.provider {
+                            row["provider"] = json!(provider);
                         }
                         row
                     }).collect();
@@ -4137,6 +4168,7 @@ struct Profile {
     backend: Backend,
     model: Option<String>,
     effort: Option<String>,
+    provider: Option<String>,
     permissions: Permissions,
     account: Option<String>,
     /// Only an explicit roster addition records a hire, not open or resume recovery.

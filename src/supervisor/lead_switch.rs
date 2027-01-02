@@ -131,6 +131,7 @@ impl Supervisor {
                 backend,
                 model,
                 effort: effort.map(String::from).or(last_effort),
+                provider: None,
                 permissions: settings::for_kitchen(&self.home)?.permissions,
                 account,
                 record_lifecycle: false,

@@ -251,6 +251,19 @@ impl Client {
         self.current.insert(agent.name.clone());
         Ok(())
     }
+    /// Whether Codex says that `provider` is neither built in nor in its own config. An agent's
+    /// window asks the same when it opens, and closes at once on that answer. Any other
+    /// error, as from a Codex that doesn't know the request, says nothing about the provider.
+    fn lacks_provider(&mut self, provider: &str) -> bool {
+        let params = json!({"modelProvider": provider});
+        self.request("account/gatewayOAuth/read", params)
+            .is_err_and(|e| {
+                e.downcast_ref::<Refusal>()
+                    .is_some_and(|Refusal(_, error)| {
+                        error["data"]["type"] == "modelProviderNotConfigured"
+                    })
+            })
+    }
     /// The listed model with the highest version in `tier`: gpt-6.2-sol over gpt-6.1-sol and
     /// gpt-6-sol, whatever order Codex lists them in.
     pub fn newest_model(&mut self, tier: &str) -> Result<String> {
@@ -489,6 +502,10 @@ fn environment(home: &Path, agent: &Agent, directory: &Path) -> Result<Value> {
     // Commands take the shared daemon's environment, which may be that of the terminal that
     // started it. Kitchen's own settings go over the hire's kitchen.json overlay.
     let mut config = agent.overlay.clone();
+    // The cook's own provider goes over any the file sets.
+    if let Some(provider) = &agent.provider {
+        crate::kitchen_json::merge(&mut config, json!({ "model_provider": provider }));
+    }
     crate::kitchen_json::merge(
         &mut config,
         json!({
@@ -1333,6 +1350,15 @@ impl Adapter for AccountRuntime {
             agent.overlay = overlay(home, &self.directory)?;
         }
         self.connect(home, state)?;
+        let provider = (agent.provider.as_deref()).or(agent.overlay["model_provider"].as_str());
+        if let Some(provider) = provider
+            && self.client()?.lacks_provider(provider)
+        {
+            bail!(
+                "define the model provider {provider} in {}: Codex doesn't have it, and opens the cook's window without kitchen.json's config",
+                self.directory.join("config.toml").display()
+            );
+        }
         let environment = environment(home, agent, &self.directory)?;
         agent.session = Some(self.client()?.start_thread(agent, environment)?);
         Ok(None)

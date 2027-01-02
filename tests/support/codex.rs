@@ -292,6 +292,19 @@ fn serve(stream: UnixStream, state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, di
         }
         let result = match method {
             "initialize" => json!({}),
+            // Codex knows its built-in providers and those in its own config.
+            "account/gatewayOAuth/read" => {
+                let provider = p["modelProvider"].as_str().unwrap();
+                let config = fs::read_to_string(dir.join(".codex/config.toml")).unwrap_or_default();
+                if provider != "amazon-bedrock"
+                    && !config.contains(&format!("[model_providers.{provider}]"))
+                {
+                    let error = json!({"code":-32600,"message":"no longer configured","data":{"type":"modelProviderNotConfigured","modelProvider":provider}});
+                    send(&mut ws, json!({"id":request["id"],"error":error}));
+                    continue;
+                }
+                json!({"providerId":provider})
+            }
             "thread/start" => {
                 let id = format!("thread-{}", state.threads.len());
                 state.threads.insert(id.clone(), vec![]);
