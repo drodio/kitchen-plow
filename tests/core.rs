@@ -6721,6 +6721,160 @@ fn a_codex_turn_says_who_cut_it_off() {
     assert_eq!(cut_off["attempts"][0]["ended_by"], "restart");
 }
 
+/// A kitchen with Codex cooks `worker`, in the middle of a ticket that runs a command, and `idle`.
+fn running_a_codex_command() -> (Kitchen, codex_mock::Server, String) {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    mock.end_on_interrupt();
+    k.open();
+    for name in ["worker", "idle"] {
+        k.call(&["hire", name, "--backend", "codex"]);
+        k.wait(|s| agent(s, name)["ready"] == true);
+    }
+    let id = k.call(&["ticket", "worker", "RUNS_COMMAND sleep=5"])["ticket"].clone();
+    k.wait(|s| agent(s, "worker")["ticket_prompt"].is_string());
+    assert_eq!(mock.commands().len(), 1);
+    (k, mock, id.as_str().unwrap().into())
+}
+#[test]
+fn a_released_codex_cook_has_stopped_working_on_its_ticket() {
+    let (k, mock, id) = running_a_codex_command();
+    mock.slow_to_end(3);
+    let released = k.call(&["release", "worker"]);
+    assert_eq!(mock.commands(), [""; 0]);
+    assert_eq!(released["still_running"], false, "{released}");
+    let next = k.call(&["ticket", "worker", "next"])["ticket"].clone();
+    let s = k.wait(|s| ticket(s, next.as_str().unwrap())["status"] == "completed");
+    assert_eq!(ticket(&s, &id)["attempts"][0]["ended_by"], "release");
+    let reports = s["reports"].as_array().unwrap();
+    let outcomes: Vec<_> = reports.iter().map(|r| &r["outcome"]).collect();
+    assert_eq!(outcomes, ["interrupted", "completed"], "{reports:?}");
+}
+#[test]
+fn a_suspended_kitchen_leaves_no_codex_command_running() {
+    let (k, mock, _) = running_a_codex_command();
+    let s = k.call(&["status", "--full"]);
+    mock.unload(agent(&s, "idle")["session"].as_str().unwrap());
+    mock.slow_to_end(3);
+    let suspended = k.call(&["suspend"]);
+    assert_eq!(mock.commands(), [""; 0]);
+    assert_eq!(suspended["warnings"], json!([]));
+}
+#[test]
+fn a_codex_command_that_may_still_run_is_told_of() {
+    for method in ["clean", "list"] {
+        let (k, mock, _) = running_a_codex_command();
+        let method = format!("thread/backgroundTerminals/{method}");
+        mock.reject(&[&method]);
+        let released = k.call(&["release", "worker"]);
+        assert_eq!(released["still_running"], true, "{released}");
+        assert!(released["warnings"][0].as_str().unwrap().contains(&method));
+        let next = k.call(&["ticket", "worker", "next"])["ticket"].clone();
+        let s = k.wait(|s| ticket(s, next.as_str().unwrap())["status"] == "completed");
+        let reports = s["reports"].as_array().unwrap();
+        let outcomes: Vec<_> = reports.iter().map(|r| &r["outcome"]).collect();
+        assert_eq!(outcomes, ["interrupted", "completed"], "{reports:?}");
+        let said = reports[0]["text"].as_str().unwrap();
+        assert!(said.contains("may still be running"), "{said}");
+        let suspended = k.call(&["suspend"]);
+        assert!(suspended["warnings"][0].as_str().unwrap().contains(&method));
+    }
+}
+
+/// The first release leaves the cook without a turn of its own, so the second has to ask Codex.
+#[test]
+fn a_codex_cook_released_again_is_stopped_by_then() {
+    for unstopped in [
+        &["thread/backgroundTerminals/clean"][..],
+        &["turn/interrupt", "thread/backgroundTerminals/clean"],
+    ] {
+        let (k, mock, _) = running_a_codex_command();
+        mock.reject(unstopped);
+        let turn_runs = unstopped.contains(&"turn/interrupt");
+        for _ in 0..2 {
+            let released = k.call(&["release", "worker"]);
+            assert_eq!(released["still_running"], true, "{released}");
+            let warnings = released["warnings"].as_array().unwrap();
+            assert_eq!(warnings.len(), unstopped.len(), "{released}");
+            assert_eq!(mock.commands().len(), 1);
+        }
+        mock.reject(&[]);
+        let released = k.call(&["release", "worker"]);
+        assert_eq!(released["still_running"], false, "{released}");
+        assert_eq!(mock.commands(), [""; 0]);
+        let requests = mock.requests();
+        let interrupts = requests.iter().filter(|r| r["method"] == "turn/interrupt");
+        assert_eq!(interrupts.count(), if turn_runs { 3 } else { 1 });
+        let s = k.call(&["status", "--full"]);
+        let reports = s["reports"].as_array().unwrap();
+        // A turn first told of as perhaps running is told of again once it ends.
+        let outcomes: Vec<_> = reports.iter().map(|r| &r["outcome"]).collect();
+        let told = if turn_runs { 2 } else { 1 };
+        assert_eq!(outcomes, vec!["interrupted"; told], "{reports:?}");
+    }
+}
+#[test]
+fn a_codex_that_does_not_answer_does_not_keep_a_stop_from_answering() {
+    for stop in ["suspend", "close"] {
+        let (k, mock, _) = running_a_codex_command();
+        mock.leave_unanswered(&[
+            "turn/interrupt",
+            "thread/backgroundTerminals/clean",
+            "thread/archive",
+        ]);
+        let released = k.call(&["release", "worker"]);
+        assert_eq!(released["still_running"], true, "{released}");
+        let warnings = k.call(&[stop])["warnings"].to_string();
+        for name in ["worker", "idle"] {
+            assert!(warnings.contains(&format!("{name}: ")), "{warnings}");
+        }
+    }
+}
+#[test]
+fn a_codex_command_that_will_not_end_leaves_the_other_cooks_confirmed() {
+    let (k, mock, _) = running_a_codex_command();
+    k.call(&["hire", "zest", "--backend", "codex"]);
+    k.wait(|s| agent(s, "zest")["ready"] == true);
+    mock.slow_to_end(usize::MAX);
+    let suspended = k.call(&["suspend"]);
+    let warnings = suspended["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{suspended}");
+    let said = warnings[0].as_str().unwrap();
+    assert!(
+        said.starts_with("worker: ") && said.contains("still lists one"),
+        "{said}"
+    );
+}
+#[test]
+fn a_kitchen_closed_while_its_sous_moves_to_a_codex_that_went_silent_answers() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    k.open();
+    k.call(&["hire", "worker", "--backend", "codex"]);
+    k.wait(|s| agent(s, "worker")["ready"] == true);
+    mock.hold_check_ins(true);
+    k.call(&["lead-model", "--backend", "codex"]);
+    k.wait(|s| s["lead_switch"]["phase"] == "starting");
+    mock.leave_unanswered(&["turn/interrupt", "thread/archive"]);
+    let warnings = k.call(&["close"])["warnings"].to_string();
+    assert!(
+        warnings.contains("worker: thread/archive failed"),
+        "{warnings}"
+    );
+}
+#[test]
+fn an_idle_codex_sous_that_moves_is_not_said_to_have_a_turn_running() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    open_on_codex(&k);
+    mock.reject(&["thread/backgroundTerminals/clean", "thread/archive"]);
+    k.call(&["lead-model", "--backend", "claude"]);
+    k.wait(|s| leads_on(s, "claude"));
+    let handoff = fs::read_to_string(k.instance().join("notes/sous-handoff.md")).unwrap();
+    assert!(handoff.contains("was idle"), "{handoff}");
+    assert!(!handoff.contains("didn't confirm"), "{handoff}");
+}
+
 #[test]
 fn codex_human_approval_is_reported_without_finishing_the_ticket() {
     let k = Kitchen::new();

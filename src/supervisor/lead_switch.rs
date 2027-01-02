@@ -189,11 +189,11 @@ impl Supervisor {
             self.save()?;
             // A Codex turn goes on without its window. One that can't be reached doesn't hold the
             // switch up: this may be the way off a Codex that no longer answers.
-            let warnings = self.codex.interrupt(&old);
+            let warnings = self.codex.interrupt(&old, codex::stop_by());
             self.asked_to_end("sous", EndedBy::Restart);
             if !warnings.is_empty() {
                 eprintln!("moving the sous: {}", warnings.join("; "));
-                self.state.lead_switch.as_mut().unwrap().unstopped = true;
+                self.state.lead_switch.as_mut().unwrap().unstopped = interrupted;
                 self.save()?;
             }
             // Saved, so a supervisor cut off here still knows what has to be gone before the next
@@ -335,12 +335,13 @@ impl Supervisor {
         }
         starting
     }
-    /// Stops the new sous and puts the old one back on record, still stopped.
-    fn drop_new_lead(&mut self) -> Result<Agent> {
+    /// Stops the new sous, waiting for Codex until `stop_by`, and puts the old one back on record,
+    /// still stopped.
+    fn drop_new_lead(&mut self, stop_by: Instant) -> Result<Agent> {
         self.lead.problem = None;
         let new = self.state.agents["sous"].clone();
         let process = new.handle.process(&*self.host);
-        for warning in self.codex.retire(&new) {
+        for warning in self.codex.retire(&new, stop_by) {
             eprintln!("stopping the new sous: {warning}");
         }
         let stopped = new.handle.stop(&mut *self.host);
@@ -364,7 +365,7 @@ impl Supervisor {
     /// The new sous can't lead: goes back to the old one, in its own conversation.
     fn restore_lead(&mut self, why: &str) -> Result<()> {
         let to = title(self.state.agents["sous"].backend);
-        if let Err(error) = self.drop_new_lead() {
+        if let Err(error) = self.drop_new_lead(codex::stop_by()) {
             // Never two at once. The switch stays, and this is tried again.
             eprintln!("moving the sous back: {error:#}");
             self.lead.problem = Some(why.into());
@@ -409,10 +410,10 @@ impl Supervisor {
         self.save()
     }
     /// Ends a switch because the kitchen is stopping, leaving the old sous on record.
-    pub(super) fn abandon_lead_switch(&mut self) -> Result<()> {
+    pub(super) fn abandon_lead_switch(&mut self, stop_by: Instant) -> Result<()> {
         self.lead.stop = None;
         if self.starting_lead() {
-            self.drop_new_lead()?;
+            self.drop_new_lead(stop_by)?;
         }
         self.state.lead_switch = None;
         Ok(())

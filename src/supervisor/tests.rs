@@ -1377,6 +1377,35 @@ fn a_released_codex_turn_that_ends_while_disconnected_reports_once() {
     }
 }
 #[test]
+fn a_release_leaves_a_codex_turn_someone_typed_running_and_says_so() {
+    let (home, mut s) = active();
+    let path = home.path().join("codex.sock");
+    let mock = codex_mock::Server::start(&path);
+    s.codex = codex::Runtime::for_test(&path);
+    let a = s.state.agents.get_mut("eng").unwrap();
+    (a.backend, a.prompt) = (Backend::Codex, Some("typed".into()));
+    for _ in 0..2 {
+        let released = s.command(&request(json!({"op":"release","name":"eng"})));
+        assert_eq!(released.unwrap()["still_running"], true);
+    }
+    assert!(s.state.reports[0].text.contains("may still be running"));
+    // Nothing of the sous's is stopped, not even a turn that a ticket to it started.
+    let mut sous = s.state.agents["eng"].clone();
+    (sous.name, sous.active, sous.released) = ("sous".into(), None, None);
+    s.state.agents.insert("sous".into(), sous);
+    let released = s.command(&request(json!({"op":"release","name":"sous"})));
+    assert_eq!(released.unwrap()["still_running"], false);
+    s.state.agents.get_mut("sous").unwrap().prompt = Some("t1-turn".into());
+    s.state.tickets[0].prepare("sous", 1);
+    s.state.tickets[0].accepted(Some("t1-turn".into()));
+    for _ in 0..2 {
+        let released = s.command(&request(json!({"op":"release","name":"sous"})));
+        assert_eq!(released.unwrap()["still_running"], true);
+    }
+    let asked = ["turn/interrupt", "thread/backgroundTerminals/clean"];
+    assert!(!(mock.requests().iter()).any(|r| asked.iter().any(|m| r["method"] == *m)));
+}
+#[test]
 fn a_released_turn_reported_with_its_start_leaves_the_cook_idle() {
     let (_home, mut s) = active();
     s.command(&request(json!({"op":"release","name":"eng"})))

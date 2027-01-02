@@ -332,6 +332,8 @@ fn new_agent(name: &str, role: &str, cwd: PathBuf, profile: Profile) -> Result<A
         binding: None,
     })
 }
+/// Ends a released ticket's report when Codex didn't confirm the stop.
+const CODEX_RUNS: &str = "; its Codex turn, or a command that ran in it, may still be running";
 impl Supervisor {
     pub fn new(home: PathBuf, host: Box<dyn Host>) -> Result<Self> {
         fs::create_dir_all(home.join("events"))?;
@@ -960,6 +962,42 @@ impl Supervisor {
         format!(
             "{name}'s Claude has a turn that was released or interrupted, and kitchen hasn't seen it end. Kitchen left it running because it couldn't restart it: {e:#}. Once that is fixed, run kitchen restart {name} again."
         )
+    }
+    /// Stops the Codex turn `name` runs its ticket in, or ran it in when it was released before, and
+    /// the commands its turns left running, for a release. Says whether a turn or a command may
+    /// still run, and why. A turn someone else started is left alone, and so is the sous.
+    fn stop_codex_ticket(&mut self, name: &str) -> Result<(bool, Vec<String>)> {
+        let codex = |a: &&Agent| a.backend == Backend::Codex;
+        let Some(a) = self.state.agents.get(name).filter(codex) else {
+            return Ok((false, Vec::new()));
+        };
+        if name == "sous" {
+            return Ok((a.prompt.is_some() || a.released.is_some(), Vec::new()));
+        }
+        let mut a = a.clone();
+        let ours = if a.prompt.is_some() {
+            a.prompt == a.ticket_prompt
+        } else {
+            // Kept until Codex tells of its end.
+            a.prompt = a.released.take();
+            let mut attempts = self.state.tickets.iter().flat_map(|t| &t.attempts);
+            a.prompt.is_none() || attempts.any(|attempt| attempt.turn == a.prompt)
+        };
+        if !ours {
+            return Ok((true, Vec::new()));
+        }
+        let warnings = self.codex.interrupt(&a, codex::stop_by());
+        let (ticket, told) = (a.active.clone(), self.state.reports.len());
+        self.state.cut_off(name, EndedBy::Release);
+        // Codex has told of a stopped turn's end by now, which makes the ticket's one report.
+        self.drain_events()?;
+        let mut new = self.state.reports[told..].iter_mut();
+        if !warnings.is_empty()
+            && let Some(report) = new.find(|r| r.cook == name && r.ticket == ticket)
+        {
+            report.text += CODEX_RUNS;
+        }
+        Ok((!warnings.is_empty(), warnings))
     }
     /// Reports the cook's open ticket as interrupted and lets its queue move. Its turn is kept
     /// apart, so a reply that still arrives is reported on its own: for its ticket, or untracked.
@@ -2120,6 +2158,7 @@ impl Supervisor {
                 if name == "sous" {
                     self.lead.mail = codex_mail::Mail::default();
                 }
+                let (codex_runs, warnings) = self.stop_codex_ticket(name)?;
                 let error = self.unknown_agent(name);
                 let a = self.state.agents.get(name);
                 // A stalled ticket goes back to the head of the queue; one just posted is given up.
@@ -2149,11 +2188,17 @@ impl Supervisor {
                 {
                     t.settle(Outcome::Withdrawn);
                 }
-                let still = "; Claude had already taken the ticket, so its turn may still run and its reply would come back as a late report for the ticket";
-                let reason = format!("released by the sous{}", if taken { still } else { "" });
+                let still = if taken {
+                    "; Claude had already taken the ticket, so its turn may still run and its reply would come back as a late report for the ticket"
+                } else if codex_runs {
+                    CODEX_RUNS
+                } else {
+                    ""
+                };
+                let reason = format!("released by the sous{still}");
                 self.free(name, &reason, EndedBy::Release);
                 self.save()?;
-                Ok(json!({"released":name,"still_running":taken}))
+                Ok(json!({"released":name,"still_running":taken || codex_runs,"warnings":warnings}))
             }
             Request::Resend { ticket } | Request::ResendAfter { ticket, .. } => {
                 let after = match request {
@@ -2476,7 +2521,7 @@ impl Supervisor {
                 {
                     bail!("not_idle: cook {name} is not idle or has unfinished work");
                 }
-                let mut warnings = self.codex.retire(a);
+                let mut warnings = self.codex.retire(a, codex::stop_by());
                 warnings.extend(self.hermes.retire(a));
                 self.asked_to_end(name, EndedBy::ClockOut);
                 self.drain_events()?;
@@ -2509,7 +2554,8 @@ impl Supervisor {
                 self.runs.clear();
                 // Connects to Codex, which a move given up on may need.
                 self.drain_events()?;
-                self.abandon_lead_switch()?;
+                let stop_by = codex::stop_by();
+                self.abandon_lead_switch(stop_by)?;
                 self.drain_events()?;
                 // Saved before any agent stops, so a supervisor that dies partway doesn't leave a
                 // kitchen someone stopped looking like one that crashed.
@@ -2526,10 +2572,10 @@ impl Supervisor {
                 let mut unconfirmed = std::collections::BTreeSet::new();
                 for a in self.state.agents.values() {
                     if suspend {
-                        warnings.extend(self.codex.interrupt(a));
+                        warnings.extend(self.codex.interrupt(a, stop_by));
                         warnings.extend(self.hermes.interrupt(a));
                     } else {
-                        let mut failures = self.codex.retire(a);
+                        let mut failures = self.codex.retire(a, stop_by);
                         failures.extend(self.hermes.retire(a));
                         if !failures.is_empty() {
                             unconfirmed.insert(a.name.clone());

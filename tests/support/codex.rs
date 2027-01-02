@@ -30,6 +30,13 @@ struct State {
     threads: HashMap<String, Vec<Value>>,
     released: Vec<String>,
     saved_at_turn_start: Option<Vec<u8>>,
+    /// The threads with a command running. It outlives an interrupted turn, as in Codex.
+    commands: Vec<String>,
+    /// How often a command is still listed after Codex was asked to end it.
+    slow_to_end: usize,
+    /// The threads Codex unloaded, as it does with one left idle.
+    unloaded: Vec<String>,
+    unanswered: Vec<String>,
 }
 pub struct Server {
     state: Arc<Mutex<State>>,
@@ -85,6 +92,20 @@ impl Server {
     /// Ends a turn it is asked to interrupt, and says so, as Codex does.
     pub fn end_on_interrupt(&self) {
         self.state.lock().unwrap().ends_on_interrupt = Some("interrupted");
+    }
+    /// The threads where a command runs: one whose text has RUNS_COMMAND starts one.
+    pub fn commands(&self) -> Vec<String> {
+        self.state.lock().unwrap().commands.clone()
+    }
+    /// Leaves requests of these `methods` unanswered.
+    pub fn leave_unanswered(&self, methods: &[&str]) {
+        self.state.lock().unwrap().unanswered = methods.iter().map(|m| (*m).into()).collect();
+    }
+    pub fn unload(&self, thread: &str) {
+        self.state.lock().unwrap().unloaded.push(thread.into());
+    }
+    pub fn slow_to_end(&self, lists: usize) {
+        self.state.lock().unwrap().slow_to_end = lists;
     }
     pub fn saved_manual_turn(&self, thread: &str, text: &str) {
         let mut state = self.state.lock().unwrap();
@@ -236,6 +257,9 @@ fn serve(stream: UnixStream, state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, di
             send(&mut ws, json!({"id":request["id"],"error":error}));
             continue;
         }
+        if state.unanswered.iter().any(|m| m == method) {
+            continue;
+        }
         if method == "turn/start" {
             state.saved_at_turn_start = fs::read(dir.join("state.json")).ok();
         }
@@ -244,6 +268,13 @@ fn serve(stream: UnixStream, state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, di
                 &mut ws,
                 json!({"id":request["id"],"error":{"code":-32000,"message":format!("rejected {method}")}}),
             );
+            continue;
+        }
+        if method.starts_with("thread/backgroundTerminals/")
+            && state.unloaded.iter().any(|t| p["threadId"] == **t)
+        {
+            let error = json!({"code":-32600,"message":format!("thread not found: {}", p["threadId"].as_str().unwrap())});
+            send(&mut ws, json!({"id":request["id"],"error":error}));
             continue;
         }
         // Codex keeps no rollout of an archived thread, so archiving it again fails.
@@ -256,6 +287,7 @@ fn serve(stream: UnixStream, state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, di
                 send(&mut ws, json!({"id":request["id"],"error":error}));
                 continue;
             }
+            state.commands.retain(|t| *t != tid);
             state.archived.push(tid);
         }
         let result = match method {
@@ -271,6 +303,10 @@ fn serve(stream: UnixStream, state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, di
                 let id = format!("{tid}-turn-{}", turns.len());
                 let text = p["input"][0]["text"].as_str().unwrap();
                 let role = turns.is_empty();
+                if text.contains("RUNS_COMMAND") {
+                    state.commands.push(tid.into());
+                }
+                let turns = state.threads.get_mut(tid).unwrap();
                 let turn = json!({"id":id,"status":if role{"completed"}else{"inProgress"},"items":[{"type":"agentMessage","phase":"final_answer","text":format!("DONE: {text}")}]});
                 turns.push(turn.clone());
                 if state
@@ -385,6 +421,24 @@ fn serve(stream: UnixStream, state: Arc<Mutex<State>>, stop: Arc<AtomicBool>, di
                     pending.retain(|(_, thread, turn)| thread != tid || turn != id);
                 }
                 json!({})
+            }
+            // Answered before the command has ended, which only the list tells.
+            "thread/backgroundTerminals/clean" => {
+                if state.slow_to_end == 0 {
+                    state.commands.retain(|t| p["threadId"] != **t);
+                }
+                json!({})
+            }
+            "thread/backgroundTerminals/list" => {
+                let running = state.commands.iter().filter(|t| p["threadId"] == ***t);
+                let data: Vec<_> = running.map(|_| json!({"processId":"1"})).collect();
+                if state.slow_to_end > 0 {
+                    state.slow_to_end -= 1;
+                    if state.slow_to_end == 0 {
+                        state.commands.retain(|t| p["threadId"] != **t);
+                    }
+                }
+                json!({"data":data,"nextCursor":null})
             }
             "thread/name/set" | "thread/archive" | "thread/settings/update" => json!({}),
             _ => panic!("unexpected method: {method}"),
