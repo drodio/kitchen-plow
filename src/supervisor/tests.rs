@@ -2061,3 +2061,31 @@ fn a_stopped_cook_is_reported_once_and_its_queue_waits_until_it_takes_input() {
     assert!(s.state.agents["eng"].blocked.is_none());
     assert!(mailbox.join("t1.json").exists());
 }
+
+#[test]
+fn a_cooks_worktree_outlives_an_agent_that_may_still_use_it() {
+    let (_home, mut s) = active();
+    let folder = tempfile::tempdir().unwrap();
+    let own = folder.path().to_path_buf();
+    s.state.agents.get_mut("eng").unwrap().cwd = own.clone();
+    s.state.worktrees.push(own.clone());
+    // Close keeps the worktree of an agent it couldn't confirm stopped, which is still on record.
+    let swept = s.sweep_worktrees(None);
+    assert_eq!(swept[0]["reason"], "kept: eng works in it");
+    // Another cook that leaves has nothing to do with it.
+    assert!(
+        s.sweep_worktrees(Some((Path::new("/elsewhere"), true)))
+            .is_empty()
+    );
+    assert_eq!(s.state.worktrees, std::slice::from_ref(&own));
+    // One that left without stopping for certain keeps it for good.
+    s.state.agents.remove("eng");
+    let swept = s.sweep_worktrees(Some((&own, false)));
+    assert!(
+        swept[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("may still be running")
+    );
+    assert!(own.exists() && s.state.worktrees.is_empty());
+}

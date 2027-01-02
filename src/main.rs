@@ -91,6 +91,9 @@ enum Action {
         /// Working folder; defaults to the selected project.
         #[arg(long)]
         cwd: Option<PathBuf>,
+        /// Give the cook its own Git worktree beside the project, at the project's current commit and on no branch. When the cook leaves, the folder is removed, unless it has uncommitted, untracked or ignored files, or commits that are on no remote or other branch.
+        #[arg(long, conflicts_with = "cwd")]
+        worktree: bool,
         /// Model ID or shorthand: sol, luna, or astra for Codex, each the newest Codex lists in that tier when the cook starts or resumes; fable, sonnet, or opus for Claude Code.
         #[arg(long)]
         model: Option<String>,
@@ -432,6 +435,7 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             name,
             role,
             cwd,
+            worktree,
             model,
             effort,
         } => {
@@ -448,15 +452,25 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
                     );
                 }
             }
-            let cwd = match cwd {
+            let mut cwd = match cwd {
                 Some(path) => env::current_dir()?.join(path),
                 None => project::read(&home)?.cwd,
+            };
+            let worktree = if worktree {
+                // No folder is added for a kitchen that isn't open.
+                platform::request(&home, &Request::Wake)?;
+                let (top, inside) = project::add_cook_worktree(&cwd, &name)?;
+                cwd = inside;
+                Some(top)
+            } else {
+                None
             };
             Request::Hire {
                 backend,
                 name,
                 role,
                 cwd,
+                worktree,
                 model,
                 effort,
             }

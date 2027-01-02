@@ -490,7 +490,8 @@ fn hook_ignores_state_from_a_newer_kitchen() {
         (6, true),
         (7, true),
         (8, true),
-        (9, false),
+        (9, true),
+        (10, false),
         (0, false),
     ] {
         let home = k.home.path().join(format!("kitchens/v{version}"));
@@ -1358,7 +1359,7 @@ fn control_request_can_arrive_after_accept() {
     assert!(response.ends_with('\n'), "{response}");
     assert_eq!(
         serde_json::from_str::<Value>(&response).unwrap(),
-        json!({"ok":true,"backends":["claude","codex","agy"],"version":7})
+        json!({"ok":true,"backends":["claude","codex","agy"],"version":8})
     );
 }
 
@@ -1367,10 +1368,10 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     use std::{io::Read, os::unix::net::UnixStream};
     let k = Kitchen::new();
     k.open();
-    assert_eq!(k.call(&["status"])["version"], 7);
+    assert_eq!(k.call(&["status"])["version"], 8);
     let state_path = k.instance().join("state.json");
     let state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(state["version"], 8);
+    assert_eq!(state["version"], 9);
     let send = |line: &str| {
         let mut stream =
             UnixStream::connect(runtime::socket_path(&k.instance(), "control.sock").unwrap())
@@ -1389,7 +1390,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
         r#"UNSUPPORTED: this kitchen doesn't know the request op "frobnicate"."#
     );
     let before = k.call(&["status", "--full"]);
-    let refused = send(r#"{"op":"wake","version":8}"#)["error"]
+    let refused = send(r#"{"op":"wake","version":9}"#)["error"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1398,7 +1399,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     assert_eq!(
         refused,
         format!(
-            "UNSUPPORTED: this kitchen's supervisor (pid {pid}) runs an older build and reads up to format version 7, but the request uses version 8. Restart it with kill {pid}, then kitchen --kitchen-id {id} open --resume."
+            "UNSUPPORTED: this kitchen's supervisor (pid {pid}) runs an older build and reads up to format version 8, but the request uses version 9. Restart it with kill {pid}, then kitchen --kitchen-id {id} open --resume."
         )
     );
     // Run the two commands the refusal prints, from a folder that belongs to no kitchen.
@@ -1452,13 +1453,13 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     let saved = fs::read(&state_path).unwrap();
     close_keeping_record(&k);
     let mut state: Value = serde_json::from_slice(&saved).unwrap();
-    state["version"] = json!(9);
+    state["version"] = json!(10);
     fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
     let out = k.command().args(["open", "--detach"]).output().unwrap();
     assert!(!out.status.success());
     let log = fs::read_to_string(k.instance().join("supervisor.log")).unwrap();
     assert!(
-        log.contains("UNSUPPORTED: state file") && log.contains("uses kitchen format version 9"),
+        log.contains("UNSUPPORTED: state file") && log.contains("uses kitchen format version 10"),
         "{log}"
     );
 }
@@ -6112,7 +6113,7 @@ fn release_state_from_version_1_resumes_its_agents_as_auto() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 8);
+    assert_eq!(saved["version"], 9);
 }
 
 fn wait_for_exit(pid: i64) {
@@ -6267,7 +6268,7 @@ fn release_state_from_version_2_resumes_its_agents() {
     }
     let saved: Value =
         serde_json::from_slice(&fs::read(k.instance().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved["version"], 8);
+    assert_eq!(saved["version"], 9);
 }
 
 #[test]
@@ -7304,4 +7305,210 @@ fn schedule_commands_add_list_and_remove_through_the_cli() {
     );
     k.call(&["schedule", "rm", "standup"]);
     assert_eq!(k.call(&["schedule", "ls"]).as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_cook_hired_with_a_worktree_works_apart_and_leaves_only_unsaved_or_unshared_work() {
+    let k = Kitchen::new();
+    let base = fs::canonicalize(k.home.path()).unwrap();
+    let repo = base.join("repo");
+    let app = repo.join("app");
+    fs::create_dir_all(&app).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    fs::write(repo.join(".gitignore"), "out\n").unwrap();
+    fs::write(app.join("a.txt"), "a\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "seed"]);
+    // A repository the environment names, as in a Git hook, is never the one used.
+    let stray = base.join("stray");
+    fs::create_dir(&stray).unwrap();
+    git(&stray, &["init", "-q"]);
+    let run = |args: &[&str]| {
+        let mut command = k.command();
+        command.env("GIT_DIR", stray.join(".git"));
+        command.env("GIT_COMMON_DIR", stray.join(".git"));
+        command.current_dir(&app).args(args).output().unwrap()
+    };
+    let call = |args: &[&str]| {
+        let out = run(args);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {error}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let refused = |args: &[&str]| {
+        let out = run(args);
+        assert!(!out.status.success());
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let own = base.join("repo-eng");
+    let hire = || call(&["hire", "eng", "--worktree"]);
+
+    // A kitchen that isn't open, and a hire the kitchen refuses, leave no folder.
+    assert!(!run(&["hire", "eng", "--worktree"]).status.success());
+    call(&["open", "--detach"]);
+    refused(&["hire", "eng", "--worktree", "--role", "no-such-role"]);
+    assert!(!own.exists());
+
+    // The cook starts in the matching folder of its own checkout, on no branch.
+    hire();
+    let state = call(&["status", "--full"]);
+    assert_eq!(agent(&state, "eng")["cwd"], json!(own.join("app")));
+    assert_eq!(
+        git(&own, &["rev-parse", "HEAD"]),
+        git(&repo, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(git(&own, &["branch", "--show-current"]), "");
+    assert!(refused(&["hire", "two", "--worktree", "--cwd", "."]).contains("cannot be used with"));
+
+    // Untouched, it goes with the cook, and the name can be hired again.
+    let gone = json!([{"path":own,"removed":true}]);
+    assert_eq!(call(&["clock-out", "eng"])["cook_worktrees"], gone);
+    assert!(!own.exists());
+
+    // A folder of that name that isn't this repository's is no cook's old checkout.
+    fs::create_dir(&own).unwrap();
+    let other = refused(&["hire", "eng", "--worktree"]);
+    assert!(other.contains("isn't a worktree of this repo"), "{other}");
+    fs::remove_dir(&own).unwrap();
+
+    // Each kind of work that is nowhere else keeps the folder and says why.
+    let kept = |work: &dyn Fn(), why: &str, clean: &dyn Fn()| {
+        hire();
+        work();
+        let left = call(&["clock-out", "eng"])["cook_worktrees"][0].clone();
+        assert_eq!(left["removed"], false);
+        assert!(left["reason"].as_str().unwrap().contains(why), "{left}");
+        let again = refused(&["hire", "eng", "--worktree"]);
+        assert!(again.contains("already exists"), "{again}");
+        clean();
+        git(&repo, &["worktree", "remove", own.to_str().unwrap()]);
+    };
+    let edited = own.join("app/a.txt");
+    kept(&|| fs::write(&edited, "b\n").unwrap(), "app/a.txt", &|| {
+        fs::write(&edited, "a\n").unwrap()
+    });
+    for file in ["new.txt", "out"] {
+        kept(&|| fs::write(own.join(file), "x").unwrap(), file, &|| {
+            fs::remove_file(own.join(file)).unwrap()
+        });
+    }
+    let commit = || git(&own, &["commit", "-q", "--allow-empty", "-m", "work"]);
+    kept(&|| drop(commit()), "1 commit(s) on no branch", &|| {});
+    kept(
+        &|| {
+            git(&own, &["switch", "-q", "-c", "feat"]);
+            commit();
+        },
+        "1 commit(s) on branch feat only",
+        &|| {},
+    );
+
+    // Merged, the same branch holds nothing of its own; the branch stays.
+    git(&repo, &["merge", "-q", "--ff-only", "feat"]);
+    hire();
+    git(&own, &["switch", "-q", "feat"]);
+    assert_eq!(call(&["clock-out", "eng"])["cook_worktrees"], gone);
+    git(&repo, &["rev-parse", "--verify", "feat"]);
+
+    // A tag of the branch's name doesn't hide that its commits are on it alone.
+    git(&repo, &["tag", "both"]);
+    kept(
+        &|| {
+            git(&own, &["switch", "-q", "-c", "both"]);
+            commit();
+        },
+        "on branch both only",
+        &|| {},
+    );
+
+    // The folder stays while anyone works in it, and goes with the last of them, also when its
+    // first cook was replaced by one that works elsewhere.
+    hire();
+    let inside = own.to_str().unwrap();
+    call(&["hire", "helper", "--cwd", inside]);
+    let state = call(&["status", "--full"]);
+    kill_hosted_agents(&state, &["eng"]);
+    call(&["hire", "eng"]);
+    assert_eq!(call(&["clock-out", "eng"])["cook_worktrees"], json!([]));
+    assert!(own.exists());
+    assert_eq!(call(&["clock-out", "helper"])["cook_worktrees"], gone);
+
+    // Nor is it taken from under another kitchen's cook.
+    let other = |args: &[&str]| {
+        let out = k.command().current_dir(&repo).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    };
+    hire();
+    other(&["open", "--detach"]);
+    other(&["hire", "guest", "--cwd", inside]);
+    let left = call(&["clock-out", "eng"])["cook_worktrees"][0].clone();
+    let reason = left["reason"].as_str().unwrap();
+    assert!(reason.contains("guest of kitchen"), "{reason}");
+    other(&["close"]);
+
+    // Nor when what another kitchen does can't be read, and that stops nothing else.
+    call(&["hire", "eng", "--cwd", inside]);
+    other(&["open", "--detach"]);
+    let open = loop {
+        let out = k
+            .command()
+            .current_dir(&repo)
+            .args(["status", "--full"])
+            .output()
+            .unwrap();
+        let open: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if agent(&open, "sous")["ready"] == true {
+            break open;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let id = open["kitchen_id"].as_str().unwrap();
+    let state = base.join("kitchens").join(id).join("state.json");
+    let saved = fs::read(&state).unwrap();
+    fs::write(&state, r#"{"version":99}"#).unwrap();
+    let left = call(&["clock-out", "eng"])["cook_worktrees"][0].clone();
+    let reason = left["reason"].as_str().unwrap();
+    assert!(reason.contains("can't tell whether kitchen"), "{reason}");
+    fs::write(&state, saved).unwrap();
+    other(&["close"]);
+    call(&["hire", "eng", "--cwd", inside]);
+    assert_eq!(call(&["clock-out", "eng"])["cook_worktrees"], gone);
+
+    // Work that has since been shared no longer keeps it.
+    hire();
+    commit();
+    assert_eq!(
+        call(&["clock-out", "eng"])["cook_worktrees"][0]["removed"],
+        false
+    );
+    call(&["hire", "eng", "--cwd", inside]);
+    git(
+        &repo,
+        &["branch", "shared", &git(&own, &["rev-parse", "HEAD"])],
+    );
+    assert_eq!(call(&["clock-out", "eng"])["cook_worktrees"], gone);
+
+    // A kitchen in a folder that isn't committed can't be matched in a new checkout.
+    let new = repo.join("new");
+    fs::create_dir(&new).unwrap();
+    let uncommitted = k
+        .command()
+        .current_dir(&new)
+        .args(["open", "--detach"])
+        .output()
+        .unwrap();
+    assert!(uncommitted.status.success());
+    let hired = k
+        .command()
+        .current_dir(&new)
+        .args(["hire", "eng", "--worktree"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&hired.stderr).contains("isn't in the current commit"));
+    assert!(!own.exists());
+
+    hire();
+    let closed = call(&["close"]);
+    assert_eq!(closed["cook_worktrees"], gone);
+    assert!(!own.exists());
 }

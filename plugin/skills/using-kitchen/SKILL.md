@@ -68,9 +68,11 @@ Use `kitchen hire gem --backend agy` for a Google
 Antigravity (Gemini) cook. It needs `agy` installed and signed in; `agy models`
 lists the models `--model` takes.
 
-To give a cook its own checkout, add a worktree with
-`git worktree add ../eng-work -b eng-work`, then hire the cook there with
-`kitchen hire eng --role eng --cwd ../eng-work`. Claude Code asks once whether to
+To give a cook its own checkout, hire it with `kitchen hire eng --role eng --worktree`. It starts
+in a new Git worktree at the project's current commit and on no branch, so tell it to create
+its branch first. When the cook leaves, kitchen removes the folder, or keeps it and says why
+if it holds work that is nowhere else. For a checkout you made yourself, pass
+`--cwd ../eng-work` instead. Claude Code asks once whether to
 trust a folder it hasn’t opened before. When the startup alert shows that question,
 answer it with `kitchen press`, as below.
 

@@ -722,6 +722,50 @@ impl Supervisor {
             json!({"kitchen_id": kitchen, "sous": sous, "agents": agents, "tickets": tickets, "reports": reports}),
         )
     }
+    /// Removes worktree `path`, which kitchen added for a cook, or returns why it is kept: it holds
+    /// work, or an agent uses it. A check that fails only keeps it.
+    fn remove_cook_worktree(&self, path: &Path) -> Option<String> {
+        let mut agents = self.state.agents.values();
+        if let Some(a) = agents.find(|a| a.cwd.starts_with(path)) {
+            return Some(format!("kept: {} works in it", a.name));
+        }
+        crate::project::remove_cook_worktree(&self.home, path)
+            .unwrap_or_else(|e| Some(format!("kept: {e:#}")))
+    }
+    /// Removes the worktrees kitchen added for cooks that nobody needs any more, and says what
+    /// became of each. `left` is the folder of the agent that just left, and whether it is known to
+    /// have stopped. If not, kitchen can no longer tell when it ends, so a worktree there is left to
+    /// the user. Other agents' worktrees in use are then not mentioned. The caller saves.
+    fn sweep_worktrees(&mut self, left: Option<(&Path, bool)>) -> Vec<Value> {
+        let mut swept = Vec::new();
+        for path in std::mem::take(&mut self.state.worktrees) {
+            if !path.exists() {
+                continue;
+            }
+            let here = left.filter(|(cwd, _)| cwd.starts_with(&path));
+            let in_use = self.state.agents.values().any(|a| a.cwd.starts_with(&path));
+            if left.is_some() && here.is_none() && in_use {
+                self.state.worktrees.push(path);
+                continue;
+            }
+            let unsure = here.is_some_and(|(_, stopped)| !stopped);
+            let kept = if unsure {
+                let why = "kept: its agent may still be running; once it has stopped, run git worktree remove";
+                Some(why.into())
+            } else {
+                self.remove_cook_worktree(&path)
+            };
+            let mut row = json!({"path":path,"removed":kept.is_none()});
+            if let Some(reason) = kept {
+                row["reason"] = json!(reason);
+                if !unsure {
+                    self.state.worktrees.push(path);
+                }
+            }
+            swept.push(row);
+        }
+        swept
+    }
     pub fn command(&mut self, request: &Request) -> Result<Value> {
         match request {
             Request::Wake => Ok(json!({"ok":true,"backends":["claude","codex","agy"]})),
@@ -817,31 +861,56 @@ impl Supervisor {
                 name,
                 role,
                 cwd,
+                worktree,
                 model,
                 effort,
             } => {
-                if name == "sous" {
-                    bail!("sous is reserved");
+                let hired = (|| {
+                    if name == "sous" {
+                        bail!("sous is reserved");
+                    }
+                    if role == "sous" {
+                        bail!(
+                            "the sous role is the kitchen's own; choose a cook role (kitchen roles)"
+                        );
+                    }
+                    if !self.state.agents.contains_key("sous") {
+                        bail!("open the kitchen first");
+                    }
+                    self.add(
+                        name,
+                        role,
+                        cwd.clone(),
+                        None,
+                        Profile {
+                            backend: *backend,
+                            model: model.clone(),
+                            effort: effort.clone(),
+                            permissions: settings::for_kitchen(&self.home)?.permissions,
+                            overlay: Value::Null,
+                        },
+                    )
+                })();
+                let Some(path) = worktree else {
+                    return hired;
+                };
+                let hired = match hired {
+                    Ok(hired) => hired,
+                    Err(error) => {
+                        return Err(match self.remove_cook_worktree(path) {
+                            Some(kept) => error.context(format!(
+                                "The cook was not hired; its new folder {} was {kept}",
+                                path.display()
+                            )),
+                            None => error,
+                        });
+                    }
+                };
+                if !self.state.worktrees.contains(path) {
+                    self.state.worktrees.push(path.clone());
+                    self.save()?;
                 }
-                if role == "sous" {
-                    bail!("the sous role is the kitchen's own; choose a cook role (kitchen roles)");
-                }
-                if !self.state.agents.contains_key("sous") {
-                    bail!("open the kitchen first");
-                }
-                self.add(
-                    name,
-                    role,
-                    cwd.clone(),
-                    None,
-                    Profile {
-                        backend: *backend,
-                        model: model.clone(),
-                        effort: effort.clone(),
-                        permissions: settings::for_kitchen(&self.home)?.permissions,
-                        overlay: Value::Null,
-                    },
-                )
+                Ok(hired)
             }
             Request::Ticket {
                 name,
@@ -1143,13 +1212,25 @@ impl Supervisor {
                     .with_context(|| self.unknown_agent(name))?;
                 let warnings = self.codex.retire(a);
                 self.drain_events()?;
-                self.state.agents[name].handle.stop(&mut *self.host)?;
+                let a = &self.state.agents[name];
+                let cwd = a.cwd.clone();
+                let process = a.handle.process(&*self.host).map(|p| (name.clone(), p));
+                a.handle.stop(&mut *self.host)?;
                 self.interrupt(name, "cook clocked out");
                 if let Some(a) = self.state.agents.remove(name) {
                     claude::retire(&self.home, &a);
                 }
                 self.save()?;
-                Ok(json!({"clocked_out":name,"warnings":warnings}))
+                let mut response = json!({"clocked_out":name,"warnings":warnings});
+                if !self.state.worktrees.is_empty() {
+                    let process: Vec<_> = process.into_iter().collect();
+                    let stopped =
+                        warnings.is_empty() && crate::session::wait_for_exit(&process).is_empty();
+                    let swept = self.sweep_worktrees(Some((&cwd, stopped)));
+                    response["cook_worktrees"] = json!(swept);
+                    self.save()?;
+                }
+                Ok(response)
             }
             Request::Close | Request::Suspend => {
                 let suspend = *request == Request::Suspend;
@@ -1237,6 +1318,12 @@ impl Supervisor {
                 // This supervisor has held the lifecycle lock since it started, so no open can
                 // take the kitchen between its shutdown and its deletion.
                 let mut response = json!({"closed":true,"stopped":stopped});
+                // An agent that may still run is still on record, which keeps its worktree.
+                let swept = self.sweep_worktrees(None);
+                if !swept.is_empty() {
+                    response["cook_worktrees"] = json!(swept);
+                    self.save()?;
+                }
                 if let Some(worktree) = crate::project::remove_worktree(&self.home, stopped)? {
                     response["worktree"] = worktree;
                 }

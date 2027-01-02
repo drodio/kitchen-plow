@@ -126,42 +126,18 @@ pub fn open_worktree(root: &Path, cwd: &Path, name: &str) -> Result<(PathBuf, bo
     let source = git(cwd, &["rev-parse", "--show-toplevel"])
         .map(PathBuf::from)
         .context("kitchen open NAME needs a git work tree; run it inside one")?;
-    let common = |dir: &Path| {
-        git(
-            dir,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )
-    };
     let target =
         worktree_folder(&source, name).context("cannot find this work tree's repository")?;
     let created = if target.exists() {
-        let target = fs::canonicalize(&target)?;
-        if git(&target, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
-            != Some(target.clone())
-            || common(&target) != common(&source)
-        {
-            bail!(
-                "{} exists but isn't a worktree of this repo; pick another name",
-                target.display()
-            );
-        }
+        check_worktree_of(&source, &target)?;
         false
     } else {
         let branch = format!("refs/heads/{name}");
         let exists = git(&source, &["rev-parse", "--verify", "--quiet", &branch]).is_some();
-        let mut add = Command::new("git");
-        add.arg("-C").arg(&source).args(["worktree", "add"]);
         if exists {
-            add.arg(&target).arg(name);
+            add_worktree(&source, &[target.as_os_str(), name.as_ref()])?;
         } else {
-            add.args(["-b", name]).arg(&target);
-        }
-        let out = add.stdin(Stdio::null()).output()?;
-        if !out.status.success() {
-            bail!(
-                "git worktree add failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+            add_worktree(&source, &["-b".as_ref(), name.as_ref(), target.as_os_str()])?;
         }
         true
     };
@@ -178,6 +154,74 @@ pub fn open_worktree(root: &Path, cwd: &Path, name: &str) -> Result<(PathBuf, bo
     }
     let home = kitchens.join(key(&target));
     Ok((add(&home, target, source, created)?, true))
+}
+
+/// Refuses `target`, a folder that exists, unless it is a worktree of `source`'s repository.
+fn check_worktree_of(source: &Path, target: &Path) -> Result<()> {
+    let target = fs::canonicalize(target)?;
+    if git(&target, &["rev-parse", "--show-toplevel"]).map(PathBuf::from) != Some(target.clone())
+        || common_dir(&target) != common_dir(source)
+    {
+        bail!(
+            "{} exists but isn't a worktree of this repo; pick another name",
+            target.display()
+        );
+    }
+    Ok(())
+}
+
+fn add_worktree(source: &Path, args: &[&std::ffi::OsStr]) -> Result<()> {
+    let mut add = git_command();
+    add.arg("-C").arg(source).args(["worktree", "add"]);
+    let out = add.args(args).stdin(Stdio::null()).output()?;
+    if !out.status.success() {
+        bail!(
+            "git worktree add failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+/// Adds cook `name`'s own worktree of `folder`'s repository, where `kitchen open NAME` would put
+/// one. Returns it and the folder inside it that matches `folder`. It is on no branch, so the cook
+/// starts at the current commit whatever branches earlier cooks left behind.
+pub fn add_cook_worktree(folder: &Path, name: &str) -> Result<(PathBuf, PathBuf)> {
+    if name.contains('/') {
+        bail!("invalid agent name; use letters, digits, underscore or hyphen");
+    }
+    let folder = fs::canonicalize(folder)?;
+    let source = git(&folder, &["rev-parse", "--show-toplevel"])
+        .map(PathBuf::from)
+        .context("--worktree needs a git work tree, and this kitchen's folder isn't in one")?;
+    if git(&source, &["rev-parse", "--show-superproject-working-tree"]).is_some() {
+        bail!("--worktree doesn't work in a Git submodule; add a worktree yourself and pass --cwd");
+    }
+    let inside = folder.strip_prefix(&source)?;
+    let target =
+        worktree_folder(&source, name).context("cannot find this work tree's repository")?;
+    if target.exists() {
+        check_worktree_of(&source, &target)?;
+        bail!(
+            "{} already exists. To use it, hire {name} with --cwd {}; for a new one, pick another name or remove it with git worktree remove.",
+            target.display(),
+            target.join(inside).display()
+        );
+    }
+    if git(&source, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_none() {
+        bail!("--worktree needs a commit to start from, and this repository has none yet");
+    }
+    let committed = format!("HEAD:{}", inside.to_string_lossy());
+    if git(&source, &["rev-parse", "--verify", "--quiet", &committed]).is_none() {
+        bail!(
+            "{} isn't in the current commit, so a new worktree wouldn't have it; commit it first",
+            inside.display()
+        );
+    }
+    add_worktree(&source, &["--detach".as_ref(), target.as_os_str()])?;
+    let target = fs::canonicalize(target)?;
+    let cwd = target.join(inside);
+    Ok((target, cwd))
 }
 
 /// The folder `kitchen open NAME` run in `dir` uses: NAME beside the checkout when the shared repo
@@ -350,10 +394,7 @@ pub fn worktrees(cwd: &Path) -> Vec<PathBuf> {
     let Some(common) = common_dir(cwd) else {
         return Vec::new();
     };
-    let Ok(out) = Command::new("git")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
+    let Ok(out) = git_command()
         .arg("--git-dir")
         .arg(&common)
         .args(["worktree", "list", "--porcelain", "-z"])
@@ -443,13 +484,19 @@ fn saved_home(kitchens: &Path, cwd: &Path) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// Runs git in `cwd` ignoring any repository named by the environment, so the answer is about
-/// `cwd` itself.
+/// A git command that ignores any repository named by the environment, so it is about the folder
+/// it is given.
+fn git_command() -> Command {
+    let mut git = Command::new("git");
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"] {
+        git.env_remove(name);
+    }
+    git
+}
+
+/// Runs git in `cwd`, whatever repository the environment names.
 fn git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
+    let out = git_command()
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -567,7 +614,62 @@ pub fn remove_worktree(home: &Path, stopped: bool) -> Result<Option<serde_json::
             "kept: an agent is still running; stop it, then run git worktree remove".into(),
         );
     }
-    // Another kitchen saved in a folder inside this worktree would lose its folder.
+    let on_nothing = |cwd: &Path| {
+        let on = [
+            "for-each-ref",
+            "--contains",
+            "HEAD",
+            "refs/heads",
+            "refs/tags",
+        ];
+        let lost = git(cwd, &["symbolic-ref", "-q", "HEAD"]).is_none() && git(cwd, &on).is_none();
+        Ok(lost.then(|| "kept: its detached HEAD is on no branch or tag; create a branch for it, then run git worktree remove".into()))
+    };
+    if let Some(reason) = discard(home, &cwd, on_nothing)? {
+        return kept(reason);
+    }
+    project.created_worktree = false;
+    save(home, &project)?;
+    Ok(Some(serde_json::json!({"path":cwd,"removed":true})))
+}
+
+/// Removes the worktree `add_cook_worktree` made for a cook that has left. Returns why it was kept,
+/// if it was: it holds work that is nowhere else, or commits only its own branch has.
+pub fn remove_cook_worktree(home: &Path, cwd: &Path) -> Result<Option<String>> {
+    discard(home, cwd, |cwd| {
+        // The full ref: a tag of the same name would change the short one.
+        let head = git(cwd, &["symbolic-ref", "-q", "HEAD"]);
+        let branch = head.as_deref().and_then(|r| r.strip_prefix("refs/heads/"));
+        let mut list = git_command();
+        list.arg("-C")
+            .arg(cwd)
+            .args(["rev-list", "--count", "HEAD", "--not", "--remotes"]);
+        if let Some(branch) = branch {
+            list.arg(format!("--exclude={branch}"));
+        }
+        let out = list.arg("--branches").stdin(Stdio::null()).output()?;
+        let count = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !out.status.success() {
+            bail!(
+                "git rev-list failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok((count != "0").then(|| {
+            let on = branch.map_or("no branch".into(), |b| format!("branch {b} only"));
+            format!("kept: it has {count} commit(s) on {on}, not pushed or merged; share them, then run git worktree remove")
+        }))
+    })
+}
+
+/// Removes worktree `cwd` of kitchen `home`, or returns why it is kept. `unshared` says whether its
+/// commits are reason enough. Never touches a branch.
+fn discard(
+    home: &Path,
+    cwd: &Path,
+    unshared: impl Fn(&Path) -> Result<Option<String>>,
+) -> Result<Option<String>> {
+    // Another kitchen saved in a folder inside this worktree, or with a cook there, would lose it.
     let canonical_home = fs::canonicalize(home)?;
     for entry in fs::read_dir(home.parent().context("invalid kitchen home")?)? {
         let other = entry?.path();
@@ -577,18 +679,38 @@ pub fn remove_worktree(home: &Path, stopped: bool) -> Result<Option<serde_json::
             continue;
         }
         let nested = read(&other)?;
-        if nested.cwd.starts_with(&cwd) {
-            return kept(format!(
+        if nested.cwd.starts_with(cwd) {
+            return Ok(Some(format!(
                 "kept: kitchen {} is saved in {} inside it; run git worktree remove when that kitchen is no longer needed",
                 nested.name,
                 nested.cwd.display()
-            ));
+            )));
+        }
+        let agents = match crate::supervisor::load(&other) {
+            Ok(state) => state.agents,
+            Err(error) => {
+                return Ok(Some(format!(
+                    "kept: can't tell whether kitchen {} works in it: {error:#}",
+                    nested.name
+                )));
+            }
+        };
+        if let Some(a) = agents.values().find(|a| a.cwd.starts_with(cwd)) {
+            return Ok(Some(format!(
+                "kept: {} of kitchen {} works in it",
+                a.name, nested.name
+            )));
         }
     }
-    let status = Command::new("git")
+    let status = git_command()
         .arg("-C")
-        .arg(&cwd)
-        .args(["status", "--porcelain", "--ignored"])
+        .arg(cwd)
+        .args([
+            "status",
+            "--porcelain",
+            "--ignored",
+            "--untracked-files=normal",
+        ])
         .stdin(Stdio::null())
         .output()?;
     let listing = String::from_utf8_lossy(&status.stdout);
@@ -602,47 +724,33 @@ pub fn remove_worktree(home: &Path, stopped: bool) -> Result<Option<serde_json::
         } else {
             String::new()
         };
-        return kept(format!(
+        return Ok(Some(format!(
             "kept: it has uncommitted, untracked or ignored files ({}{more}); commit or delete them, then run git worktree remove",
             paths[..paths.len().min(3)].join(", ")
-        ));
+        )));
     }
-    if git(&cwd, &["symbolic-ref", "-q", "HEAD"]).is_none()
-        && git(
-            &cwd,
-            &[
-                "for-each-ref",
-                "--contains",
-                "HEAD",
-                "refs/heads",
-                "refs/tags",
-            ],
-        )
-        .is_none()
-    {
-        return kept("kept: its detached HEAD is on no branch or tag; create a branch for it, then run git worktree remove".into());
+    if let Some(reason) = unshared(cwd)? {
+        return Ok(Some(reason));
     }
     let common = git(
-        &cwd,
+        cwd,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )
     .context("cannot find the worktree's repository")?;
-    let out = Command::new("git")
+    let out = git_command()
         .arg("--git-dir")
         .arg(common)
         .args(["worktree", "remove"])
-        .arg(&cwd)
+        .arg(cwd)
         .stdin(Stdio::null())
         .output()?;
     if !out.status.success() {
-        return kept(format!(
+        return Ok(Some(format!(
             "kept: git worktree remove failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        )));
     }
-    project.created_worktree = false;
-    save(home, &project)?;
-    Ok(Some(serde_json::json!({"path":cwd,"removed":true})))
+    Ok(None)
 }
 
 /// Refuses a kitchen record that close must not act on. The kitchens folder must be a real

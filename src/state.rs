@@ -132,6 +132,9 @@ pub struct State {
     pub reports: Vec<Report>,
     #[serde(default)]
     pub schedules: Vec<crate::schedule::Schedule>,
+    /// Git worktrees kitchen added for cooks, each until it is removed.
+    #[serde(default)]
+    pub worktrees: Vec<PathBuf>,
 }
 impl State {
     /// A new ticket's id, unlike any ticket's before it: lookups by id take the first match.

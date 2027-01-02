@@ -62,6 +62,7 @@ You rarely need these. Each prints indented JSON (`--pretty` is still accepted a
 | --- | --- |
 | `kitchen status` | Shows every cook, what it's doing and its unread reports. |
 | `kitchen hire eng` | Adds a cook named eng. `kitchen roles` lists the roles it can take. |
+| `kitchen hire eng --worktree` | Adds a cook in its own Git worktree beside the project, on no branch. `kitchen clock-out` or `kitchen close` removes the folder, or keeps it and says why if it holds files Git isn't tracking or hasn't committed, or commits that are on no remote or other branch. |
 | `kitchen hire reviewer --backend codex` | Adds a Codex cook. |
 | `kitchen hire gem --backend agy` | Adds an `agy` (Google Antigravity) cook. Needs `agy` installed and signed in; pass `--model` to pick from `agy models`. |
 | `kitchen ticket eng "Write hello.txt"` | Gives eng a task; it waits until eng is free. |
