@@ -797,6 +797,18 @@ fn background_work_does_not_hold_the_queue() {
     assert!(s.state.agents["eng"].active.is_none());
 }
 #[test]
+fn a_report_names_background_work_without_its_commands() {
+    let (_home, mut s) = active();
+    s.hook(&json!({"execution":"main-session","payload":{"session_id":"main-session","hook_event_name":"Stop","prompt_id":"p1","background_tasks":[{"id":"bg","type":"shell","status":"running","description":"Run the tests","command":"bash long-script.sh"}],"last_assistant_message":"tests started"}}), "test-event");
+    let text = &s.state.reports[0].text;
+    let list = text.split("Background work remains: ").nth(1).unwrap();
+    let list = list.split(". The turn has finished").next().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(list).unwrap(),
+        json!([{"id":"bg","type":"shell","status":"running","description":"Run the tests"}])
+    );
+}
+#[test]
 fn unrelated_prompt_before_ticket_marker_does_not_bind_or_cancel() {
     let (_home, mut s) = active();
     s.state.agents.get_mut("eng").unwrap().prompt = None;
