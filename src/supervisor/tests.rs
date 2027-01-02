@@ -247,6 +247,7 @@ fn dead_claude_before_checkin_keeps_its_queue() {
 #[test]
 fn dead_resumed_claude_preserves_queue_before_checkin() {
     let (_home, mut s) = active();
+    fs::remove_file(s.home.join("agents/main-session/mailbox/ready")).unwrap();
     let a = s.state.agents.get_mut("eng").unwrap();
     a.handle = Handle::Hosted("missing".into());
     a.ready = false;
@@ -2060,4 +2061,89 @@ fn a_stopped_cook_is_reported_once_and_its_queue_waits_until_it_takes_input() {
     s.tick().unwrap();
     assert!(s.state.agents["eng"].blocked.is_none());
     assert!(mailbox.join("t1.json").exists());
+}
+
+#[test]
+fn a_crashed_agy_cook_reports_only_its_running_ticket() {
+    let now = crate::pause::now();
+    // Restored long ago counts as never; only one that had just been restored is left stopped.
+    for (restored, left) in [
+        (None, false),
+        (Some(now - SETTLED), false),
+        (Some(now), true),
+    ] {
+        let (_home, mut s) = active();
+        let a = s.state.agents.get_mut("eng").unwrap();
+        (a.backend, a.handle) = (Backend::Agy, Handle::Hosted("gone".into()));
+        (a.session, a.up, a.restored) = (Some("saved".into()), true, restored);
+        let mut queued = s.state.tickets[0].clone();
+        (queued.id, queued.status) = ("t2".into(), "queued".into());
+        s.state.tickets.push(queued);
+        s.host = Box::new(CountingHost(Default::default(), false, None));
+        s.tick().unwrap();
+        let statuses: Vec<_> = s.state.tickets.iter().map(|t| &t.status[..]).collect();
+        assert_eq!(statuses, ["interrupted", "queued"]);
+        assert_eq!(s.state.agents["eng"].crashed.is_none(), left);
+        // That is reported once, beside the ticket.
+        assert_eq!(s.state.reports.len(), 1 + usize::from(left));
+        let again = |r: &crate::state::Report| r.text.contains("stopped again");
+        assert_eq!(s.state.reports.iter().any(again), left);
+    }
+}
+
+#[test]
+fn an_agy_cook_found_dead_says_its_queue_waits() {
+    let (_home, mut s) = active();
+    let a = s.state.agents.get_mut("eng").unwrap();
+    (a.backend, a.handle) = (Backend::Agy, Handle::Hosted("gone".into()));
+    (a.session, a.active, a.busy) = (Some("saved".into()), None, false);
+    s.state.tickets[0].status = "queued".into();
+    s.host = Box::new(CountingHost(Default::default(), false, None));
+    s.tick().unwrap();
+    assert_eq!(s.state.tickets[0].status, "queued");
+    assert_eq!(s.state.reports.len(), 1);
+    assert!(
+        s.state.reports[0]
+            .text
+            .contains("wait, undelivered, until kitchen open --resume")
+    );
+    // Later checks find nothing new to say.
+    s.last_liveness = None;
+    s.tick().unwrap();
+    assert_eq!(s.state.reports.len(), 1);
+}
+
+#[test]
+fn a_ticket_for_a_dead_agy_cook_not_noticed_yet_stays_queued() {
+    let (_home, mut s) = active();
+    let a = s.state.agents.get_mut("eng").unwrap();
+    (a.backend, a.handle) = (Backend::Agy, Handle::Hosted("gone".into()));
+    (a.session, a.up) = (Some("saved".into()), true);
+    (a.busy, a.active, a.prompt, a.ticket_prompt) = (false, None, None, None);
+    s.state.tickets[0].status = "queued".into();
+    s.host = Box::new(CountingHost(Default::default(), false, None));
+    s.last_liveness = Some(std::time::Instant::now());
+    s.tick().unwrap();
+    assert!(s.state.agents["eng"].crashed.is_none());
+    assert_eq!(s.state.tickets[0].status, "queued");
+}
+
+#[test]
+fn a_cook_restored_after_an_earlier_crash_does_not_let_a_whole_team_start_at_once() {
+    let (_home, mut s) = active();
+    let now = crate::pause::now();
+    let eng = s.state.agents["eng"].clone();
+    for name in ["a", "b"] {
+        let mut a = eng.clone();
+        (a.name, a.crashed, a.ready) = (name.into(), Some(now - 60), false);
+        s.state.agents.insert(name.into(), a);
+    }
+    let a = s.state.agents.get_mut("eng").unwrap();
+    (a.ready, a.startup_deadline, a.restored) = (true, None, Some(now - 120));
+    let waiting = |s: &Supervisor| {
+        let agents = s.state.agents.values();
+        agents.filter(|a| a.crashed.is_some()).count()
+    };
+    s.restore_crashed().unwrap();
+    assert_eq!(waiting(&s), 1);
 }

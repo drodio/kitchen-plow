@@ -373,7 +373,7 @@ fn plain_process_roundtrip_queue_replay_and_nested_hooks() {
             .iter()
             .all(|r| r["id"] != report)
     );
-    // Stop just the sous, let a cook finish, then open a fresh sous without wiping cooks.
+    // Stop just the sous, let a cook finish, then open the sous again without wiping cooks.
     let sous = agent(&state, "sous");
     let pid = sous["handle"]["Hosted"]
         .as_str()
@@ -387,7 +387,7 @@ fn plain_process_roundtrip_queue_replay_and_nested_hooks() {
         .as_str()
         .unwrap()
         .to_owned();
-    // Reopening preserves the cook and delivers outstanding reports to the new sous.
+    // Reopening preserves the cook and delivers outstanding reports to the sous.
     k.call(&["open", "--detach"]);
     let state = k.wait(|s| {
         s["tickets"]
@@ -397,14 +397,14 @@ fn plain_process_roundtrip_queue_replay_and_nested_hooks() {
             .any(|t| t["id"] == id && t["status"] == "completed")
     });
     assert_eq!(agent(&state, "worker")["execution"], exec);
-    let new_exec = agent(&state, "sous")["execution"].clone();
+    let conversation = agent(&state, "sous")["session"].clone();
     k.wait(|s| {
         s["reports"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|r| r["acknowledged"] == false)
-            .all(|r| r["sent_to"] == new_exec)
+            .all(|r| r["sent_to"] == conversation)
     });
     let out = k.command().args(["peek", "worker"]).output().unwrap();
     assert!(!out.status.success());
@@ -647,7 +647,7 @@ fn report_while_sous_is_down_replays_on_reopen() {
     assert_eq!(agent(&state, "worker")["execution"], worker);
     assert_eq!(
         state["reports"][0]["sent_to"],
-        agent(&state, "sous")["execution"]
+        agent(&state, "sous")["session"]
     );
 }
 
@@ -7304,4 +7304,273 @@ fn schedule_commands_add_list_and_remove_through_the_cli() {
     );
     k.call(&["schedule", "rm", "standup"]);
     assert_eq!(k.call(&["schedule", "ls"]).as_array().unwrap().len(), 1);
+}
+
+/// Polls a full status until `check` holds, for longer than `Kitchen::wait`: a crash is noticed
+/// within seconds, and restored after a pause.
+fn wait_restored(k: &Kitchen, mut check: impl FnMut(&Value) -> bool) -> Value {
+    let start = Instant::now();
+    loop {
+        let v = k.call(&["status", "--full"]);
+        if check(&v) {
+            return v;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "timed out: {v}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_crashed_team_comes_back_one_agent_first_and_resends_nothing() {
+    let k = Kitchen::new();
+    let _codex = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    let settings = k.cwd.join(".kitchen/config.toml");
+    fs::create_dir(k.cwd.join(".kitchen")).unwrap();
+    fs::write(&settings, "permissions = \"yolo\"\n").unwrap();
+    k.open();
+    let cooks = ["a", "b", "c", "d", "x"];
+    for name in &cooks[..4] {
+        k.call(&["hire", name]);
+    }
+    k.call(&["hire", "x", "--backend", "codex"]);
+    k.wait(|s| agent(s, "x")["ready"] == true);
+    let codex = k.call(&["ticket", "x", "sleep=5 goes on without its window"])["ticket"].clone();
+    let cut_off = k.call(&["ticket", "a", "sleep=60 cut off"])["ticket"].clone();
+    let queued = k.call(&["ticket", "a", "still waiting"])["ticket"].clone();
+    let status = |s: &Value, id: &Value| {
+        let mut tickets = s["tickets"].as_array().unwrap().iter();
+        tickets.find(|t| t["id"] == *id).unwrap()["status"].clone()
+    };
+    let before = k.wait(|s| {
+        [&cut_off, &codex]
+            .iter()
+            .all(|id| status(s, id) == "delivered")
+    });
+
+    // While the first one back hasn't checked in, no other starts.
+    let hold = k.home.path().join("first-run");
+    fs::write(&hold, "").unwrap();
+    fs::write(&settings, "permissions = \"auto\"\n").unwrap();
+    // One loses its terminal and says goodbye first; the others just die.
+    let d = agent(&before, "d")["handle"]["Hosted"].as_str().unwrap();
+    unsafe { libc::kill(d.parse().unwrap(), libc::SIGHUP) };
+    kill_hosted_agents(&before, &["sous", "a", "b", "c", "x"]);
+    let moved =
+        |s: &Value, name: &str| agent(s, name)["execution"] != agent(&before, name)["execution"];
+    wait_restored(&k, |s| moved(s, "sous"));
+    thread::sleep(Duration::from_secs(2));
+    let held = k.call(&["status", "--full"]);
+    assert!(!cooks.iter().any(|name| moved(&held, name)), "{held}");
+    // A cook that is on its way back takes tickets.
+    let late = k.call(&["ticket", "b", "sent meanwhile"])["ticket"].clone();
+
+    fs::remove_file(&hold).unwrap();
+    let after = wait_restored(&k, |s| {
+        let starting = cooks
+            .iter()
+            .filter(|name| moved(s, name) && agent(s, name)["ready"] == false);
+        assert!(starting.count() <= 3, "{s}");
+        status(s, &queued) == "completed"
+            && status(s, &late) == "completed"
+            && status(s, &codex) == "completed"
+            && cooks
+                .iter()
+                .all(|name| moved(s, name) && agent(s, name)["ready"] == true)
+    });
+    for name in ["sous", "a", "b", "c", "d", "x"] {
+        assert_eq!(
+            agent(&after, name)["session"],
+            agent(&before, name)["session"]
+        );
+        let permissions = |s: &Value| agent(s, name)["permissions"].clone();
+        assert_eq!(
+            (permissions(&before), permissions(&after)),
+            (json!("yolo"), json!("auto"))
+        );
+    }
+    assert_eq!(status(&after, &cut_off), "interrupted");
+    let reports = after["reports"].as_array().unwrap().iter();
+    assert_eq!(reports.filter(|r| r["ticket"] == cut_off).count(), 1);
+    let execution = agent(&after, "a")["execution"].as_str().unwrap();
+    let received = k
+        .instance()
+        .join("agents")
+        .join(execution)
+        .join("received.jsonl");
+    assert!(!fs::read_to_string(received).unwrap().contains("cut off"));
+}
+
+#[test]
+fn an_agent_that_dies_again_after_its_restore_stays_stopped() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "eng"]);
+    let before = k.wait(|s| agent(s, "eng")["ready"] == true);
+    fs::write(k.instance().join("exit-resume"), "").unwrap();
+    kill_hosted_agents(&before, &["eng"]);
+    let again = |s: &Value| {
+        let reports = s["reports"].as_array().unwrap().iter();
+        reports
+            .filter(|r| r["cook"] == "eng" && r["text"].as_str().unwrap().contains("stopped again"))
+            .count()
+    };
+    let left = wait_restored(&k, |s| again(s) == 1);
+    let tried = agent(&left, "eng")["execution"].clone();
+    assert_ne!(tried, agent(&before, "eng")["execution"]);
+    thread::sleep(Duration::from_secs(10));
+    let later = k.call(&["status", "--full"]);
+    assert_eq!(
+        (again(&later), &agent(&later, "eng")["execution"]),
+        (1, &tried)
+    );
+
+    fs::remove_file(k.instance().join("exit-resume")).unwrap();
+    k.call(&["open", "--resume", "--detach"]);
+    let back = k.wait(|s| agent(s, "eng")["ready"] == true);
+    assert_eq!(
+        agent(&back, "eng")["session"],
+        agent(&before, "eng")["session"]
+    );
+}
+
+#[test]
+fn agents_stopped_on_purpose_or_found_dead_wait_for_a_resume() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "eng"]);
+    let before = k.wait(|s| agent(s, "eng")["ready"] == true);
+    let stays_down = |old: &Value| {
+        thread::sleep(Duration::from_secs(10));
+        let now = k.call(&["status", "--full"]);
+        let eng = agent(&now, "eng");
+        assert_eq!(eng["execution"], agent(old, "eng")["execution"]);
+        assert_eq!(eng["ready"], false);
+    };
+    // Suspended while it waits to be restored.
+    kill_hosted_agents(&before, &["eng"]);
+    wait_restored(&k, |s| agent(s, "eng")["crashed"].is_number());
+    k.call(&["suspend"]);
+    k.wait_for_supervisor_exit();
+    k.open();
+    stays_down(&before);
+
+    // Dead before this supervisor started, as after a reboot.
+    k.call(&["open", "--resume", "--detach"]);
+    let back = k.wait(|s| agent(s, "eng")["ready"] == true);
+    kill_supervisor(&k);
+    kill_hosted_agents(&back, &["eng"]);
+    let _ = k.command().args(["open", "--detach"]).output().unwrap();
+    stays_down(&back);
+
+    // Nor does a restore that the last supervisor still had to do happen now, and it says so.
+    k.call(&["open", "--resume", "--detach"]);
+    let back = k.wait(|s| agent(s, "eng")["ready"] == true);
+    kill_hosted_agents(&back, &["eng"]);
+    wait_restored(&k, |s| agent(s, "eng")["crashed"].is_number());
+    kill_supervisor(&k);
+    let _ = k.command().args(["open", "--detach"]).output().unwrap();
+    stays_down(&back);
+    let state = k.call(&["status", "--full"]).to_string();
+    assert!(state.contains("Could not restore eng: kitchen's supervisor stopped first"));
+    assert!(!state.contains("stopped again"), "{state}");
+}
+
+#[test]
+fn a_crashed_codex_cook_whose_thread_cannot_resume_is_left_as_it_is() {
+    let k = Kitchen::new();
+    let mock = codex_mock::Server::start(&k.home.path().join("codex.sock"));
+    k.open();
+    k.call(&["hire", "x", "--backend", "codex"]);
+    let before = k.wait(|s| agent(s, "x")["ready"] == true);
+    mock.reject(&["thread/resume"]);
+    let asked = mock.requests().len();
+    kill_hosted_agents(&before, &["x"]);
+    let sent = k.call(&["ticket", "x", "waits"])["ticket"].clone();
+    let after = wait_restored(&k, |s| s.to_string().contains("Could not restore x"));
+    assert!(after.to_string().contains("1 queued ticket(s) wait"));
+    let (old, new) = (agent(&before, "x"), agent(&after, "x"));
+    assert_eq!(
+        (&old["session"], &old["execution"]),
+        (&new["session"], &new["execution"])
+    );
+    let mut tickets = after["tickets"].as_array().unwrap().iter();
+    assert_eq!(
+        tickets.find(|t| t["id"] == sent).unwrap()["status"],
+        "queued"
+    );
+    let replaced = |r: &Value| {
+        ["thread/start", "thread/archive"]
+            .map(Value::from)
+            .contains(&r["method"])
+    };
+    assert!(!mock.requests()[asked..].iter().any(replaced));
+}
+
+#[test]
+fn a_crash_not_noticed_yet_loses_no_conversation_or_ticket() {
+    let k = Kitchen::new();
+    let settings = k.cwd.join(".kitchen/config.toml");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(&settings, "permissions = \"yolo\"\n").unwrap();
+    k.open();
+    k.call(&["hire", "eng"]);
+    let before = k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "eng")["ready"] == true);
+    // One whose conversation was never saved starts a new one, and its queue still waits for it.
+    let transcript = agent(&before, "eng")["transcript"].as_str().unwrap();
+    fs::remove_file(transcript).unwrap();
+    kill_hosted_agents(&before, &["sous", "eng"]);
+    let sent = k.call(&["ticket", "eng", "sent at once"])["ticket"].clone();
+    fs::write(&settings, "permissions = \"auto\"\n").unwrap();
+    k.call(&["open", "--detach"]);
+    let after = k.wait(|s| agent(s, "sous")["ready"] == true);
+    assert_eq!(
+        agent(&after, "sous")["session"],
+        agent(&before, "sous")["session"]
+    );
+    assert_eq!(agent(&after, "sous")["permissions"], "auto");
+    let after = wait_restored(&k, |s| {
+        let sent = s["tickets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == sent)
+            .unwrap();
+        assert_ne!(sent["status"], "interrupted");
+        sent["status"] == "completed"
+    });
+    assert_ne!(
+        agent(&after, "eng")["session"],
+        agent(&before, "eng")["session"]
+    );
+}
+
+#[test]
+fn opening_after_a_crash_still_restores_the_sous_first_and_keeps_its_queue() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "eng"]);
+    let before = k.wait(|s| agent(s, "sous")["ready"] == true && agent(s, "eng")["ready"] == true);
+    fs::remove_file(agent(&before, "sous")["transcript"].as_str().unwrap()).unwrap();
+    let hold = k.home.path().join("first-run");
+    fs::write(&hold, "").unwrap();
+    kill_hosted_agents(&before, &["sous", "eng"]);
+    let sent = k.call(&["ticket", "sous", "sent at once"])["ticket"].clone();
+    k.call(&["open", "--detach", "--no-wait"]);
+    thread::sleep(Duration::from_secs(10));
+    let held = k.call(&["status", "--full"]);
+    assert_eq!(
+        agent(&held, "eng")["execution"],
+        agent(&before, "eng")["execution"]
+    );
+    fs::remove_file(&hold).unwrap();
+    wait_restored(&k, |s| {
+        let sent = s["tickets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == sent)
+            .unwrap();
+        assert_ne!(sent["status"], "interrupted");
+        sent["status"] == "completed" && agent(s, "eng")["ready"] == true
+    });
 }

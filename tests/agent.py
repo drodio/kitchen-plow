@@ -49,6 +49,12 @@ def stop(*_):
         (root / 'exited').touch()
     sys.exit(0)
 signal.signal(signal.SIGTERM, stop)
+def hung_up(*_):
+    # Claude says goodbye when its terminal goes away.
+    hook('SessionEnd', reason='other')
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGHUP)
+signal.signal(signal.SIGHUP, hung_up)
 def interrupted(*_):
     # Claude takes Ctrl-C as input; a test counts how many reach it.
     with (root / 'interrupts').open('a') as f:

@@ -30,6 +30,14 @@ fn delivering_seconds(home: &Path, state: &State, a: &Agent) -> Option<u64> {
     (age > claude::UNCONFIRMED).then_some(age.as_secs())
 }
 
+/// Seconds between an agent's crash and its restore, so that someone who stopped it by hand can
+/// clock it out, suspend or resume first.
+const GRACE: u64 = 5;
+/// An agent that dies within this many seconds of its restore is left stopped.
+const SETTLED: u64 = 600;
+/// How many agents are restored at once, when one restored before them has come back.
+const GROUP: usize = 3;
+
 pub struct Supervisor {
     pub home: PathBuf,
     pub state: State,
@@ -362,7 +370,7 @@ impl Supervisor {
             } else {
                 // The relaunch checked the login just before it stopped the session.
                 self.claude.login_checked = true;
-                let resumed = self.resume_agent(&r.name, None).map(drop);
+                let resumed = self.resume_agent(&r.name, None, false).map(drop);
                 self.claude.login_checked = false;
                 resumed
             };
@@ -493,6 +501,9 @@ impl Supervisor {
             handle: Handle::Starting,
             ready: false,
             startup_deadline: Some(crate::pause::now() + 30),
+            up: false,
+            crashed: None,
+            restored: None,
             blocked: None,
             busy: false,
             prompt: None,
@@ -559,7 +570,15 @@ impl Supervisor {
             }
         }
     }
-    fn resume_agent(&mut self, name: &str, terminal: Option<u32>) -> Result<Value> {
+    /// Starts stopped agent `name` again with its saved conversation, or a fresh one if that can't
+    /// resume. `unattended` is when nobody asked for it: then a Codex thread that may still be
+    /// there isn't replaced, and a fresh start leaves the queue waiting.
+    fn resume_agent(
+        &mut self,
+        name: &str,
+        terminal: Option<u32>,
+        unattended: bool,
+    ) -> Result<Value> {
         self.drain_events()?;
         let saved = &self.state.agents[name];
         // A cook saved with the sous role by an older release has no cook prompt to write, and a
@@ -574,7 +593,11 @@ impl Supervisor {
             saved,
         );
         if let Err(error) = reopened {
-            return self.fresh_after_resume_failure(name, terminal, &format!("{error:#}"));
+            if unattended && backend == Backend::Codex {
+                return Err(error);
+            }
+            let reason = format!("{error:#}");
+            return self.fresh_after_resume_failure(name, terminal, &reason, unattended);
         }
         // Reconnecting may have reconciled the saved turn.
         self.drain_events()?;
@@ -587,6 +610,7 @@ impl Supervisor {
         a.ready = false;
         a.blocked = None;
         a.startup_deadline = Some(crate::pause::now() + 30);
+        (a.up, a.crashed, a.restored) = (false, None, None);
         let adapter = adapter(&mut self.claude, &mut self.codex, &mut self.agy, backend);
         let launch = adapter.launch(&self.home, &a, true)?;
         if !adapter.turns_outlive_ui() {
@@ -624,11 +648,15 @@ impl Supervisor {
         name: &str,
         terminal: Option<u32>,
         reason: &str,
+        keep_queue: bool,
     ) -> Result<Value> {
         self.drain_events()?;
         let old = self.state.agents[name].clone();
         self.codex.retire(&old);
         self.drain_events()?;
+        if keep_queue && old.backend == Backend::Claude {
+            self.settle(name, "agent process exited");
+        }
         let old = self.state.agents[name].clone();
         old.handle.stop(&mut *self.host)?;
         self.state.agents.remove(name);
@@ -647,10 +675,12 @@ impl Supervisor {
         );
         match fresh {
             Ok(result) => {
-                self.interrupt(
-                    name,
-                    "saved conversation could not resume; tickets were not resent",
-                );
+                if !keep_queue {
+                    self.interrupt(
+                        name,
+                        "saved conversation could not resume; tickets were not resent",
+                    );
+                }
                 self.state.untracked(name, format!("{}:resume", old.execution), format!(
                     "Could not resume {name} conversation {}: {reason}. Started a fresh conversation.",
                     old.session.as_deref().unwrap_or("unknown")
@@ -666,6 +696,92 @@ impl Supervisor {
                 )))
             }
         }
+    }
+    /// Notes that hosted agent `name`'s process is gone. One that had been running is restored
+    /// next, unless it was just restored: that one would only die again, so it is reported.
+    /// Returns whether it was.
+    fn crashed(&mut self, name: &str, now: u64) -> bool {
+        // A relaunch stops its session on purpose.
+        let stopped = self.relaunch.as_ref().is_some_and(|r| r.name == name);
+        let a = self.state.agents.get_mut(name).unwrap();
+        let up = std::mem::take(&mut a.up);
+        if stopped || !matches!(a.handle, Handle::Hosted(_)) {
+            return false;
+        }
+        if a.restored.take().is_some_and(|at| now < at + SETTLED) {
+            let key = format!("{}:crashed", a.execution);
+            let text = format!(
+                "{name} stopped again soon after kitchen restored it, so kitchen left it stopped. Its conversation is saved. Find out why it stops, then run kitchen open --resume; tickets in its queue wait until then."
+            );
+            self.state.untracked(name, key, text, "interrupted");
+            return true;
+        }
+        if up {
+            a.crashed = Some(now);
+        }
+        false
+    }
+    /// Restores crashed agents as `kitchen open --resume` does: one first, the sous if it is among
+    /// them, and once that one has checked in the others in groups. While none has come back, as
+    /// with an expired login, they are tried one at a time.
+    fn restore_crashed(&mut self) -> Result<()> {
+        let now = crate::pause::now();
+        let agents = self.state.agents.values();
+        let starting =
+            |a: &Agent| a.restored.is_some() && a.startup_deadline.is_some() && a.blocked.is_none();
+        if agents.clone().any(starting) {
+            return Ok(());
+        }
+        // One restored after an earlier crash says nothing about this one.
+        let first = agents.clone().filter_map(|a| a.crashed).min();
+        let back = |a: &Agent| a.ready && a.restored.is_some_and(|at| Some(at) >= first);
+        let group = if agents.clone().any(back) { GROUP } else { 1 };
+        let due = agents.filter(|a| a.crashed.is_some_and(|at| now >= at + GRACE));
+        let mut due: Vec<_> = due.map(|a| a.name.clone()).collect();
+        due.sort_by_key(|name| name != "sous");
+        for name in due.into_iter().take(group) {
+            // As with every launch, the permissions in effect now apply.
+            let restored = settings::for_kitchen(&self.home).and_then(|settings| {
+                let a = self.state.agents.get_mut(&name).unwrap();
+                a.permissions = settings.permissions;
+                self.resume_agent(&name, None, true)
+            });
+            match restored {
+                Ok(_) => self.state.agents.get_mut(&name).unwrap().restored = Some(now),
+                Err(error) => {
+                    self.not_restored(&name, &error);
+                }
+            }
+            self.save()?;
+        }
+        Ok(())
+    }
+    /// Whether agent `name` crashed and is to be restored, also before the next liveness check
+    /// has seen it.
+    fn returning(&mut self, name: &str) -> bool {
+        self.state.agents.get(name).is_some_and(|a| {
+            let hosted = matches!(a.handle, Handle::Hosted(_));
+            a.crashed.is_some() || (a.up && hosted && !a.handle.alive(&mut *self.host))
+        })
+    }
+    /// Reports that agent `name` could not be restored and so stays stopped, and returns what it
+    /// says.
+    fn not_restored(&mut self, name: &str, error: &anyhow::Error) -> String {
+        if let Some(a) = self.state.agents.get_mut(name) {
+            a.crashed = None;
+        }
+        let tickets = self.state.tickets.iter();
+        let waiting = tickets.filter(|t| t.cook == name && t.status == "queued");
+        let waiting = match waiting.count() {
+            0 => String::new(),
+            n => format!(" {n} queued ticket(s) wait, undelivered, until then."),
+        };
+        let message = format!(
+            "Could not restore {name}: {error:#}. Saved conversation retained; retry kitchen open --resume.{waiting}"
+        );
+        let key = uuid::Uuid::new_v4().to_string();
+        self.state.untracked(name, key, message.clone(), "warning");
+        message
     }
     fn opened(&mut self, result: Value) -> Result<Value> {
         self.state.suspended = false;
@@ -754,18 +870,9 @@ impl Supervisor {
                         .collect();
                     for name in names {
                         if !self.state.agents[&name].handle.alive(&mut *self.host)
-                            && let Err(error) = self.resume_agent(&name, None)
+                            && let Err(error) = self.resume_agent(&name, None, false)
                         {
-                            let message = format!(
-                                "Could not restore cook {name}: {error:#}. Saved conversation retained; retry kitchen open --resume."
-                            );
-                            self.state.untracked(
-                                &name,
-                                uuid::Uuid::new_v4().to_string(),
-                                message.clone(),
-                                "warning",
-                            );
-                            warnings.push(message);
+                            warnings.push(self.not_restored(&name, &error));
                             self.save()?;
                         }
                     }
@@ -786,14 +893,22 @@ impl Supervisor {
                     }
                     bail!("kitchen already open; use kitchen attach sous");
                 }
-                if *resume
-                    && self
-                        .state
-                        .agents
-                        .get("sous")
-                        .is_some_and(|a| a.session.is_some())
+                // A crashed sous comes back with its conversation either way.
+                let asked = *resume;
+                let resume = asked || self.returning("sous");
+                if self
+                    .state
+                    .agents
+                    .get("sous")
+                    .is_some_and(|a| a.session.is_some() && resume)
                 {
-                    let mut result = self.resume_agent("sous", *terminal_pid)?;
+                    self.state.agents.get_mut("sous").unwrap().permissions = permissions;
+                    let mut result = self.resume_agent("sous", *terminal_pid, !asked)?;
+                    if !asked {
+                        // The rest of a crashed team waits for it, as after any first restore.
+                        let sous = self.state.agents.get_mut("sous").unwrap();
+                        sous.restored = Some(crate::pause::now());
+                    }
                     result["warnings"] = json!(warnings);
                     return self.opened(result);
                 }
@@ -851,13 +966,18 @@ impl Supervisor {
                 from,
                 notice,
             } => {
+                // A crashed agent is about to be restored, so its ticket waits for it.
+                let returning = self.returning(name);
                 let a = self
                     .state
                     .agents
                     .get(name)
                     .with_context(|| self.unknown_agent(name))?;
 
-                if !matches!(a.handle, Handle::Starting) && !a.handle.alive(&mut *self.host) {
+                if !matches!(a.handle, Handle::Starting)
+                    && !returning
+                    && !a.handle.alive(&mut *self.host)
+                {
                     if name == "sous" {
                         let kitchen = self
                             .home
@@ -1160,6 +1280,10 @@ impl Supervisor {
                 let mut stop_failures = Vec::new();
                 // Agents whose shutdown close couldn't confirm; close keeps them for a retry.
                 let mut unconfirmed = std::collections::BTreeSet::new();
+                // From here on they stop on purpose, even if a step below fails.
+                for a in self.state.agents.values_mut() {
+                    (a.up, a.crashed, a.restored) = (false, None, None);
+                }
                 for a in self.state.agents.values() {
                     if suspend {
                         warnings.extend(self.codex.interrupt(a));
@@ -1380,7 +1504,8 @@ impl Supervisor {
                 }
             }
             Lifecycle::Ready(true) => {
-                a.ready = a.startup_deadline.is_none() && a.handle.alive(&mut *self.host)
+                a.ready = a.startup_deadline.is_none() && a.handle.alive(&mut *self.host);
+                a.up |= a.ready;
             }
             Lifecycle::Ready(false) | Lifecycle::Ended => a.ready = false,
             // A released turn stays released; only its end is reported.
@@ -1655,6 +1780,7 @@ impl Supervisor {
                 pause = Some((reason, notice));
             } else if now >= s.next_run {
                 s.next_run = schedule::next_run(&s.when, s.next_run, now);
+                let returning = self.returning(&s.to);
                 let waiting = |id: &String| {
                     let t = self.state.tickets.iter().find(|t| t.id == *id);
                     t.is_some_and(Ticket::is_pending)
@@ -1685,6 +1811,7 @@ impl Supervisor {
                     }
                     Some(a)
                         if !matches!(a.handle, Handle::Starting)
+                            && !returning
                             && !a.handle.alive(&mut *self.host) =>
                     {
                         Some("target stopped")
@@ -1815,16 +1942,14 @@ impl Supervisor {
             self.host.refresh();
             for name in &names {
                 let a = &self.state.agents[name];
-                // A Claude cook's queued tickets wait for its next execution.
-                let outstanding = self.state.tickets.iter().any(|t| {
-                    t.cook == *name
-                        && t.is_pending()
-                        && (t.status != "queued" || a.backend != Backend::Claude)
-                });
-                if matches!(a.handle, Handle::Starting) {
+                // Queued tickets wait for the cook's next execution.
+                let mut tickets = self.state.tickets.iter();
+                let outstanding =
+                    tickets.any(|t| t.cook == *name && t.is_pending() && t.status != "queued");
+                if matches!(a.handle, Handle::Starting) || a.crashed.is_some() {
                     continue;
                 }
-                let gone = (a.ready || outstanding || a.startup_deadline.is_some())
+                let gone = (a.ready || a.up || outstanding || a.startup_deadline.is_some())
                     && match a.handle.seen(&mut *self.host) {
                         Ok(seen) => !seen,
                         // Without a reading nothing is decided this pass; the next one asks again.
@@ -1834,6 +1959,8 @@ impl Supervisor {
                         }
                     };
                 if gone {
+                    let reported = self.crashed(name, now);
+                    let a = &self.state.agents[name];
                     // The turn keeps running in the backend; only its UI is gone.
                     if adapter(&mut self.claude, &mut self.codex, &mut self.agy, a.backend)
                         .turns_outlive_ui()
@@ -1846,10 +1973,8 @@ impl Supervisor {
                     }
                     if a.backend == Backend::Claude {
                         self.settle(name, "agent process exited");
-                    } else if !a.ready && a.session.is_some() {
-                        self.free(name, "agent process exited");
                     } else {
-                        self.interrupt(name, "agent process exited");
+                        self.free(name, "agent process exited");
                     }
                     let queued = self.state.tickets.iter();
                     let queued = queued.filter(|t| t.cook == *name && t.status == "queued");
@@ -1859,10 +1984,10 @@ impl Supervisor {
                     a.startup_deadline = None;
                     a.busy = false;
                     a.prompt = None;
-                    if a.backend == Backend::Claude && queued > 0 && name != "sous" {
+                    if queued > 0 && name != "sous" && a.crashed.is_none() && !reported {
                         let key = format!("{}:stalled", a.execution);
                         let text = format!(
-                            "Cook {name}'s Claude exited. {queued} queued ticket(s) wait, undelivered, until kitchen open --resume restarts it."
+                            "Cook {name} has stopped. {queued} queued ticket(s) wait, undelivered, until kitchen open --resume restarts it."
                         );
                         self.state.untracked(name, key, text, "interrupted");
                     }
@@ -1874,6 +1999,7 @@ impl Supervisor {
                 }
             }
         }
+        self.restore_crashed()?;
         for name in names {
             let a = self.state.agents[&name].clone();
             if !a.ready || a.busy || a.active.is_some() || a.paused.is_some() || a.blocked.is_some()
@@ -1894,6 +2020,9 @@ impl Supervisor {
             else {
                 continue;
             };
+            if self.returning(&name) {
+                continue;
+            }
             let t = self.state.tickets[index].clone();
             self.state.tickets[index].status = "delivering".into();
             self.state.agents.get_mut(&name).unwrap().active = Some(t.id.clone());
@@ -2007,6 +2136,19 @@ impl Supervisor {
         }
         // Hooks may confirm a send or finish a turn while the supervisor is down.
         self.drain_events()?;
+        // One that died meanwhile, as in a reboot, waits for `kitchen open --resume`.
+        for a in self.state.agents.values_mut() {
+            let alive = a.handle.alive(&mut *self.host);
+            a.up = a.ready && alive;
+            a.restored = a.restored.filter(|_| alive);
+        }
+        let names: Vec<_> = self.state.agents.keys().cloned().collect();
+        for name in names {
+            if self.state.agents[&name].crashed.is_some() {
+                let error = anyhow::anyhow!("kitchen's supervisor stopped first");
+                self.not_restored(&name, &error);
+            }
+        }
         // Only a send without a confirmed prompt has an uncertain outcome. A Claude ticket still
         // posted, or already claimed, stays for the agent's mod to settle. One with nothing in the
         // mailbox may have been sent by a build from before it, so like any other it is reported,

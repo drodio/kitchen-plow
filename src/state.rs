@@ -21,6 +21,18 @@ pub struct Agent {
     pub ready: bool,
     #[serde(default)]
     pub startup_deadline: Option<u64>,
+    /// Whether it has checked in since it was launched and kitchen hasn't seen its process end.
+    /// Claude's own goodbye clears `ready` before the process is gone; this tells a crash then.
+    /// Each supervisor works it out anew for the agents it finds running.
+    #[serde(skip)]
+    pub up: bool,
+    /// When kitchen saw that the agent's process had died without anyone stopping it. It is
+    /// restored soon after.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crashed: Option<u64>,
+    /// When kitchen last restored it after a crash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored: Option<u64>,
     #[serde(default)]
     pub blocked: Option<Blocked>,
     pub busy: bool,
@@ -148,7 +160,7 @@ impl State {
     }
     pub fn check_in(&mut self, name: &str) {
         let a = self.agents.get_mut(name).unwrap();
-        a.ready = true;
+        (a.ready, a.up) = (true, true);
         a.startup_deadline = None;
         if a.blocked.as_ref().is_some_and(|b| b.id == "startup") {
             a.blocked = None;

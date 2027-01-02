@@ -346,6 +346,11 @@ fn a_stopped_target_is_skipped_without_a_failure_or_notice() {
         (&json!(0), &Value::Null)
     );
     assert_eq!(s.state.schedules[0].next_run, DUE + HOUR);
+
+    // One that crashed is about to be restored, so its run waits for it.
+    s.state.agents.get_mut("eng").unwrap().crashed = Some(DUE);
+    s.fire_schedules(DUE + HOUR).unwrap();
+    assert_eq!(scheduled(&s).len(), 1);
 }
 
 #[test]
