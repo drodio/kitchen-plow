@@ -1358,7 +1358,7 @@ fn control_request_can_arrive_after_accept() {
     assert!(response.ends_with('\n'), "{response}");
     assert_eq!(
         serde_json::from_str::<Value>(&response).unwrap(),
-        json!({"ok":true,"backends":["claude","codex","agy"],"version":7})
+        json!({"ok":true,"backends":["claude","codex","agy"],"version":8})
     );
 }
 
@@ -1367,7 +1367,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     use std::{io::Read, os::unix::net::UnixStream};
     let k = Kitchen::new();
     k.open();
-    assert_eq!(k.call(&["status"])["version"], 7);
+    assert_eq!(k.call(&["status"])["version"], 8);
     let state_path = k.instance().join("state.json");
     let state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     assert_eq!(state["version"], 8);
@@ -1389,7 +1389,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
         r#"UNSUPPORTED: this kitchen doesn't know the request op "frobnicate"."#
     );
     let before = k.call(&["status", "--full"]);
-    let refused = send(r#"{"op":"wake","version":8}"#)["error"]
+    let refused = send(r#"{"op":"wake","version":9}"#)["error"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1398,7 +1398,7 @@ fn versioned_protocol_and_state_refuse_newer_formats() {
     assert_eq!(
         refused,
         format!(
-            "UNSUPPORTED: this kitchen's supervisor (pid {pid}) runs an older build and reads up to format version 7, but the request uses version 8. Restart it with kill {pid}, then kitchen --kitchen-id {id} open --resume."
+            "UNSUPPORTED: this kitchen's supervisor (pid {pid}) runs an older build and reads up to format version 8, but the request uses version 9. Restart it with kill {pid}, then kitchen --kitchen-id {id} open --resume."
         )
     );
     // Run the two commands the refusal prints, from a folder that belongs to no kitchen.
@@ -7304,4 +7304,65 @@ fn schedule_commands_add_list_and_remove_through_the_cli() {
     );
     k.call(&["schedule", "rm", "standup"]);
     assert_eq!(k.call(&["schedule", "ls"]).as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_cancelled_ticket_never_runs_and_clocking_out_keeps_the_rest_of_the_queue() {
+    let k = Kitchen::new();
+    k.open();
+    k.call(&["hire", "eng"]);
+    k.call(&["hire", "other"]);
+    let ticket = |text: &str| {
+        let id = k.call(&["ticket", "eng", text])["ticket"].clone();
+        id.as_str().unwrap().to_owned()
+    };
+    let status = |s: &Value, id: &str| {
+        let t = s["tickets"].as_array().unwrap().iter();
+        t.clone().find(|t| t["id"] == id).unwrap()["status"].clone()
+    };
+    let running = ticket("sleep=30 in progress");
+    let (called_off, first, second) = (ticket("called off"), ticket("one"), ticket("two"));
+    k.wait(|s| status(s, &running) == "delivered");
+
+    let refused = |args: &[&str]| {
+        let out = k.command().args(args).output().unwrap();
+        assert!(!out.status.success());
+        String::from_utf8(out.stderr).unwrap()
+    };
+    assert!(refused(&["cancel", &running]).contains("eng already has ticket"));
+    assert_eq!(k.call(&["cancel", &called_off])["cancelled"], called_off);
+
+    // Nothing stops while tickets wait and nobody said where they go.
+    let error = refused(&["clock-out", "eng"]);
+    assert!(
+        error.contains(&format!("2 waiting ticket(s): {first}, {second}")),
+        "{error}"
+    );
+    for to in ["eng", "sous", "nobody"] {
+        refused(&["clock-out", "eng", "--move-to", to]);
+    }
+    assert_eq!(
+        status(&k.call(&["status", "--full"]), &running),
+        "delivered"
+    );
+
+    let out = k.call(&["clock-out", "eng", "--move-to", "other"]);
+    assert_eq!(
+        out["moved"],
+        json!({"to":"other","tickets":[first, second]})
+    );
+    let done = k.wait(|s| status(s, &second) == "completed");
+    assert_eq!(status(&done, &first), "completed");
+    assert_eq!(status(&done, &running), "interrupted");
+    assert_eq!(status(&done, &called_off), "cancelled");
+    let reports = done["reports"].as_array().unwrap();
+    assert!(reports.iter().all(|r| r["ticket"] != called_off.as_str()));
+    let by = |id: &str| reports.iter().find(|r| r["ticket"] == id).unwrap()["cook"].clone();
+    assert_eq!((by(&running), by(&first)), (json!("eng"), json!("other")));
+
+    k.call(&["ticket", "other", "sleep=30 in progress"]);
+    let dropped = k.call(&["ticket", "other", "dropped"])["ticket"].clone();
+    k.call(&["clock-out", "other", "--force"]);
+    let end = k.call(&["status", "--full"]);
+    assert_eq!(status(&end, dropped.as_str().unwrap()), "interrupted");
 }

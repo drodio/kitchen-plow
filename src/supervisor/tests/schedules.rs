@@ -389,6 +389,7 @@ fn a_completed_run_resets_the_failure_streak_and_sous_runs_never_count() {
     run_ending(&mut s, "failed");
     run_ending(&mut s, "failed");
     run_ending(&mut s, "interrupted");
+    run_ending(&mut s, "cancelled");
     assert_eq!(s.state.schedules[0].failures, 2);
     run_ending(&mut s, "completed");
     assert_eq!(s.state.schedules[0].failures, 0);

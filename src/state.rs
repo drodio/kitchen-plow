@@ -1,6 +1,10 @@
 use crate::session::Handle;
+use anyhow::bail;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Agent {
@@ -145,6 +149,28 @@ impl State {
                 return id;
             }
         }
+    }
+    /// The ticket `id` names, if the caller may cancel it: the kitchen's sous, a shell or whoever
+    /// sent it may. A ticket to a sous records only the kitchen that sent it, so any agent there may.
+    pub fn cancellable(
+        &mut self,
+        id: &str,
+        from: &str,
+        origin: Option<&Path>,
+    ) -> anyhow::Result<&mut Ticket> {
+        let named = |t: &Ticket| t.id.starts_with(id);
+        let index = match self.tickets.iter().filter(|t| named(t)).count() {
+            0 => bail!("unknown ticket {id}; run kitchen status --full"),
+            1 => self.tickets.iter().position(named).unwrap(),
+            _ => bail!("ambiguous ticket {id}; use a longer prefix"),
+        };
+        let t = &mut self.tickets[index];
+        let sent =
+            t.from.as_deref() == Some(from) || (origin.is_some() && t.origin.as_deref() == origin);
+        if !matches!(from, "sous" | "outside") && !sent {
+            bail!("only this kitchen's sous or whoever sent ticket {id} can cancel it");
+        }
+        Ok(t)
     }
     pub fn check_in(&mut self, name: &str) {
         let a = self.agents.get_mut(name).unwrap();

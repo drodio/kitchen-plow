@@ -98,8 +98,24 @@ enum Action {
         #[arg(long)]
         effort: Option<String>,
     },
-    /// Stop a cook and mark its outstanding work interrupted.
-    ClockOut { name: String },
+    /// Stop a cook and mark the ticket it is working on interrupted. Refused while other tickets
+    /// wait in its queue, unless you say what happens to them.
+    ClockOut {
+        name: String,
+        /// Give the waiting tickets to this cook, in the order they were queued.
+        #[arg(long, value_name = "COOK")]
+        move_to: Option<String>,
+        /// Mark the waiting tickets interrupted too.
+        #[arg(long, conflicts_with = "move_to")]
+        force: bool,
+    },
+    /// Take back a ticket that is still waiting in the queue, so its agent never sees it. No report
+    /// is sent. Refused once the agent has the ticket.
+    Cancel {
+        /// The ticket's ID, or a prefix no other ticket shares.
+        #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        ticket: String,
+    },
     /// Queue a task for a cook or another kitchen’s sous.
     Ticket {
         name: String,
@@ -304,6 +320,16 @@ fn roles(catalog: bool, home: Option<&std::path::Path>) -> Result<Value> {
     });
     Ok(json!({"roles": names, "custom": custom.collect::<Vec<_>>(), "errors": roles.errors()}))
 }
+/// Who is calling kitchen `home`: one of its agents, another kitchen's as `<kitchen>/<agent>`, or
+/// `outside` for a shell.
+fn sender(root: &std::path::Path, home: &std::path::Path) -> Result<String> {
+    let agent = env::var("KITCHEN_AGENT").unwrap_or_else(|_| "sous".into());
+    Ok(match project::agent_instance(root)? {
+        Some(own) if own == fs::canonicalize(home)? => agent,
+        Some(own) => format!("{}/{agent}", project::read(&own)?.name),
+        None => "outside".into(),
+    })
+}
 fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
     // Global flags can sit on either side of the subcommand, where clap doesn't check conflicts.
     if cli.kitchen.is_some() && cli.kitchen_id.is_some() {
@@ -461,7 +487,20 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
                 effort,
             }
         }
-        Action::ClockOut { name } => Request::ClockOut { name },
+        Action::ClockOut {
+            name,
+            move_to,
+            force,
+        } => Request::ClockOut {
+            name,
+            move_to,
+            force,
+        },
+        Action::Cancel { ticket } => Request::Cancel {
+            ticket,
+            from: sender(&root, &home)?,
+            origin: project::agent_instance(&root)?,
+        },
         Action::Ticket {
             name,
             text,
@@ -493,17 +532,8 @@ fn run(cli: Cli, rex_token: Option<String>) -> Result<()> {
             } else {
                 None
             };
-            // A cook's ticket names its sender: an agent of this kitchen or another, or a shell.
-            let from = (name != "sous")
-                .then(|| -> Result<String> {
-                    let agent = env::var("KITCHEN_AGENT").unwrap_or_else(|_| "sous".into());
-                    Ok(match project::agent_instance(&root)? {
-                        Some(own) if own == fs::canonicalize(&home)? => agent,
-                        Some(own) => format!("{}/{agent}", project::read(&own)?.name),
-                        None => "outside".into(),
-                    })
-                })
-                .transpose()?;
+            // A cook's ticket names its sender.
+            let from = (name != "sous").then(|| sender(&root, &home)).transpose()?;
             if reply_to.is_some() && origin.is_none() {
                 bail!(
                     "Refused: --reply-to requires a sending kitchen. Run it from the replying kitchen's sous and use --kitchen to name the original sender."

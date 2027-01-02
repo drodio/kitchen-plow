@@ -252,6 +252,25 @@ impl Supervisor {
             a.ticket_prompt = None;
         }
     }
+    /// Puts a ticket that was posted for Claude agent `name`, but that it never took, back in its
+    /// place in the queue. Returns whether there was one; the caller then saves.
+    fn take_back_unclaimed(&mut self, name: &str) -> bool {
+        let Some(a) = self.state.agents.get_mut(name) else {
+            return false;
+        };
+        let mut posted = self.state.tickets.iter_mut();
+        let posted = posted.find(|t| a.active.as_ref() == Some(&t.id) && t.status == "delivering");
+        if let Some(t) = posted
+            && a.backend == Backend::Claude
+            && claude::withdraw(&self.home, a, &t.id)
+        {
+            t.status = "queued".into();
+            a.active = None;
+            a.busy = a.prompt.is_some();
+            return true;
+        }
+        false
+    }
     /// Settles a Claude execution that has ended; the caller saves before retiring its mailbox.
     /// A ticket its delivery mod never claimed goes back to the queue, and queued tickets wait
     /// there for the next execution. A claimed ticket whose turn was never seen to start may or
@@ -722,6 +741,38 @@ impl Supervisor {
             json!({"kitchen_id": kitchen, "sous": sous, "agents": agents, "tickets": tickets, "reports": reports}),
         )
     }
+    /// Refuses a ticket for an agent that isn't here or isn't running.
+    fn takes_tickets(&mut self, name: &str) -> Result<()> {
+        let a = self
+            .state
+            .agents
+            .get(name)
+            .with_context(|| self.unknown_agent(name))?;
+
+        if !matches!(a.handle, Handle::Starting) && !a.handle.alive(&mut *self.host) {
+            if name == "sous" {
+                let kitchen = self
+                    .home
+                    .file_name()
+                    .context("kitchen home has no id")?
+                    .to_string_lossy()
+                    .into_owned();
+                let kitchen = if kitchen
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+                {
+                    kitchen
+                } else {
+                    platform::quote(&kitchen)
+                };
+                bail!(
+                    "The sous isn't running. Start it in the background with kitchen --kitchen-id {kitchen} open --resume --detach."
+                );
+            }
+            bail!("Cook {name} isn't running. Hire it again with kitchen hire {name}.");
+        }
+        Ok(())
+    }
     pub fn command(&mut self, request: &Request) -> Result<Value> {
         match request {
             Request::Wake => Ok(json!({"ok":true,"backends":["claude","codex","agy"]})),
@@ -851,34 +902,7 @@ impl Supervisor {
                 from,
                 notice,
             } => {
-                let a = self
-                    .state
-                    .agents
-                    .get(name)
-                    .with_context(|| self.unknown_agent(name))?;
-
-                if !matches!(a.handle, Handle::Starting) && !a.handle.alive(&mut *self.host) {
-                    if name == "sous" {
-                        let kitchen = self
-                            .home
-                            .file_name()
-                            .context("kitchen home has no id")?
-                            .to_string_lossy()
-                            .into_owned();
-                        let kitchen = if kitchen
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
-                        {
-                            kitchen
-                        } else {
-                            platform::quote(&kitchen)
-                        };
-                        bail!(
-                            "The sous isn't running. Start it in the background with kitchen --kitchen-id {kitchen} open --resume --detach."
-                        );
-                    }
-                    bail!("Cook {name} isn't running. Hire it again with kitchen hire {name}.");
-                }
+                self.takes_tickets(name)?;
                 let id = self.state.ticket_id();
                 self.state.tickets.push(Ticket {
                     id: id.clone(),
@@ -1131,11 +1155,34 @@ impl Supervisor {
                     Ok(json!({"typed":true}))
                 }
             }
-            Request::ClockOut { name } => {
+            Request::ClockOut {
+                name,
+                move_to,
+                force,
+            } => {
                 if name == "sous" {
                     bail!("use close to stop the sous");
                 }
                 self.drain_events()?;
+                if self.take_back_unclaimed(name) {
+                    self.save()?;
+                }
+                let waiting =
+                    (self.state.tickets.iter()).filter(|t| t.cook == *name && t.status == "queued");
+                let waiting: Vec<_> = waiting.map(|t| t.id.clone()).collect();
+                if let Some(to) = move_to {
+                    if to == name || to == "sous" {
+                        bail!("--move-to takes another cook");
+                    }
+                    self.takes_tickets(to)?;
+                } else if !waiting.is_empty() && !*force {
+                    let ids: Vec<_> = waiting.iter().map(|id| short(id)).collect();
+                    bail!(
+                        "{name} still has {} waiting ticket(s): {}. Nothing was stopped. Pass --move-to COOK to hand them over, or --force to mark them interrupted; kitchen cancel TICKET takes one back.",
+                        ids.len(),
+                        ids.join(", ")
+                    );
+                }
                 let a = self
                     .state
                     .agents
@@ -1144,12 +1191,48 @@ impl Supervisor {
                 let warnings = self.codex.retire(a);
                 self.drain_events()?;
                 self.state.agents[name].handle.stop(&mut *self.host)?;
+                if let Some(to) = move_to {
+                    for t in &mut self.state.tickets {
+                        if waiting.contains(&t.id) {
+                            t.cook = to.clone();
+                        }
+                    }
+                }
                 self.interrupt(name, "cook clocked out");
                 if let Some(a) = self.state.agents.remove(name) {
                     claude::retire(&self.home, &a);
                 }
                 self.save()?;
-                Ok(json!({"clocked_out":name,"warnings":warnings}))
+                let mut response = json!({"clocked_out":name,"warnings":warnings});
+                if let Some(to) = move_to {
+                    response["moved"] = json!({"to":to,"tickets":waiting});
+                }
+                Ok(response)
+            }
+            Request::Cancel {
+                ticket,
+                from,
+                origin,
+            } => {
+                let origin = origin.as_deref();
+                let t = self.state.cancellable(ticket, from, origin)?;
+                let (id, cook) = (t.id.clone(), t.cook.clone());
+                let active = self.state.agents.get(&cook).and_then(|a| a.active.as_ref());
+                if active == Some(&id) && self.take_back_unclaimed(&cook) {
+                    self.save()?;
+                }
+                let t = self.state.cancellable(ticket, from, origin)?;
+                match t.status.as_str() {
+                    "queued" => t.status = "cancelled".into(),
+                    "delivering" | "delivered" => bail!(
+                        "{cook} already has ticket {ticket}, so it can't be cancelled; its kitchen's sous can stop a cook's work with kitchen press or kitchen clock-out"
+                    ),
+                    ended => bail!("ticket {ticket} isn't waiting: it is {ended}"),
+                }
+                // No report: one would start a turn of the sous.
+                let response = json!({"cancelled":t.id,"cook":cook});
+                self.save()?;
+                Ok(response)
             }
             Request::Close | Request::Suspend => {
                 let suspend = *request == Request::Suspend;
@@ -1456,15 +1539,8 @@ impl Supervisor {
             // Never claimed, the ticket cannot have run, so it goes back to the head of the queue.
             // A claim that wins the race keeps the ticket for the claimed path instead.
             Lifecycle::Unclaimed { ticket } => {
-                if !claude::withdraw(&self.home, a, &ticket) {
+                if !self.take_back_unclaimed(name) {
                     return;
-                }
-                a.active = None;
-                if a.prompt.is_none() {
-                    a.busy = false;
-                }
-                if let Some(t) = self.state.tickets.iter_mut().find(|t| t.id == ticket) {
-                    t.status = "queued".into();
                 }
                 let short = crate::state::short(&ticket);
                 let stalled = "Claude stopped picking up tickets; ticket requeued";
@@ -2096,11 +2172,11 @@ fn gone(s: &Schedule) -> (String, String) {
     (format!("{} is no longer in this kitchen", s.to), notice)
 }
 /// Takes in an ended run's result and describes it. Completed resets the failure streak;
-/// interrupted (suspend, close, clock-out, release, update) leaves it; any other outcome adds to it.
+/// interrupted (suspend, close, clock-out, release, update) or cancelled leaves it; any other outcome adds to it.
 fn count(s: &mut Schedule, id: String, status: &str) -> String {
     match status {
         "completed" => s.failures = 0,
-        "interrupted" => {}
+        "interrupted" | "cancelled" => {}
         _ => s.failures += 1,
     }
     let last = format!("ticket {} ended {status}", crate::state::short(&id));

@@ -69,7 +69,8 @@ You rarely need these. Each prints indented JSON (`--pretty` is still accepted a
 | `kitchen reports` | Lists unread reports. `kitchen reports --ack ID` marks one read. |
 | `kitchen peek eng` | Shows a cook's screen without switching to it. |
 | `kitchen release eng` | Frees a cook that is paused, blocked or idle but still holding a ticket. |
-| `kitchen clock-out eng` | Stops a cook and marks its unfinished tickets interrupted. |
+| `kitchen cancel a1b2c3d4` | Takes back a ticket that is still waiting in the queue. Refused once its agent has it. |
+| `kitchen clock-out eng` | Stops a cook and marks the ticket it is working on interrupted. If other tickets wait in its queue it is refused, unless you hand them over with `--move-to COOK` or drop them with `--force`. |
 | `kitchen ls` | Lists your kitchens. A kitchen's `attach_command` opens it from any folder; it is `null` while the kitchen is stopped, or before any of its agents runs in the background (a sous opened in your terminal, no cook hired yet). |
 
 `kitchen help COMMAND` shows every option.

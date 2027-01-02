@@ -26,7 +26,8 @@ terminal unless detached; `attach` takes over the terminal without printing JSON
 - `kitchen attach eng`: view a hosted agent in the user’s terminal, or, in a kitchen hosted by Rex, select its tab in the Rex app. `kitchen attach` with no name shows the kitchen's hosted session.
 - `kitchen peek eng`: agent state and screen lines as JSON; `kitchen peek eng --full` includes scrollback.
 - `kitchen reports`: list unacknowledged reports. Acknowledge a report after reading it with `kitchen reports --ack a1b2c3d4`, using its unique displayed ID prefix.
-- `kitchen clock-out eng`: stop a cook and mark outstanding tickets interrupted.
+- `kitchen cancel a1b2c3d4`: take back a ticket that still waits in the queue, when the plan changed. No report follows. Once its agent has the ticket it is refused.
+- `kitchen clock-out eng`: stop a cook and mark its current ticket interrupted. While other tickets wait in its queue it is refused: pass `--move-to COOK` to hand them over, or `--force` to mark them interrupted too.
 
 `kitchen open` opens the kitchen of exactly the current folder; in a subfolder that
 is a new kitchen of its own. From a shell, other commands use the nearest kitchen at or

@@ -2061,3 +2061,90 @@ fn a_stopped_cook_is_reported_once_and_its_queue_waits_until_it_takes_input() {
     assert!(s.state.agents["eng"].blocked.is_none());
     assert!(mailbox.join("t1.json").exists());
 }
+
+#[test]
+fn only_a_waiting_ticket_is_cancelled_and_only_for_its_sender_or_the_sous() {
+    let (_home, mut s) = active();
+    let mut add = |id: &str, from: Option<&str>, origin: Option<&str>| {
+        s.state.tickets.push(Ticket {
+            id: id.into(),
+            cook: "eng".into(),
+            text: "later work".into(),
+            status: "queued".into(),
+            origin: origin.map(Into::into),
+            reply_to: None,
+            from: from.map(Into::into),
+            notice: false,
+            queued_at: None,
+        });
+    };
+    add("aa11", Some("qa"), None);
+    add("aa22", Some("review/sous"), None);
+    add("bb33", None, Some("/k/kitchens/review"));
+    add("cc44", Some("sous"), None);
+    let mut cancel = |ticket: &str, from: &str, origin: Option<&str>| {
+        let r = json!({"op":"cancel","ticket":ticket,"from":from,"origin":origin});
+        s.command(&request(r)).map_err(|e| e.to_string())
+    };
+    for (ticket, from, origin, why) in [
+        ("zz", "sous", None, "unknown ticket"),
+        ("aa", "sous", None, "ambiguous ticket"),
+        ("t1", "sous", None, "eng already has ticket t1"),
+        ("aa11", "other", None, "only this kitchen's sous"),
+        ("aa22", "docs/sous", Some("/k/kitchens/docs"), "only this"),
+        ("bb33", "docs/sous", Some("/k/kitchens/docs"), "only this"),
+    ] {
+        let error = cancel(ticket, from, origin).unwrap_err();
+        assert!(error.contains(why), "{error}");
+    }
+    let review = Some("/k/kitchens/review");
+    for (ticket, from, origin) in [
+        ("aa1", "qa", None),
+        ("aa22", "review/sous", review),
+        ("bb33", "review/sous", review),
+        ("cc44", "outside", None),
+    ] {
+        let done = cancel(ticket, from, origin).unwrap();
+        assert!(done["cancelled"].as_str().unwrap().starts_with(ticket));
+    }
+    let again = cancel("cc44", "sous", None).unwrap_err();
+    assert!(again.contains("it is cancelled"), "{again}");
+    // The running ticket is untouched, nothing waits any more, and the sous hears nothing.
+    let saved = load(&s.home).unwrap();
+    let statuses: Vec<_> = saved.tickets.iter().map(|t| t.status.as_str()).collect();
+    assert_eq!(statuses[0], "delivered");
+    assert!(statuses[1..].iter().all(|s| *s == "cancelled"));
+    assert!(saved.reports.is_empty());
+}
+
+#[test]
+fn clocking_out_counts_a_ticket_claude_never_took_as_waiting() {
+    let (_home, mut s) = active();
+    let mailbox = idle_with_queued_ticket(&mut s);
+    s.tick().unwrap();
+    assert_eq!(s.state.tickets[0].status, "delivering");
+    let clock_out = request(json!({"op":"clock-out","name":"eng"}));
+    let error = s.command(&clock_out).unwrap_err().to_string();
+    assert!(error.contains("1 waiting ticket(s): t1"), "{error}");
+    // Nothing was lost, also for the next supervisor: the cook gets it as before.
+    assert_eq!(load(&s.home).unwrap().tickets[0].status, "queued");
+    s.tick().unwrap();
+    assert!(mailbox.join("t1.json").exists());
+    assert_eq!(s.state.tickets[0].status, "delivering");
+
+    // Cancelling another ticket leaves the posted one where it is.
+    let mut other = s.state.tickets[0].clone();
+    (other.id, other.status) = ("u2".into(), "queued".into());
+    s.state.tickets.push(other);
+    let cancel = request(json!({"op":"cancel","ticket":"u2","from":"sous"}));
+    s.command(&cancel).unwrap();
+    assert!(mailbox.join("t1.json").exists());
+    assert_eq!(s.state.tickets[0].status, "delivering");
+
+    // Nor does it count as taken when it is cancelled.
+    let cancel = request(json!({"op":"cancel","ticket":"t1","from":"sous"}));
+    s.command(&cancel).unwrap();
+    s.tick().unwrap();
+    assert!(!mailbox.join("t1.json").exists());
+    assert_eq!(s.state.tickets[0].status, "cancelled");
+}

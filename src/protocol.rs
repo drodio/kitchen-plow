@@ -22,7 +22,8 @@ use std::path::PathBuf;
 /// Version 6 adds command schedules; a version 5 supervisor would add one as a ticket schedule.
 /// Version 7 adds a hire's MCP grants; a version 6 supervisor would hire the cook without them.
 /// This build refuses a hire that carries them.
-pub const VERSION: u64 = 7;
+/// Version 8 adds clock-out's `move_to`; a version 7 supervisor would drop the queue it names.
+pub const VERSION: u64 = 8;
 /// The state format this build writes and the newest it reads. It counts on from `VERSION` 5,
 /// which state shared until then, so a new field in state alone needs no new request format.
 /// Version 6 adds `schedules`; a version 5 binary would drop them on save.
@@ -64,6 +65,18 @@ pub enum Request {
     },
     ClockOut {
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        move_to: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force: bool,
+    },
+    /// Takes back a ticket that is still queued. `from` and `origin` name the caller as a ticket's
+    /// own fields name its sender.
+    Cancel {
+        ticket: String,
+        from: String,
+        #[serde(default)]
+        origin: Option<PathBuf>,
     },
     Ticket {
         name: String,
@@ -310,7 +323,12 @@ mod tests {
     #[test]
     fn requests_round_trip_with_wire_names_and_defaults() {
         assert_eq!(
-            stamp(&Request::ClockOut { name: "eng".into() }).unwrap(),
+            stamp(&Request::ClockOut {
+                name: "eng".into(),
+                move_to: None,
+                force: false
+            })
+            .unwrap(),
             json!({"version":VERSION,"op":"clock-out","name":"eng"})
         );
         // Fields an older client never sent fall back to their defaults.
