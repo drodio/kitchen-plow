@@ -227,6 +227,19 @@ impl Client {
         self.current.insert(agent.name.clone());
         Ok(())
     }
+    /// Whether Codex says that `provider` is neither built in nor in its own config. An agent's
+    /// window asks the same when it opens, and closes at once on that answer. Any other
+    /// error, as from a Codex that doesn't know the request, says nothing about the provider.
+    fn lacks_provider(&mut self, provider: &str) -> bool {
+        let params = json!({"modelProvider": provider});
+        self.request("account/gatewayOAuth/read", params)
+            .is_err_and(|e| {
+                e.downcast_ref::<Refusal>()
+                    .is_some_and(|Refusal(_, error)| {
+                        error["data"]["type"] == "modelProviderNotConfigured"
+                    })
+            })
+    }
     /// The listed model with the highest version in `tier`: gpt-6.2-sol over gpt-6.1-sol and
     /// gpt-6-sol, whatever order Codex lists them in.
     pub fn newest_model(&mut self, tier: &str) -> Result<String> {
@@ -451,7 +464,7 @@ fn environment(home: &Path, agent: &Agent, directory: &Path) -> Result<Value> {
     Ok(config)
 }
 /// The cooks.codex block of the kitchen.json files as thread config, read once at hire.
-fn overlay(home: &Path, directory: &Path, provider: Option<&str>) -> Result<Value> {
+fn overlay(home: &Path, directory: &Path) -> Result<Value> {
     let overlay = crate::kitchen_json::read(home)?.cooks.codex;
     // A server may come from either file.
     let (global, folder) = crate::kitchen_json::paths(home)?;
@@ -460,30 +473,6 @@ fn overlay(home: &Path, directory: &Path, provider: Option<&str>) -> Result<Valu
         .ok()
         .and_then(|text| text.parse().ok())
         .unwrap_or_default();
-    // The agent's window opens the thread with Codex's own config alone, and closes at once when
-    // the thread's provider isn't in it.
-    if let Some(provider) =
-        provider.or(overlay.config.get("model_provider").and_then(Value::as_str))
-        && user
-            .get("model_providers")
-            .and_then(|p| p.get(provider))
-            .is_none()
-    {
-        let key = format!("model_providers.{provider}");
-        let here = overlay.config.keys().any(|k| {
-            k.strip_prefix(&key)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-        }) || overlay
-            .config
-            .get("model_providers")
-            .is_some_and(|p| p.get(provider).is_some());
-        if here {
-            bail!(
-                "define the model provider {provider} in {}, not in {files}: Codex opens the cook's window without kitchen.json's config",
-                directory.join("config.toml").display()
-            );
-        }
-    }
     let mut config = Value::Object(overlay.config);
     for (name, mut server) in overlay.mcp_servers {
         // A dot would make the name a path into another of Codex's servers.
@@ -1291,9 +1280,18 @@ impl Adapter for AccountRuntime {
         if agent.overlay.is_null() && agent.name == "sous" {
             agent.overlay = json!({});
         } else if agent.overlay.is_null() {
-            agent.overlay = overlay(home, &self.directory, agent.provider.as_deref())?;
+            agent.overlay = overlay(home, &self.directory)?;
         }
         self.connect(home, state)?;
+        let provider = (agent.provider.as_deref()).or(agent.overlay["model_provider"].as_str());
+        if let Some(provider) = provider
+            && self.client()?.lacks_provider(provider)
+        {
+            bail!(
+                "define the model provider {provider} in {}: Codex doesn't have it, and opens the cook's window without kitchen.json's config",
+                self.directory.join("config.toml").display()
+            );
+        }
         let environment = environment(home, agent, &self.directory)?;
         agent.session = Some(self.client()?.start_thread(agent, environment)?);
         Ok(None)

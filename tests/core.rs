@@ -7095,6 +7095,25 @@ fn codex_cook_on_another_provider_keeps_it_across_resumes() {
             assert_eq!(p["config"]["model_provider"], expected, "{name}");
         }
     }
+    // A provider built into Codex needs no entry in its config, also when the folder adds to it.
+    let config = json!({"model_providers": {"amazon-bedrock": {"aws": {"region": "eu-west-1"}}}});
+    fs::write(
+        &folder,
+        json!({"cooks": {"codex": {"config": config}}}).to_string(),
+    )
+    .unwrap();
+    k.call(&[
+        "hire",
+        "built-in",
+        "--backend",
+        "codex",
+        "--provider",
+        "amazon-bedrock",
+        "--model",
+        "m",
+    ]);
+    let start = sent("thread/start").pop().unwrap();
+    assert_eq!(start["config"]["model_provider"], "amazon-bedrock");
 }
 
 #[test]

@@ -396,8 +396,8 @@ command = "security"
 args = ["find-generic-password", "-s", "openrouter", "-w"]
 ```
 
-Kitchen refuses a hire whose provider is defined only in `kitchen.json`, because Codex opens the cook's window without
-that file's `config`.
+Kitchen refuses a hire whose provider Codex neither has built in nor finds in its `config.toml`. Defining it in
+`kitchen.json` isn't enough, because Codex opens the cook's window without that file's `config`.
 
 The cook keeps its provider when it resumes, and `kitchen status` shows it.
 Codex refuses an ID it doesn't know when the cook starts. Codex's default model and the tier shorthands (sol, luna,
