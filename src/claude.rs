@@ -59,7 +59,12 @@ pub fn decode<'a>(event: &'a Value, key: &'a str) -> Option<Event<'a>> {
                 .to_owned();
             let silent = text == "SILENT";
             if let Some(tasks) = p["background_tasks"].as_array().filter(|t| !t.is_empty()) {
-                text.push_str(&format!("\n\nBackground work remains: {}. The turn has finished; these tasks are not awaited.", serde_json::to_string(tasks).unwrap()));
+                // A command can be long, and the same list comes with every report while it runs.
+                let mut tasks = tasks.clone();
+                for task in tasks.iter_mut().filter_map(Value::as_object_mut) {
+                    task.remove("command");
+                }
+                text.push_str(&format!("\n\nBackground work remains: {}. The turn has finished; these tasks are not awaited.", serde_json::to_string(&tasks).unwrap()));
             }
             Lifecycle::Finished {
                 silent,
